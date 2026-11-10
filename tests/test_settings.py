@@ -60,12 +60,13 @@ def test_settings_is_frozen():
 
 def test_field_order_and_defaults_of_the_dataclass():
     names = [f.name for f in dataclasses.fields(Settings)]
-    assert names == ["api_key", "base_url", "public_base_url", "mcp_auth_password", "toolsets", "destructive", "extra_redirect_domains", "destructive_tools"]
+    assert names == ["api_key", "base_url", "public_base_url", "mcp_auth_password", "toolsets", "destructive", "extra_redirect_domains", "destructive_tools", "exclude_tools"]
     direct = Settings(api_key="k")
     assert direct.public_base_url is None and direct.mcp_auth_password is None
     assert direct.toolsets == frozenset(DEFAULT_TOOLSETS) and direct.destructive is False
     assert direct.destructive_tools is None  # None: every gated tool, once destructive is true
     assert direct.extra_redirect_domains == ()
+    assert direct.exclude_tools == frozenset()
 
 
 def test_repr_never_shows_the_api_key_or_the_password():
