@@ -20,7 +20,9 @@ Contract (the observed API behavior behind every rule is in docs/API-OBSERVED-BE
   (the invoice PDF and the document PDF are the raw bodies; only the invoice PDF is a side-effect
   GET). `IsSuccess` is checked, not just the HTTP status. A body that is not a Gorelo envelope raises
   kind "shape" whatever the HTTP status (the status stays in err.status): this client never returns
-  [] or {} to paper over a response it does not understand.
+  [] or {} to paper over a response it does not understand. The one exception is the page of the web
+  firewall in front of Gorelo's API (since 2026-12-17): HTTP 403 or 406 with a body that is not JSON
+  raises kind "firewall", which says that nothing was applied and what could be reworded.
   A binary operation counts as a download only when the 2xx response carries one of the expected
   content types (default application/pdf); anything else is parsed as an envelope or refused. Every
   body of a binary request is read through the max_bytes cap, a download or not: a huge page of an
@@ -191,7 +193,14 @@ GATEWAY_RETRY_WAIT = 2.0
 GATEWAY_RETRY_STATUSES = frozenset({502, 503, 504})
 _NOT_STARTED = "GoreloClient is not started (or already closed): use 'async with GoreloClient(...) as client'"
 
-_ERROR_KINDS = ("http", "envelope", "shape", "timeout", "transport", "rate_limit", "forbidden", "spec")
+_ERROR_KINDS = ("http", "envelope", "shape", "timeout", "transport", "rate_limit", "forbidden", "spec", "firewall")
+# The web firewall in front of Gorelo's API answers a request it blocks with one of these statuses and a page that is
+# not JSON (kind "firewall"). Found on 2026-12-17: document writes whose body held text shaped like an HTML event
+# handler (onboot=1) got HTTP 403 and a short text/html page. Neither status is ever retried.
+FIREWALL_STATUSES = frozenset({403, 406})
+_DOCUMENT_UPDATE = "PATCH /v1/documents/{documentId}"
+# The two writes that send a document's whole body: their block message explains why one string blocks every edit.
+_DOCUMENT_BODY_WRITES = frozenset({"POST /v1/documents", normalize_op_key(_DOCUMENT_UPDATE)})
 _CONTENT_TYPE = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*")
 
 
@@ -222,7 +231,9 @@ class GoreloAPIError(Exception):
         op_key: the operation key, for example "POST /v1/contacts".
         kind: "http" (non-2xx), "envelope" (2xx but IsSuccess false), "shape" (a response this client
             does not understand), "timeout", "transport", "rate_limit" (429 persisted),
-            "forbidden" (operation blocked by design) or "spec" (unknown operation or helper misuse).
+            "forbidden" (operation blocked by design), "spec" (unknown operation or helper misuse) or
+            "firewall" (HTTP 403 or 406 with a page that is not JSON: the web firewall in front of Gorelo
+            blocked the request, so nothing was applied).
         notifications: Gorelo's Notifications as [{"code", "message", "property"}].
         trace_id: DataContext.TraceId, quote it when reporting a problem to Gorelo.
         write_unconfirmed: True when a write may or may not have been applied (timeout, a connection
@@ -851,7 +862,7 @@ class GoreloClient:
                     await self._sleep(GATEWAY_RETRY_WAIT)
                     continue
                 break
-            return self._interpret(op, raw)
+            return self._interpret(op, raw, sent=frozenset(body_names) | frozenset(query_params))
         except GoreloAPIError as exc:
             if status == "none" and exc.kind in ("timeout", "transport"):
                 status = exc.kind
@@ -1521,7 +1532,9 @@ class GoreloClient:
             notifications=_envelope_notifications(envelope), trace_id=_envelope_trace_id(envelope),
         )
 
-    def _interpret(self, op: OpSpec, raw: _Raw) -> Any:
+    def _interpret(self, op: OpSpec, raw: _Raw, sent: frozenset[str] = frozenset()) -> Any:
+        """The answer to one request. `sent` names the body fields and query parameters the request carried: the
+        error for a firewall block says what could be reworded from them."""
         status = raw.status
         success_status = 200 <= status < 300
         side_effect = is_side_effect_get(op.key)
@@ -1542,6 +1555,8 @@ class GoreloClient:
         if not (isinstance(parsed, dict) and isinstance(parsed.get("IsSuccess"), bool)):
             # Not a Gorelo envelope: a gateway page, an empty body, a bare list, ProblemDetails JSON...
             # Whatever the status, this client never guesses what it meant (never [] or {}).
+            if _is_firewall_block(status, parsed, raw):
+                raise _firewall_block(op, status, raw, sent)
             where = "" if success_status else f"HTTP {status}, "
             wanted = _wanted_hint(status, raw.expected)
             raise _shape(
@@ -1666,6 +1681,48 @@ def _wanted_hint(status: int, expected: frozenset[str] | None) -> str:
     if expected and 200 <= status < 300:
         return f"; a download of type {', '.join(sorted(expected))} was expected"
     return ""
+
+
+def _is_firewall_block(status: int, parsed: Any, raw: _Raw) -> bool:
+    """True for the answer of the web firewall in front of Gorelo's API: HTTP 403 or 406 with a page that is not
+    JSON (seen on 2026-12-17: 403, text/html, about 179 bytes). A Gorelo envelope, any JSON and an empty body without
+    an HTML content type are not a block page and keep the errors they always had."""
+    if status not in FIREWALL_STATUSES or parsed is not _MISSING:
+        return False
+    return bool(raw.content) or _main_type(raw.headers.get("content-type")) == "text/html"
+
+
+def _firewall_block(op: OpSpec, status: int, raw: _Raw, sent: frozenset[str] = frozenset()) -> GoreloAPIError:
+    """The error for a firewall block page. The firewall stopped the request before Gorelo, so nothing was applied
+    (write_unconfirmed False) and a corrected call is safe to send. Neither the page, nor the request, nor the key is
+    quoted: the text is built from the status, the content type, the operation and the NAMES of the body fields and
+    query parameters the request carried (`sent`), which decide the advice: text to reword (and, for a document body,
+    why one string blocks every edit), a file the user gave (asked about, not reworded) or nothing to reword at all."""
+    page = "HTML block page" if _main_type(raw.headers.get("content-type")) == "text/html" else "a block page that is not JSON"
+    # the invoice PDF export is a GET that the server treats as a write (SIDE_EFFECT_GETS), so it is not called a read
+    read = op.method == "GET" and not is_side_effect_get(op.key)
+    outcome = (
+        "This was a read, nothing was changed." if read else "Nothing was deleted." if op.method == "DELETE" else "Nothing was saved."
+    )
+    known = " Known trigger: text shaped like an HTML event handler, on<word>= (for example onboot=1)."
+    if op.is_multipart:
+        advice = f"{known} If the file or its name holds such text, ask the user before changing it."
+    elif not sent:
+        advice = " This request sent no text that could be reworded, so tell the user."
+    else:
+        shape = normalize_op_key(op.key)
+        body_sent = "Body" in sent and shape in _DOCUMENT_BODY_WRITES
+        whole_body = (
+            " For documents the whole body is sent on every update, so one blocked string anywhere in the document"
+            " blocks all edits to it."
+            if body_sent else ""
+        )
+        again = "in the same edit." if body_sent and shape == normalize_op_key(_DOCUMENT_UPDATE) else "and repeat the call."
+        advice = f"{whole_body}{known} Reword it (onboot: 1, or Start at boot: Yes) {again}"
+    return GoreloAPIError(
+        f"{op.key}: Gorelo's web firewall blocked this request (HTTP {status}, {page}). {outcome}{advice}",
+        status=status, op_key=op.key, kind="firewall", write_unconfirmed=False,
+    )
 
 
 def _shape(

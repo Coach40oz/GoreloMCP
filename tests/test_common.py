@@ -1611,6 +1611,10 @@ def _every_way_a_reread_can_fail():
         ("shape-flagged-unconfirmed", GoreloAPIError(shape, status=502, op_key=REREAD, kind="shape", write_unconfirmed=True), shape),
         ("rate-limit", GoreloAPIError("x", status=429, op_key=REREAD, kind="rate_limit", trace_id="t4"),
          f"{REREAD} was rate limited by Gorelo (HTTP 429) [trace t4]"),
+        # the client's own text for a blocked read says "this was a read, nothing was changed", which would contradict a write that succeeded
+        ("firewall", GoreloAPIError(f"{REREAD}: Gorelo's web firewall blocked this request (HTTP 403, HTML block page). This was a read, nothing was changed.",
+                                    status=403, op_key=REREAD, kind="firewall"),
+         f"{REREAD} was blocked by Gorelo's web firewall (HTTP 403)"),
         ("forbidden", GoreloAPIError(f"{REREAD} is deliberately not available through this server", op_key=REREAD, kind="forbidden"),
          f"{REREAD} is deliberately not available through this server"),
         ("spec", GoreloAPIError(f"{REREAD} is a paged operation; use get_page or get_all", op_key=REREAD, kind="spec"),
@@ -3012,6 +3016,14 @@ def test_rate_limit_message():
     err = GoreloAPIError("x", status=429, op_key="GET /v1/tickets", kind="rate_limit")
     text = format_gorelo_error(err, "list_tickets", {})
     assert "rate limiting" in text and "list_tickets" in text and "Retry later" in text and "did not process" in text
+
+
+def test_a_firewall_block_reaches_the_model_as_a_firewall_block_naming_the_tool():
+    explanation = "Gorelo's web firewall blocked this request (HTTP 403, HTML block page). Nothing was saved. Known trigger: on<word>= (for example onboot=1)."
+    err = GoreloAPIError(f"PATCH /v1/documents/{{documentId}}: {explanation}", status=403, op_key="PATCH /v1/documents/{documentId}", kind="firewall")
+    text = format_gorelo_error(err, "update_document", {})
+    assert text == f"update_document: PATCH /v1/documents/{{documentId}}: {explanation}"
+    assert "Gorelo rejected" not in text and "unexpected response" not in text  # not the 403 of a missing scope, not a shape error
 
 
 def test_unconfirmed_write_message_says_to_verify_before_retrying():

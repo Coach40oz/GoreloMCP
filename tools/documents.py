@@ -95,6 +95,7 @@ unshare_document first. A strict opt-in parameter was considered and not chosen:
 bypasses the check without a separate, visible step, while unshare_document is its own call that the user sees.
 """
 
+import json
 import re
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal
@@ -230,6 +231,25 @@ CONFIRM_TEXT = "Must be true; only after the user approves."
 # An image embedded in the body as a data: URL (<img src="data:image/png;base64,...">, url(data:image/...)): Gorelo says
 # the body "must not embed images as data: URLs". Checked on the raw text, in any case, with spaces tolerated.
 _DATA_IMAGE = re.compile(r"data\s*:\s*image\s*/", re.IGNORECASE)
+
+# Text that the web firewall in front of Gorelo's API blocks: a write whose body holds it is answered with HTTP 403 and a
+# short HTML page, and nothing is saved. Found by bisection on 2026-12-17 (a document body with "onboot=1" from a Proxmox
+# config, text that was saved without trouble on 2026-12-02). Seen NOT blocked that day: "; sleep 2;", "qm guest cmd VMID
+# ping", paths under /etc, "Optimize-Volume ... -Verbose", "order=1", "discard=on and ssd=1" and command code blocks.
+# create_document and update_document scan the title, the alternate name and the body they would send (the firewall
+# reads the whole request) and refuse before the write; the text is never rewritten for the user. Add a (label,
+# pattern) pair here when another trigger is confirmed.
+# The pattern: "on" at the start of a word, three or more letters (every HTML event handler has at least three: oncut,
+# onload, onclick), optional spaces and "=", in any case, anywhere in the HTML (text, table cells, attribute names):
+# onboot=1, <p onclick="x">, OnBoot = 1. Not "onboot: 1", "online", "one = two" or "on = off".
+FIREWALL_TRIGGERS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "text shaped like an HTML event handler, on<word>= (for example onboot=1)",
+        re.compile(r"\bon[a-z]{3,}\s*=", re.IGNORECASE),
+    ),
+)
+FIREWALL_CONTEXT = 20  # characters shown on each side of a place the firewall blocks
+FIREWALL_SHOWN = 10  # places named in the refusal; the others are counted
 _DIGITS = re.compile(r"[0-9]{1,19}")
 
 
@@ -281,6 +301,20 @@ class AttachmentsWouldBeDropped(ValueError):
         return (type(self), (self.args[0], self.log_summary))
 
 
+class FirewallTriggerInBody(ValueError):
+    """create_document or update_document refuses a request whose body (the title, the alternate name or the document
+    body) holds text Gorelo's web firewall blocks (FIREWALL_TRIGGERS). The text quotes each place with the text around
+    it (document text, needed to reword it), so the error carries log_summary, like AttachmentsWouldBeDropped: the
+    journal gets the summary alone, with no document text."""
+
+    def __init__(self, message: str, log_summary: str = "") -> None:
+        super().__init__(message)
+        self.log_summary = log_summary
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (type(self), (self.args[0], self.log_summary))
+
+
 # --------------------------------------------------------------------------
 # Local validation (every helper raises ValueError naming the snake_case param)
 # --------------------------------------------------------------------------
@@ -314,6 +348,73 @@ def _body(value: Any) -> str | None:
             "upload_attachment (item_type document, on a document that exists) and use the url it returns in the img tag"
         )
     return value
+
+
+def _firewall_hits(text: str) -> list[tuple[str, str]]:
+    """Every place in `text` that a FIREWALL_TRIGGERS pattern matches, in the order of the text, as (label, piece): the
+    match with FIREWALL_CONTEXT characters on each side exactly as they stand, quoted as JSON text (so the quoted part can
+    be copied into a find as it is), and "..." OUTSIDE the quotes on a side where the text goes on."""
+    found = []
+    for label, pattern in FIREWALL_TRIGGERS:
+        for match in pattern.finditer(text):
+            left = max(0, match.start() - FIREWALL_CONTEXT)
+            right = min(len(text), match.end() + FIREWALL_CONTEXT)
+            quoted = json.dumps(text[left:right], ensure_ascii=False)
+            piece = ("..." if left else "") + quoted + ("..." if right < len(text) else "")
+            found.append((match.start(), label, piece))
+    return [(label, piece) for _, label, piece in sorted(found, key=lambda hit: hit[0])]
+
+
+def _refuse_firewall_triggers(text: str, *, tool: str, param: str, stored: str | None = None) -> None:
+    """Refuse, before the write, text that Gorelo's web firewall blocks. param names what to fix: "title",
+    "alternate_name" or "body" for text the caller gave, "edits" for the body that update_document builds from `stored`,
+    the stored one (it is sent whole, so a trigger already stored blocks the edit too; when `stored` holds none, the
+    edits put it in). Each place is quoted as JSON text, so the quoted part can be copied into a find; equal pieces are
+    named once with their count, and at most FIREWALL_SHOWN pieces per trigger are named."""
+    hits = _firewall_hits(text)
+    if not hits:
+        return
+    pieces_of: dict[str, dict[str, int]] = {}
+    for label, piece in hits:
+        pieces = pieces_of.setdefault(label, {})
+        pieces[piece] = pieces.get(piece, 0) + 1
+    found = []
+    for label, pieces in pieces_of.items():
+        named = list(pieces.items())[:FIREWALL_SHOWN]
+        places = sum(pieces.values())
+        rest = places - sum(count for _, count in named)
+        listed = "; ".join(piece + (f" ({count} times)" if count > 1 else "") for piece, count in named)
+        found.append(f"{places} place{'' if places == 1 else 's'} with {label}: {listed}" + (f"; and {rest} more" if rest else ""))
+    blocked = "holds text that Gorelo's web firewall blocks; it would refuse the whole request (HTTP 403) and save nothing."
+    reword = 'for example "onboot: 1" or "Start at boot: Yes"'
+    if param == "edits" and stored is not None and _firewall_hits(stored):
+        too_many = (
+            f" One call takes at most {EDITS_MAX} edits, and one find of up to {FIND_MAX} characters can cover places that"
+            " stand close together; if the places still do not fit, send the whole reworded body with body."
+            if len(hits) > EDITS_MAX else ""
+        )
+        message = (
+            f"edits: the body these edits would build {blocked} The whole body is sent on every update, so text already "
+            "stored in the document blocks an edit as much as new text does. The update was not sent; nothing was "
+            f"changed. {'. '.join(found)}. Add an edit for each stored place that rewords it, {reword}; copy enough of the "
+            "quoted text around it to make each find unique. Text that an edit puts in is reworded in that edit's "
+            f"replacement.{too_many}"
+        )
+    elif param == "edits":
+        message = (
+            f"edits: the body these edits would build {blocked} The stored body holds no such text, so it comes from the "
+            f"edits. The update was not sent; nothing was changed. {'. '.join(found)}. Reword it in the replacement text "
+            f"of the edits, {reword}, and call again."
+        )
+    else:
+        message = f"{param}: {blocked} Nothing was sent. {'. '.join(found)}. Reword each place, {reword}, and call again."
+    raise FirewallTriggerInBody(
+        message,
+        log_summary=(
+            f"{tool} refused: {len(hits)} place(s) that Gorelo's web firewall blocks ({param}); "
+            "document text withheld from the log"
+        ),
+    )
 
 
 def _alternate_name(value: Any) -> str | None:
@@ -1099,7 +1200,7 @@ async def create_document(
         str | None, Field(description="HTML. No images as data: URLs. Text in angle brackets is read as a tag and lost.")
     ] = None,
 ) -> dict:
-    """Create a document and return it (Gorelo answers with the full record). Give exactly one place: client_id (top level of that client), parent_document_id (under it, taking its client) or internal=true. It goes last among its siblings. Links in the body to documents, agent assets, custom assets, contacts, passwords or structured documents are added to its related items. To add images or files, create it first, then upload_attachment (item_type document) and update_document.
+    """Create a document and return it (Gorelo answers with the full record). Give exactly one place: client_id (top level of that client), parent_document_id (under it, taking its client) or internal=true. It goes last among its siblings. Links in the body to documents, agent assets, custom assets, contacts, passwords or structured documents are added to its related items. To add images or files, create it first, then upload_attachment (item_type document) and update_document. Gorelo's firewall blocks text shaped like on<word>= (for example onboot=1); write such settings as "onboot: 1" or in words.
     Resolve ids first: client_id -> list_clients, parent_document_id -> list_documents.
     Side effects: creates a real document; none can be deleted through this server (archive_document takes one out of the default list). After a "did not confirm" error check list_documents before creating it again.
     """
@@ -1119,6 +1220,10 @@ async def create_document(
         "client_id": _given(positive_id, "client_id", client_id),
         "parent_document_id": _given(guid, "parent_document_id", parent_document_id),
     }
+    # the firewall reads the whole request, so the title is scanned as well as the body
+    for param in ("title", "body"):
+        if values[param] is not None:
+            _refuse_firewall_triggers(values[param], tool="create_document", param=param)
     data = await client_of(ctx).post(CREATE_OP, json_body=build_body(values, CREATE_MAP), tool="create_document")
     new_id = created_id(data, CREATE_OP, tool="create_document")
     record = expect_object(data, CREATE_OP, tool="create_document")
@@ -1214,9 +1319,9 @@ async def update_document(
         StrictBool, Field(description="false: the result has BodyLength (characters) in place of Body. Use it after edits on a long document.")
     ] = True,
 ) -> dict:
-    """Change one document; returns the record. Send only changes. Small change to a long document: get_document once, then edits and return_body=false. Attachments: the COMPLETE new list (Gorelo replaces it); it reads the document first and refuses to drop a current one unless remove_attachment_names names it. It never changes sharing (share_document, when enabled; unshare_document), place or status (move_document, archive_document, restore_document).
-    Resolve ids first: document_id -> list_documents; attachments -> upload_attachment (item_type document), get_document.
-    Side effects: overwrites what you send; a change someone else saves between the tool's read and its write is replaced. A changed title or body is a new version (restore_document_version recovers it). Readers of a shared document see the change (see note). Gorelo may normalise HTML: compare the returned Body with what you sent.
+    """Change one document; returns the record. Send only changes. Small change to a long document: get_document once, then edits, return_body=false. Gorelo's firewall blocks text shaped like on<word>= (for example onboot=1); write such settings as "onboot: 1" or in words. Attachments: the COMPLETE new list; one left out is refused unless in remove_attachment_names. It never changes sharing (share_document, when enabled; unshare_document), place or status (move_document, archive_document, restore_document).
+    Resolve ids first: document_id -> list_documents; attachments -> upload_attachment (item_type document).
+    Side effects: overwrites what you send; a change someone else saves between the tool's read and its write is replaced. A changed title or body is a new version (restore_document_version). Readers of a shared document see it (see note). Gorelo may normalise HTML: check the returned Body.
     """
     doc = guid("document_id", document_id)
     clear = _clear_names(clear_fields)
@@ -1235,6 +1340,10 @@ async def update_document(
         "alternate_name": _alternate_name(alternate_name),
         "is_starred": is_starred,
     }
+    # the firewall reads the whole request, so every text the caller gives is scanned (a stored body: after the read)
+    for param in ("title", "alternate_name", "body"):
+        if values[param] is not None:
+            _refuse_firewall_triggers(values[param], tool="update_document", param=param)
     wire = build_body(
         values, UPDATE_MAP, clear=[name for name in clear if name == "alternate_name"], clear_values=CLEAR_VALUES
     )
@@ -1268,6 +1377,8 @@ async def update_document(
             except ValueError as err:
                 reason = str(err).removeprefix("body: ")
                 raise ValueError(f"edits: the body they would build is refused ({reason}). Nothing was changed.") from None
+            # the whole body goes out, so a trigger stored before the firewall changed blocks this edit too
+            _refuse_firewall_triggers(wire["Body"], tool="update_document", param="edits", stored=stored)
         if "attachments" not in clear:
             current = _current_attachments(before, GET_OP, "update_document")
             expected = [row["Name"] for row in current]

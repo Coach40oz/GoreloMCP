@@ -548,7 +548,7 @@ async def test_a_partly_missing_lifespan_names_only_what_is_missing(client_facto
 
 async def test_the_version_is_the_one_of_the_project_and_a_missing_one_is_named(client_factory, mock_gorelo, server_factory):
     mock_gorelo.on("GET", CLIENTS, paged_envelope([a_client()], total_count=40))
-    assert (await call_tool(server_factory(toolsets={"core"}), "health_check"))["version"] == VERSION == "1.7.3"
+    assert (await call_tool(server_factory(toolsets={"core"}), "health_check"))["version"] == VERSION == "1.7.4"
     async with client_factory() as client:
         result = await meta_module.health_check(
             make_ctx(client, toolsets=["core"], destructive=False, gated_tools=[], spec=type("S", (), {"sha256": "a" * 64})())
@@ -745,7 +745,7 @@ async def test_every_failure_result_carries_the_server_version_and_none_of_the_o
     # the version is local, so a person can read it when Gorelo cannot be reached; the rest of the self-knowledge stays out
     mock_gorelo.on("GET", CLIENTS, response)
     result = await call_tool(server, "health_check")
-    assert result["ok"] is False and result["version"] == VERSION == "1.7.3"
+    assert result["ok"] is False and result["version"] == VERSION == "1.7.4"
     assert not {"toolsets", "destructive", "gated_tools", "spec_sha256", "api", "api_host"} & set(result)
 
 

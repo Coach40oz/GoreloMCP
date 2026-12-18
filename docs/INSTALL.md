@@ -124,7 +124,7 @@ You should see a version number such as `uv 0.x.y`. If `curl` fails, check that 
 ### 2.3 Get the code
 
 ```bash
-git clone https://github.com/Coach40Oz/gorelo-mcp.git /opt/gorelo-mcp/app
+git clone https://github.com/Coach40Oz/GoreloMCP.git /opt/gorelo-mcp/app
 ```
 
 You should see `Cloning into '/opt/gorelo-mcp/app'...` and no error.

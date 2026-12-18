@@ -655,6 +655,9 @@ def _reread_failure(err: GoreloAPIError, op_key: str) -> str:
         return f"the connection to Gorelo failed during {where}"
     if kind == "rate_limit":
         return f"{where} was rate limited by Gorelo (HTTP 429){trace}"
+    if kind == "firewall":
+        # not the client's text: it says how to reword a write and that nothing was changed, and here the write succeeded
+        return f"{where} was blocked by Gorelo's web firewall (HTTP {err.status}){trace}"
     if kind in ("shape", "spec", "forbidden"):
         # The client's own one-line message. It names the operation and what was wrong with the
         # answer; for an operation the tool did not declare it says which declaration to fix.
@@ -1302,6 +1305,9 @@ def format_gorelo_error(
             "through this server (it deletes or uninstalls production data, or creates API keys). Do it in the "
             "Gorelo app if it is really intended."
         )
+    if kind == "firewall":
+        # The client's text already says what blocked it, that nothing was applied and how to reword the request.
+        return f"{tool_name}: {err}"
     if kind in ("timeout", "transport"):
         what = "the request timed out" if kind == "timeout" else "the connection failed"
         if export:

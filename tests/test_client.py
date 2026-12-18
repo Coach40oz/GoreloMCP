@@ -417,6 +417,105 @@ async def test_server_errors_on_writes_are_flagged_unconfirmed_but_reads_are_not
 
 
 # --------------------------------------------------------------------------
+# A web firewall block page: HTTP 403 or 406 with an HTML page (seen 2026-12-17 on document writes). It is named
+# as what it is; it used to read "unexpected response shape; refusing to guess", which said nothing about the cause.
+# --------------------------------------------------------------------------
+
+REQUEST_SECRET = "REQUEST-SECRET-456"
+DOCUMENT_PATCH = "PATCH /v1/documents/{documentId}"
+
+
+def block_page(status=403, content_type="text/html", text=None):
+    """About what the firewall in front of Gorelo's API sends: a short page that is not JSON. SECRET sits in it so that a
+    test can prove the page is never quoted."""
+    page = text if text is not None else f"<html><head><title>{status} Forbidden</title></head><body><p>{SECRET}</p></body></html>"
+    return httpx.Response(status, text=page, headers={"content-type": content_type})
+
+
+@pytest.mark.parametrize("status", [403, 406])
+async def test_a_firewall_block_page_answering_a_write_is_named_a_firewall_block(client_factory, mock_gorelo, status):
+    mock_gorelo.on("POST", "/v1/clients", block_page(status))
+    async with client_factory() as client:
+        with pytest.raises(GoreloAPIError) as info:
+            await client.post(CREATE_CLIENT, json_body={"Name": "x", "Location": {"Name": "y"}}, tool="create_client")
+    err = info.value
+    assert (err.kind, err.status, err.op_key) == ("firewall", status, CREATE_CLIENT)
+    assert err.write_unconfirmed is False  # the firewall stopped it: Gorelo never saw it, so a corrected call is safe to send
+    text = str(err)
+    assert f"Gorelo's web firewall blocked this request (HTTP {status}, HTML block page). Nothing was saved." in text
+    assert "on<word>=" in text and "onboot=1" in text and "onboot: 1" in text  # the known trigger and the way out
+    assert "refusing to guess" not in text and "unexpected response" not in text
+    assert len(mock_gorelo.requests) == 1  # a refusal is never sent again
+
+
+async def test_a_firewall_block_page_answering_a_read_says_nothing_was_changed(client_factory, mock_gorelo):
+    mock_gorelo.on("GET", "/v1/clients/7", block_page())
+    async with client_factory() as client:
+        with pytest.raises(GoreloAPIError) as info:
+            await client.get_one(CLIENT_OP, path_params={"clientId": 7}, tool="get_client")
+    err = info.value
+    assert (err.kind, err.status, err.write_unconfirmed) == ("firewall", 403, False)
+    assert "This was a read, nothing was changed." in str(err) and "Nothing was saved" not in str(err)
+    assert len(mock_gorelo.requests) == 1  # only 502, 503 and 504 are read again
+
+
+async def test_a_block_page_that_is_plain_text_is_a_firewall_block_too(client_factory, mock_gorelo):
+    mock_gorelo.on("POST", "/v1/clients", block_page(403, "text/plain", "Forbidden"))
+    async with client_factory() as client:
+        with pytest.raises(GoreloAPIError) as info:
+            await client.post(CREATE_CLIENT, json_body={"Name": "x", "Location": {"Name": "y"}}, tool="create_client")
+    assert info.value.kind == "firewall"
+    assert "(HTTP 403, a block page that is not JSON)" in str(info.value)
+
+
+async def test_only_a_document_write_is_told_that_the_whole_body_is_sent_on_every_update(client_factory, mock_gorelo):
+    mock_gorelo.on("PATCH", f"/v1/documents/{uid(1)}", block_page())
+    mock_gorelo.on("POST", "/v1/clients", block_page())
+    async with client_factory() as client:
+        with pytest.raises(GoreloAPIError) as document:
+            await client.patch(DOCUMENT_PATCH, path_params={"documentId": uid(1)}, json_body={"Body": "<p>x</p>"}, tool="update_document")
+        with pytest.raises(GoreloAPIError) as other:
+            await client.post(CREATE_CLIENT, json_body={"Name": "x", "Location": {"Name": "y"}}, tool="create_client")
+    assert "whole body is sent on every update" in str(document.value) and "in the same edit" in str(document.value)
+    assert "document" not in str(other.value).lower() and "repeat the call" in str(other.value)
+
+
+@pytest.mark.parametrize(
+    "response, kind, wanted",
+    [
+        pytest.param(httpx.Response(403, content=b""), "shape", "an empty body", id="403-empty-body-is-no-block-page"),
+        pytest.param(httpx.Response(403, json={"title": "Forbidden", "errors": {"$.Name": ["x"]}}), "shape", "refusing to guess", id="403-problem-details"),
+        pytest.param(error_envelope(403, [("070001", "Forbidden")]), "http", "HTTP 403", id="403-gorelo-envelope"),
+        pytest.param(
+            httpx.Response(403, headers={"content-type": "text/html"}, content=json.dumps(error_envelope(403, [("070001", "Forbidden")])).encode()),
+            "http", "HTTP 403", id="403-gorelo-envelope-mislabelled-html",
+        ),
+        pytest.param(httpx.Response(404, text="<html>Not Found</html>", headers={"content-type": "text/html"}), "shape", "HTTP 404", id="404-html"),
+        pytest.param(httpx.Response(401, text="<html>Unauthorized</html>", headers={"content-type": "text/html"}), "shape", "HTTP 401", id="401-html"),
+        pytest.param(httpx.Response(500, text="<html>Server Error</html>", headers={"content-type": "text/html"}), "shape", "HTTP 500", id="500-html"),
+    ],
+)
+async def test_everything_but_a_block_page_keeps_the_error_it_had(client_factory, mock_gorelo, response, kind, wanted):
+    mock_gorelo.on("POST", "/v1/clients", response)
+    async with client_factory() as client:
+        with pytest.raises(GoreloAPIError) as info:
+            await client.post(CREATE_CLIENT, json_body={"Name": "x", "Location": {"Name": "y"}}, tool="create_client")
+    assert info.value.kind == kind and wanted in str(info.value) and "firewall" not in str(info.value)
+
+
+async def test_a_firewall_block_never_quotes_the_page_the_request_or_the_key(client_factory, mock_gorelo, caplog):
+    mock_gorelo.on("POST", "/v1/clients", block_page())
+    async with client_factory() as client:
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(GoreloAPIError) as info:
+                await client.post(CREATE_CLIENT, json_body={"Name": REQUEST_SECRET, "Location": {"Name": "y"}}, tool="create_client")
+    assert caplog.records  # the failed call was logged: the check below looks at real log lines
+    shown = str(info.value) + " " + " ".join(record.getMessage() for record in caplog.records)
+    for secret in (SECRET, REQUEST_SECRET, TEST_API_KEY):
+        assert secret not in shown
+
+
+# --------------------------------------------------------------------------
 # Local validation happens before any HTTP call
 # --------------------------------------------------------------------------
 

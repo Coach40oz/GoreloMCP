@@ -1818,6 +1818,237 @@ async def test_the_update_texts_stay_within_the_caps_and_name_the_edit_workflow(
     assert tool.inputSchema["properties"]["return_body"]["default"] is True
 
 
+# ---- the firewall pre-flight (2026-12-17) --------------------------------------------------------------------------
+# Gorelo's web firewall answers a document write whose body holds text shaped like an HTML event handler (on<word>=, for
+# example onboot=1) with HTTP 403 and an HTML page, and nothing is saved. update_document sends the WHOLE body on every
+# update, so one such string anywhere in the document blocked every edit of it. The two tools that send a body look for the
+# trigger first and refuse, naming each place, before anything goes out.
+
+ONBOOT = "<p>All three VMs have onboot=1.</p>"
+STORED_WITH_ONBOOT = "<h1>Proxmox</h1><p>Backups run at 02:00.</p>" + ONBOOT
+
+
+@pytest.mark.parametrize(
+    "text, shown",
+    [
+        pytest.param("All three VMs have onboot=1.", "onboot=1", id="plain-text"),
+        pytest.param("<table><tbody><tr><td>VM 100</td><td>onboot=1</td></tr></tbody></table>", "<td>onboot=1</td>", id="table-cell"),
+        pytest.param('<p onclick="go()">x</p>', 'onclick=\\"go()\\"', id="attribute-name"),  # quoted as JSON text
+        pytest.param("<img src=a.png onerror=alert(1)>", "onerror=alert(1)", id="attribute-without-quotes"),
+        pytest.param("All three VMs have OnBoot=1.", "OnBoot=1", id="capitals-are-an-event-handler-too"),
+        pytest.param("first line\nonboot=1\nthird line", "onboot=1", id="on-its-own-line"),
+        pytest.param("qm set 100 --onboot=1", "--onboot=1", id="command-option"),
+    ],
+)
+def test_text_shaped_like_an_event_handler_is_found_wherever_it_stands(text, shown):
+    hits = documents._firewall_hits(text)
+    assert len(hits) == 1 and shown in hits[0][1]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "onboot: 1",
+        "Start at boot: Yes",
+        "online",
+        "one = two",
+        "on = off",
+        "order=1",
+        "discard=on and ssd=1",
+        "ssd=1,discard=on",
+        "qm guest cmd 100 ping",
+        "<pre><code>qm set 100 --onboot 1</code></pre>",
+        "; sleep 2;",
+        "/etc/apt/sources.list.d/pve-enterprise.list",
+        "Optimize-Volume -DriveLetter C -Verbose",
+        "common=1",
+    ],
+)
+def test_text_that_only_looks_similar_is_not_flagged(text):
+    # the strings the firewall was seen to let through on 2026-12-17, and the near misses of the on<word>= shape
+    assert documents._firewall_hits(text) == []
+
+
+def test_a_hit_shows_twenty_characters_each_side_and_marks_where_it_was_cut():
+    # the match is "onboot=" (characters 50 to 56); 20 characters before it and 20 after it are shown, quoted as JSON
+    # text, and the cut marks stand OUTSIDE the quotes, so the quoted text can be copied into a find as it is
+    [(_, cut)] = documents._firewall_hits("a" * 49 + " onboot=1 " + "b" * 49)
+    assert cut == '..."' + "a" * 19 + " onboot=1 " + "b" * 18 + '"...'
+    [(_, whole)] = documents._firewall_hits("VM onboot=1 ok")
+    assert whole == '"VM onboot=1 ok"'  # nothing is cut, so nothing is marked
+
+
+def test_dots_that_stand_in_the_text_stay_inside_the_quotes():
+    [(_, piece)] = documents._firewall_hits("Wait... onboot=1")
+    assert piece == '"Wait... onboot=1"'
+
+
+def test_every_place_is_found_in_the_order_of_the_text():
+    hits = documents._firewall_hits("onfoo=1 " + "x" * 60 + " onbar=2")
+    assert [snippet for _, snippet in hits] == ['"onfoo=1 ' + "x" * 18 + '"...', '..."' + "x" * 19 + ' onbar=2"']
+
+
+def test_a_word_that_only_contains_on_is_not_an_event_handler():
+    # the pattern starts at a word boundary: "button=", "common=" and "aonboot=" are not on<word>=
+    assert documents._firewall_hits("button=1 common=2 aonboot=3 json=4") == []
+
+
+def test_a_trigger_added_to_the_list_is_scanned_for(monkeypatch):
+    monkeypatch.setattr(documents, "FIREWALL_TRIGGERS", (*documents.FIREWALL_TRIGGERS, ("a probe word", re.compile("xyzzy"))))
+    assert [label for label, _ in documents._firewall_hits("say xyzzy now")] == ["a probe word"]
+
+
+async def test_update_document_refuses_a_body_with_a_trigger_before_any_request(server, mock_gorelo):
+    text = await call_tool_error(server, "update_document", {"document_id": DOC, "body": ONBOOT})
+    assert text.startswith("body: ")
+    assert "web firewall" in text and "onboot=1" in text and '"onboot: 1"' in text and "Nothing was sent" in text
+    assert mock_gorelo.requests == []
+
+
+async def test_a_trigger_inside_a_table_cell_is_refused_too(server, mock_gorelo):
+    body = "<table><tbody><tr><td>VM 100</td><td>onboot=1</td></tr></tbody></table>"
+    text = await call_tool_error(server, "update_document", {"document_id": DOC, "body": body})
+    assert text.startswith("body: ") and "<td>onboot=1</td>" in text
+    assert mock_gorelo.requests == []
+
+
+async def test_edits_that_leave_a_stored_trigger_are_refused_without_a_patch(server, mock_gorelo):
+    # the case of 2026-12-17: the text was saved before the firewall changed, so now even a one-character edit elsewhere is
+    # blocked, because the whole body goes out again
+    get_route(mock_gorelo, detail(Body=STORED_WITH_ONBOOT))
+    text = await call_tool_error(server, "update_document", {"document_id": DOC, "edits": [edit("02:00", "03:30")]})
+    assert text.startswith("edits: ")
+    assert "onboot=1" in text and "already stored" in text and "web firewall" in text
+    assert "whole reworded body" not in text  # one place: one edit rewords it
+    assert [request.method for request in mock_gorelo.requests] == ["GET"]
+
+
+async def test_an_edit_that_puts_a_trigger_into_a_clean_document_is_told_to_reword_its_own_replacement(server, mock_gorelo):
+    # nothing stored is to blame here, so the refusal must not send the model hunting for stored text
+    get_route(mock_gorelo, detail(Body="<p>Backups run at 02:00.</p>"))
+    text = await call_tool_error(server, "update_document", {"document_id": DOC, "edits": [edit("02:00", "onboot=1")]})
+    assert text.startswith("edits: ") and '"<p>Backups run at onboot=1.</p>"' in text
+    assert "already stored" not in text
+    assert "comes from the edits" in text and "Reword it in the replacement text of the edits" in text
+    assert [request.method for request in mock_gorelo.requests] == ["GET"]
+
+
+async def test_a_stored_trigger_and_one_an_edit_puts_in_are_both_named_with_both_remedies(server, mock_gorelo):
+    get_route(mock_gorelo, detail(Body=STORED_WITH_ONBOOT))
+    text = await call_tool_error(server, "update_document", {"document_id": DOC, "edits": [edit("02:00", "onstart=0")]})
+    assert "2 places with" in text and "already stored" in text
+    assert "Add an edit for each stored place" in text and "in that edit's replacement" in text
+    assert [request.method for request in mock_gorelo.requests] == ["GET"]
+
+
+async def test_an_edit_that_rewords_the_stored_trigger_goes_out(server, mock_gorelo):
+    await edited(server, mock_gorelo, [edit("onboot=1", "onboot: 1")], stored=STORED_WITH_ONBOOT)
+    patch = mock_gorelo.last
+    assert patch.method == "PATCH"
+    assert patch.json == {"Body": "<h1>Proxmox</h1><p>Backups run at 02:00.</p><p>All three VMs have onboot: 1.</p>"}
+
+
+async def test_a_title_only_update_is_not_held_up_by_a_stored_trigger(server, mock_gorelo):
+    # nothing of the stored body goes out with a new title, so the stored text cannot block it
+    get_route(mock_gorelo, detail(Body=ONBOOT))
+    patch_route(mock_gorelo, detail(Title="New title", Body=ONBOOT))
+    await call_tool(server, "update_document", {"document_id": DOC, "title": "New title"})
+    assert (mock_gorelo.last.method, mock_gorelo.last.json) == ("PATCH", {"Title": "New title"})
+
+
+async def test_the_error_counts_a_repeated_place_once_and_names_at_most_ten(server, mock_gorelo):
+    # the three equal paragraphs give three equal pieces (each has 20 characters of its own text on both sides of the hit)
+    repeated = "<p>virtual machine number 100 has onboot=1 set in its configuration</p>" * 3
+    distinct = "".join(f"<p>item {n} of the list has on{chr(97 + n) * 3}=1 set in its configuration</p>" for n in range(11))
+    text = await call_tool_error(server, "update_document", {"document_id": DOC, "body": repeated + distinct})
+    assert "14 places" in text and "(3 times)" in text  # 3 + 11 places
+    assert text.count("number 100 has") == 1  # the three equal pieces are one entry
+    assert text.count("of the list has") == 9 and "2 more" in text  # 1 + 11 entries: ten are named, two are counted
+    assert mock_gorelo.requests == []
+
+
+async def test_a_title_with_a_trigger_is_refused_by_both_writers_before_any_request(server, mock_gorelo):
+    # the firewall reads the whole request, so a title can block it as well as a body
+    updated = await call_tool_error(server, "update_document", {"document_id": DOC, "title": "Proxmox: onboot=1 on all VMs"})
+    created = await call_tool_error(server, "create_document", {"title": "VM onboot=1", "client_id": CLIENT, "body": "<p>ok</p>"})
+    assert updated.startswith("title: ") and '"Proxmox: onboot=1 on all VMs"' in updated and "Nothing was sent" in updated
+    assert created.startswith("title: ") and '"VM onboot=1"' in created
+    assert mock_gorelo.requests == []
+
+
+async def test_an_alternate_name_with_a_trigger_is_refused_before_any_request(server, mock_gorelo):
+    text = await call_tool_error(server, "update_document", {"document_id": DOC, "alternate_name": "Portal onload=1"})
+    assert text.startswith("alternate_name: ") and '"Portal onload=1"' in text
+    assert mock_gorelo.requests == []
+
+
+async def test_a_reworded_title_and_alternate_name_go_out(server, mock_gorelo):
+    get_route(mock_gorelo)
+    patch_route(mock_gorelo, detail(Title="Proxmox: onboot: 1", AlternateName="Start at boot: Yes"))
+    await call_tool(server, "update_document", {"document_id": DOC, "title": "Proxmox: onboot: 1", "alternate_name": "Start at boot: Yes"})
+    assert mock_gorelo.last.json == {"Title": "Proxmox: onboot: 1", "AlternateName": "Start at boot: Yes"}
+
+
+async def test_more_stored_places_than_one_call_of_edits_can_reach_points_to_a_whole_body(server, mock_gorelo):
+    # 52 places, each more than a find apart: no single call of at most 50 edits can reword them all
+    filler = "<p>" + "x" * 2100 + "</p>"
+    get_route(mock_gorelo, detail(Body="".join(f"<p>VM {n} onboot=1</p>{filler}" for n in range(52))))
+    text = await call_tool_error(server, "update_document", {"document_id": DOC, "edits": [edit("VM 0 onboot=1", "VM 0 onboot: 1")]})
+    assert "51 places" in text and "at most 50 edits" in text and "send the whole reworded body with body" in text
+    assert [request.method for request in mock_gorelo.requests] == ["GET"]
+
+
+async def test_create_document_refuses_a_body_with_a_trigger_before_any_request(server, mock_gorelo):
+    text = await call_tool_error(server, "create_document", {"title": "Proxmox", "client_id": CLIENT, "body": ONBOOT})
+    assert text.startswith("body: ") and "onboot=1" in text and "web firewall" in text and "edits" not in text
+    assert mock_gorelo.requests == []
+
+
+async def test_create_document_sends_a_reworded_body(server, mock_gorelo):
+    body = "<p>All three VMs have onboot: 1.</p>"
+    mock_gorelo.on("POST", DOCS, envelope(detail(NEW, Title="Proxmox", Body=body, ClientId=CLIENT)))
+    await call_tool(server, "create_document", {"title": "Proxmox", "client_id": CLIENT, "body": body})
+    assert mock_gorelo.last.json == {"Title": "Proxmox", "Body": body, "ClientId": CLIENT}
+
+
+async def test_a_block_that_gets_past_the_scan_is_explained_to_the_model(server, mock_gorelo):
+    # a trigger this server does not know yet: Gorelo's firewall still answers 403 and an HTML page
+    get_route(mock_gorelo)
+    mock_gorelo.on("PATCH", DOC_PATH, httpx.Response(403, text="<html>blocked</html>", headers={"content-type": "text/html"}))
+    text = await call_tool_error(server, "update_document", {"document_id": DOC, "body": "<p>a trigger not known yet</p>"})
+    assert text.startswith("update_document: PATCH /v1/documents/{documentId}: Gorelo's web firewall blocked this request (HTTP 403, HTML block page)")
+    assert "unexpected response" not in text and "refusing to guess" not in text
+    assert [request.method for request in mock_gorelo.requests] == ["GET", "PATCH"]  # the refusal is not sent again
+
+
+def test_the_trigger_error_keeps_its_log_summary_through_a_copy_and_the_summary_holds_no_document_text():
+    with pytest.raises(documents.FirewallTriggerInBody) as caught:
+        documents._refuse_firewall_triggers(ONBOOT, tool="update_document", param="body")
+    error = caught.value
+    assert isinstance(error, ValueError) and "onboot=1" in str(error)
+    assert "onboot" not in error.log_summary and error.log_summary.startswith("update_document refused")
+    for copied in (copy.copy(error), copy.deepcopy(error)):
+        assert copied.log_summary == error.log_summary and str(copied) == str(error)
+
+
+def test_the_log_filter_logs_the_summary_alone_for_the_trigger_error():
+    try:
+        documents._refuse_firewall_triggers(ONBOOT, tool="update_document", param="body")
+    except documents.FirewallTriggerInBody as err:
+        record = logging.LogRecord("fastmcp", logging.ERROR, __file__, 1, "Error calling tool 'update_document'", None, (type(err), err, err.__traceback__))
+    server_module.LogValueFilter.filter(server_module.LogValueFilter(), record)
+    assert record.exc_info is None and "onboot" not in record.getMessage()
+    assert record.getMessage().endswith("text withheld from the log]")
+
+
+async def test_both_body_writers_tell_the_model_about_the_firewall_within_the_description_cap(server):
+    tools = {t.name: t for t in await list_tools(server)}
+    for name in ("create_document", "update_document"):
+        description = " ".join(tools[name].description.split())
+        assert len(tools[name].description) <= 900, name
+        assert "firewall" in description and "on<word>=" in description and "onboot=1" in description and '"onboot: 1"' in description, name
+
+
 # --------------------------------------------------------------------------
 # move_document
 # --------------------------------------------------------------------------

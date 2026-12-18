@@ -25,8 +25,8 @@ def test_version_is_the_version_of_the_pyproject_beside_the_module():
     assert re.fullmatch(r"\d+\.\d+\.\d+", VERSION)
 
 
-def test_this_release_is_1_7_2():
-    assert VERSION == "1.7.3"
+def test_this_release_is_1_7_4():
+    assert VERSION == "1.7.4"
 
 
 def test_the_version_is_read_from_the_given_file(tmp_path):

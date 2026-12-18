@@ -2,6 +2,42 @@
 
 All notable changes to this project are listed here, newest first, in the plain style of Keep a Changelog.
 
+## 1.7.4 (2026-12-18)
+
+A hotfix for a web firewall in front of Gorelo's API. Since 2026-12-17 a document write whose body holds text shaped like an HTML
+event handler, `on<word>=` (found by bisection: `onboot=1` from a Proxmox config inside a `<p>`), is answered with HTTP 403 and a
+short HTML page instead of JSON, and nothing is saved; the same text was saved on 2026-12-02, so the rule is new on Gorelo's side and
+the real fix is theirs. `update_document` sends the whole body on every update, `edits` included, so one such string anywhere in a
+document blocked every edit of it, and the error said only "unexpected response shape; refusing to guess". No tool and no contract
+changes: the server keeps 165 tools.
+
+### Fixed
+
+- A 403 or 406 whose body is a page that is not JSON (an HTML content type, or a body that does not parse as JSON) is now error kind
+  `firewall`, for every tool: "Gorelo's web firewall blocked this request (HTTP 403, HTML block page). Nothing was saved." (a read
+  says that nothing was changed, a delete that nothing was deleted), then advice that follows what the request carried: the known
+  trigger and how to reword it when it sent text (and, when it sent a document body, that the whole body is sent on every update),
+  a question to the user before a file is changed for an upload, and "tell the user" when it sent no text at all. It is never
+  retried and never quotes the page, the request or the key. An empty 403, a JSON 403, a Gorelo error envelope and every other
+  status keep the errors they had. A re-read after a write that the firewall blocks says so.
+- `create_document` and `update_document` scan the title, the alternate name and the body they would send (with `edits`: the stored
+  body with the edits applied) for the known trigger and refuse before the write, with nothing sent. The error names the parameter
+  to fix (`title`, `alternate_name`, `body` or `edits`) and quotes each place as JSON text with 20 characters on each side (a `...`
+  outside the quotes marks a cut, so the quoted text can be copied into a find); the tool never rewrites the text. For `edits` it
+  says whether the text was already stored or comes from the edits, and points to a whole reworded body when more places are
+  stored than one call of 50 edits can reach. A change of the star or the attachments sends no body, so a stored trigger does not
+  hold it up. The document text stays out of the server journal (`log_summary`).
+
+### Changed
+
+- `create_document` and `update_document` say: Gorelo's firewall blocks text shaped like on<word>= (for example onboot=1); write
+  such settings as "onboot: 1" or in words. Some other `update_document` wording is shorter, to stay within the 900-character cap.
+- The trigger patterns are one constant, `FIREWALL_TRIGGERS` in `tools/documents.py`, with the date and the evidence, so another one
+  can be added. The pattern: `on` at the start of a word, three or more letters (every HTML event handler name has at least three),
+  optional spaces and `=`, in any case, anywhere in the HTML (text, table cells, attribute names). `onboot: 1`, `online`, `one = two`
+  and `on = off` pass.
+- `docs/TROUBLESHOOTING.md` (quick table), `docs/OVERVIEW.md` and `docs/API-OBSERVED-BEHAVIOR.md` (entry 38) describe the block.
+
 ## 1.7.3 (2026-12-08)
 
 Gorelo published contract `533e6ec8e09e` on 2026-12-08: 172 operations (170 before) and 439 schemas (435). Everything below follows the

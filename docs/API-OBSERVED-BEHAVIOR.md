@@ -489,3 +489,21 @@ Superseded in part on 2026-12-04: the update became partial (entry 37).
   for its region code; it checks the answer against the read it made before the write. The old full-body approach (entries 6 and
   32) would leave a cleared field as it was.
 
+## 38. A web firewall blocks text shaped like an HTML event handler (2026-12-17)
+
+- Seen: the owner's document updates on 2026-12-17, and a bisection of the blocked body the same day.
+- Spec said: nothing about a firewall or about text that cannot be saved.
+- Production did: a `PATCH /v1/documents/{documentId}` whose body held `onboot=1` (a Proxmox setting inside a `<p>`) was
+  answered with HTTP 403 and a `text/html` page of about 179 bytes instead of a Gorelo envelope, and nothing was saved. The same
+  text had been saved on 2026-12-02, so the rule is new on Gorelo's side. The bisection pointed at text shaped like an HTML event
+  handler, `on<word>=`. Not blocked in the same tests: `; sleep 2;`, `qm guest cmd VMID ping`, paths under `/etc`,
+  `Optimize-Volume ... -Verbose`, `order=1`, `discard=on and ssd=1` and command code blocks. Not measured: spaces before the
+  `=`, capitals, other fields (a title) and other operations.
+- This server (1.7.4): the client reports a 403 or 406 whose body is a page that is not JSON as error kind `firewall`, never
+  retried and never quoting the page; its advice follows what the request carried (text to reword, a file to ask the user
+  about, or nothing to reword). `create_document` and `update_document` scan the title, the alternate name and the body they
+  would send for the known trigger (`FIREWALL_TRIGGERS` in `tools/documents.py`; the firewall reads the whole request, so a
+  title is inferred to block it as a body does, not measured) and refuse before the write, quoting each place.
+  `update_document` sends the whole body on every update, `edits` included, so text stored before the rule came in blocks
+  every later edit until it is reworded.
+
