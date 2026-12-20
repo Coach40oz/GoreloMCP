@@ -124,9 +124,9 @@ EMAIL_WHO = {
     "update_ticket": ("a status change may email the contact",),
     "create_ticket_comment": (
         "private (default) nobody",
-        "public the ticket contact and CCs",
+        "public the ticket contact and secondary contacts",  # the words of SendEmail's published text (1.7.5)
         "side_conversation that conversation's recipients",
-        "approval the approvers",
+        "approval the approver.",  # with the full stop: the sentence ends there and the next one starts "Tell the user who"
         "Tell the user who before posting anything not private",
     ),
     "create_ticket_side_conversation": (
@@ -182,6 +182,8 @@ EMAIL_WHO = {
     "update_ticket_approval": ("nothing is emailed",),
     "update_project_comment": ("nobody is notified",),
     "update_task_comment": ("nobody is notified",),
+    # 1.7.5: editing a private ticket note sends nothing, like the two project comment edits
+    "update_ticket_comment": ("nobody is notified",),
 }
 
 
@@ -377,7 +379,7 @@ async def test_every_destructive_tool_has_a_condition_phrase_a_delete_tool_by_de
 async def test_create_invoice_points_at_the_gated_approval_tool_with_the_gate_phrase_and_nowhere_else(server_factory):
     tools = await all_tools(server_factory)
     text = flat(tools["create_invoice"].description)
-    assert "for that use create_approved_invoice, when enabled." in text
+    assert "(approve: create_approved_invoice, when enabled)." in text  # shortened in the second fix round of 1.7.5
     assert "delete_invoice, when deletes are enabled" in text
     # the other invoice tools (list, get, export) never advertise a gated tool: a model that cannot see it must not be told to use it
     for name in ("list_invoices", "get_invoice", "export_invoice_pdf"):
@@ -533,21 +535,21 @@ async def test_the_task_id_pointers_use_the_same_phrase(server_factory):
 
 
 # --------------------------------------------------------------------------
-# attachments are the name and url upload_attachment returned, nothing else
+# attachments are the id upload_attachment returned (name optional); name and url only as a fallback
 # --------------------------------------------------------------------------
 
 
-async def test_every_attachments_parameter_says_to_pass_only_the_name_and_url_from_upload_attachment(server_factory):
+async def test_every_attachments_parameter_says_to_pass_the_id_from_upload_attachment_and_keeps_name_and_url_as_a_fallback(server_factory):
     tools = await all_tools(server_factory)
     with_attachments = {name for name, tool in tools.items() if "attachments" in tool.inputSchema["properties"]}
     assert with_attachments == {
         "create_project_comment", "create_ticket_comment", "create_time_entry", "update_document", "update_project_comment",
-        "update_task_comment",
+        "update_task_comment", "update_ticket_comment",  # update_ticket_comment: 1.7.5
     }
     for name in sorted(with_attachments):
         text = flat(tools[name].inputSchema["properties"]["attachments"]["description"])
-        assert re.search(r"Pass only (?:the )?name and url", text), (name, text)
-        assert "upload_attachment" in text, (name, text)
+        assert '"id"' in text and "upload_attachment" in text, (name, text)  # the id upload_attachment returned comes first
+        assert "name and url" in text, (name, text)  # name and url stay, for a fallback or a file already on the record
 
 
 # --------------------------------------------------------------------------

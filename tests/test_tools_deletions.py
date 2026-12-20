@@ -116,7 +116,8 @@ async def test_the_parameter_texts_carry_the_type_scale_the_offset_rule_and_the_
     assert "fails the whole call with a 403" in properties["type_ids"]["description"]
     assert all(len(p["description"]) <= 220 for p in properties.values())  # MAX_PARAM_DESCRIPTION_CHARS
     assert properties["since"]["description"].startswith("At or after this instant, UTC offset required")
-    assert "a record with no recorded last update is never listed" in properties["since"]["description"]
+    assert "a record with no last update is never listed" in properties["since"]["description"]
+    assert "Pass the newest DeletedOn you processed" in properties["since"]["description"]
     assert properties["page_size"]["description"] == "1-200, clamped."
     assert "same type_ids and since" in properties["cursor"]["description"]
     assert "until has_more is false" in properties["cursor"]["description"]
@@ -126,20 +127,23 @@ def test_the_docstring_gives_what_the_model_must_know():
     doc = flat(inspect.getdoc(deletions_module.list_deletions))
     for phrase in (
         "Not a history: each record appears once, with its latest deletion",
-        "a record restored in the Gorelo app leaves the list",
-        "Id is text: a number for clients, contacts and contracts, a GUID for the others",
-        "DeletedOn is the record's last update, so it can move later if the record is edited; since is inclusive",
-        "A contact is also listed when its client was deleted, a task when its project was",
+        "a restored record leaves the list",
+        "Deletions never expire here (the app's recycle bin shows 90 days): pass the newest DeletedOn you processed as since.",
+        "Id is text (number for clients, contacts, contracts; else a GUID)",
+        "DeletedOn is the record's last update (it can move later if edited); since is inclusive",
+        "A contact is also listed if its client was deleted, a task if its project was",
         "A voided invoice is not deleted.",
-        "clients Clients, contacts Contacts, contracts, items and invoices Billing, tickets Tickets, custom assets Assets, projects and tasks Project",
-        "A type the key cannot read fails the call with a 403, code 070208 on type_ids",
+        "Scopes: Clients, Contacts, Billing (contracts, items, invoices), Tickets, Assets (custom assets), Project (projects, tasks)",
+        "A type the key cannot read: 403, code 070208 on type_ids",
+        # a read tool says so, like every other read tool: 1.7.5 had dropped the line to make room for the retention text
         "Side effects: None (read-only).",
         "Paging: pass next_cursor back as cursor with the SAME filters until has_more is false.",
     ):
         assert phrase in doc, phrase
+    assert doc.index("Side effects: None (read-only).") < doc.index("Paging:")  # the place it had in 1.7.4: before the paging line
     assert doc.startswith("List records deleted in Gorelo")
     assert len(doc.split("; returns")[0]) < 320  # the catalog cuts a longer first sentence
-    assert len(doc) <= 900  # MAX_TOOL_DESCRIPTION_CHARS of tests/test_integration.py
+    assert len(doc) <= 900  # MAX_TOOL_DESCRIPTION_CHARS of tests/test_integration.py (898 since the second fix round of 1.7.5)
 
 
 def test_no_text_of_the_module_carries_an_em_or_en_dash():

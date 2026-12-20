@@ -178,7 +178,7 @@ def submission_row(sub_id=SUB, client_id=CLIENT, title="Head office", **extra):
 def submission_detail(sub_id=SUB, **extra):
     """A StructuredDocumentSubmissionDetailModel: the row plus its Attachments."""
     row = submission_row(sub_id)
-    row["Attachments"] = [{"Name": "plan.pdf", "Url": FILE_URL}]
+    row["Attachments"] = [{"Id": None, "Name": "plan.pdf", "Url": FILE_URL}]  # a read returns Id null (contract 6152d33c2f82)
     row.update(extra)
     return row
 

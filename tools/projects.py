@@ -20,6 +20,13 @@ replaces the files outright (the tool reads the comment first and refuses to dro
 remove_attachment_names), UpdatedByName is the editor. Gorelo refuses a public comment (409 ResourceUpdateBlocked),
 notifies nobody and records the edit as UpdatedOn.
 
+Since contract 6152d33c2f82 (2026-12-10) an attachments entry of a comment may be {"id"} (the Id of upload_attachment,
+name optional: it renames the file) instead of name and url; Gorelo ignores a Url sent with an Id, so the tool never
+sends one. A file that is already on the comment can only be named by its name and url from the comment read (reads
+return Id null), so an id entry is always a new file and never keeps a current one (the drop check counts it as new).
+The read-back after an update checks the number of attachments and every name that is known; a file named by its id
+alone has no known name until Gorelo shows it. Not probed: attaching by id on a project or task comment.
+
 Not exposed on purpose: project delete and section delete (DELETE /v1/projects/{projectId} and
 DELETE /v1/projects/{projectId}/sections/{sectionId}). Each one soft-deletes every task under it.
 
@@ -95,7 +102,8 @@ Ops owned by this module:
 """
 
 import re
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -413,26 +421,66 @@ def _query(filters: dict[str, Any], field_map: dict[str, str]) -> dict[str, Any]
 
 
 # The schema FastMCP shows the model is built from this class, so it carries no docstring and no field
-# descriptions (they would be sent with every tool list); the attachments parameter says what name and url are.
+# descriptions (they would be sent with every tool list); the attachments parameter says what id, name and url are.
 class CommentAttachment(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str
-    url: str
+    id: str | None = None
+    name: str | None = None
+    url: str | None = None
+
+
+_ATTACHMENT_FORM = (
+    'pass {"id": <id from upload_attachment>} (name optional, to rename the file), or name and url together'
+)
+
+
+def _attachment_entry(where: str, item: Any) -> dict[str, str]:
+    """One attachments entry as Gorelo's wire object, checked.
+
+    With an id: {"Id": id} plus "Name" when a name was given, never a Url (Gorelo ignores it when an Id is sent, so the
+    full {id, name, url} that upload_attachment returned is accepted and its url dropped). Without an id: {"Name",
+    "Url"}, both required (the deprecated way, and the one that names a file that is already on the record)."""
+    if isinstance(item, BaseModel):
+        data = item.model_dump()
+    elif isinstance(item, Mapping):
+        unknown = sorted(str(key) for key in item if key not in ("id", "name", "url"))
+        if unknown:
+            raise ValueError(f"{where}: unexpected key(s) {', '.join(unknown)}; {_ATTACHMENT_FORM}")
+        data = dict(item)
+    else:
+        raise ValueError(f"{where}: expected an object with id (or name and url), got {describe_value(item)}")
+    given = {key: data[key] for key in ("id", "name", "url") if data.get(key) is not None}
+    for label in ("name", "url"):
+        if label in given and (not isinstance(given[label], str) or not given[label].strip()):
+            raise ValueError(f"{where}.{label}: must not be empty or whitespace only")
+    if "id" in given:
+        entry = {"Id": guid(f"{where}.id", given["id"])}
+        if "name" in given:
+            entry["Name"] = given["name"]
+        return entry
+    if not given:
+        raise ValueError(f"{where}: needs an id (or name and url together); {_ATTACHMENT_FORM}")
+    for label in ("url", "name"):
+        if label not in given:
+            raise ValueError(f"{where}: missing {label}; without an id, name and url go together ({_ATTACHMENT_FORM})")
+    return {"Name": given["name"], "Url": given["url"]}
 
 
 def _attachments(items: list[CommentAttachment] | None) -> list[dict[str, str]] | None:
-    """Gorelo's Attachments: [{"Name", "Url"}]. None stays None; an empty list or a blank part is an error."""
+    """Gorelo's Attachments: [{"Id"[, "Name"]}] or [{"Name", "Url"}]. None stays None; an empty list or a blank part is
+    an error."""
     if items is None:
         return None
     non_empty("attachments", items)
-    return [
-        {
-            "Name": non_empty(f"attachments[{index}].name", item.name),
-            "Url": non_empty(f"attachments[{index}].url", item.url),
-        }
-        for index, item in enumerate(items)
-    ]
+    entries = [_attachment_entry(f"attachments[{index}]", item) for index, item in enumerate(items)]
+    seen: dict[str, int] = {}
+    for index, entry in enumerate(entries):
+        if "Id" in entry:
+            if entry["Id"] in seen:
+                raise ValueError(f"attachments[{index}]: repeats attachments[{seen[entry['Id']]}] (same id)")
+            seen[entry["Id"]] = index
+    return entries
 
 
 def _conversation_types(values: list[str] | None) -> list[str] | None:
@@ -1028,7 +1076,7 @@ async def create_project_comment(
     ] = None,
     attachments: Annotated[
         list[CommentAttachment] | None,
-        Field(description="Files to attach. Pass only the name and url from upload_attachment, unchanged."),
+        Field(description='Files to attach. Pass {"id"} from upload_attachment (name optional, renames the file); name and url together only as a fallback.'),
     ] = None,
     created_by_name: Annotated[
         str | None,
@@ -1165,8 +1213,10 @@ def _url_key(url: str) -> str:
     return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path}"
 
 
-def _attachment_pairs(items: list[CommentAttachment] | None) -> list[tuple[str, str]] | None:
-    """The (name, url) pairs of the attachments parameter, checked. [] is an error: nothing is removed by omission."""
+def _attachment_pairs(items: list[CommentAttachment] | None) -> list[tuple[str, str] | dict[str, str]] | None:
+    """The attachments parameter, checked: a (name, url) pair for a file named by its url (the current files of the
+    comment, or the deprecated way to add one) and a wire dict {"Id"[, "Name"]} for a new file named by its upload id.
+    [] is an error: nothing is removed by omission."""
     if items is None:
         return None
     if not items:
@@ -1174,17 +1224,24 @@ def _attachment_pairs(items: list[CommentAttachment] | None) -> list[tuple[str, 
             "attachments: an empty list is not accepted because the list replaces the stored one; to remove files "
             "name them in remove_attachment_names (naming every current file removes them all)"
         )
-    pairs: list[tuple[str, str]] = []
+    pairs: list[tuple[str, str] | dict[str, str]] = []
     seen: dict[tuple[str, str], int] = {}
+    seen_ids: dict[str, int] = {}
     for index, item in enumerate(items):
-        name, url = item.name, item.url
-        if not name.strip():
-            raise ValueError(f"attachments[{index}].name: must not be empty or whitespace only")
+        entry = _attachment_entry(f"attachments[{index}]", item)
+        if "Id" in entry:
+            if entry["Id"] in seen_ids:
+                raise ValueError(f"attachments[{index}]: repeats attachments[{seen_ids[entry['Id']]}] (same id)")
+            seen_ids[entry["Id"]] = index
+            pairs.append(entry)
+            continue
+        name, url = entry["Name"], entry["Url"]
         parts = urlsplit(url)
         if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
             raise ValueError(
                 f"attachments[{index}].url: expected the http or https url that upload_attachment returned "
-                f"(or the one the comment read shows for a current attachment), got {describe_value(url)}"
+                f"(or the one the comment read shows for a current attachment; a new file is better passed by its id), "
+                f"got {describe_value(url)}"
             )
         key = (name, _url_key(url))
         if key in seen:
@@ -1238,13 +1295,54 @@ def _current_attachments(record: Any, op_key: str) -> list[dict[str, str]]:
 
 
 def _keys(rows: list[dict[str, str]]) -> list[tuple[str, str]]:
-    return [(row["Name"], _url_key(row["Url"])) for row in rows]
+    """(name, url without its query) of each attachment; a new file named by its upload id has no url yet and keys on
+    its id, so it never equals a current file."""
+    return [("\0id", row["Id"]) if "Id" in row else (row["Name"], _url_key(row["Url"])) for row in rows]
+
+
+def _expected_files(
+    current: list[dict[str, str]], final: list[dict[str, str]]
+) -> tuple[list[str], int, frozenset[tuple[str, str]], frozenset[tuple[str, str]], int]:
+    """What the read-back must show of the list that was sent, given the current list.
+
+    (known names, number of files, url keys of the current files that are kept, url keys of the current files that are
+    dropped, number of new files). A file named by its upload id alone has no known name until Gorelo shows it, and none
+    is invented. A row of `final` with a url that matches a current file is that file kept; any other row is new."""
+    current_keys = {_url_key(row["Url"]) for row in current}
+    kept = {_url_key(row["Url"]) for row in final if "Url" in row and _url_key(row["Url"]) in current_keys}
+    new = sum(1 for row in final if "Url" not in row or _url_key(row["Url"]) not in current_keys)
+    return (
+        [row["Name"] for row in final if "Name" in row],
+        len(final),
+        frozenset(kept),
+        frozenset(current_keys - kept),
+        new,
+    )
+
+
+def _shows_files(shown: Any, expected: tuple[list[str], int, frozenset[str], frozenset[str], int]) -> bool:
+    """True when the Attachments of a read-back have the expected number of files, every known name, none of the current
+    files that were dropped (by url without its query) and exactly as many files outside the kept ones as new files were
+    sent. An unchanged read-back after a drop plus an id entry therefore fails."""
+    names, total, kept, dropped, new = expected
+    if not isinstance(shown, list) or len(shown) != total:
+        return False
+    if not all(
+        isinstance(row, dict) and isinstance(row.get("Name"), str) and isinstance(row.get("Url"), str) for row in shown
+    ):
+        return False
+    keys = [_url_key(row["Url"]) for row in shown]
+    return (
+        not (Counter(names) - Counter(row["Name"] for row in shown))
+        and not any(key in dropped for key in keys)
+        and sum(1 for key in keys if key not in kept) == new
+    )
 
 
 def _final_attachments(
     comment_id: str,
     current: list[dict[str, str]],
-    given: list[tuple[str, str]] | None,
+    given: list[tuple[str, str] | dict[str, str]] | None,
     drops: list[str] | None,
 ) -> list[dict[str, str]]:
     """The whole attachment list to send, from the current list, the list the caller gave and the names to drop.
@@ -1252,7 +1350,8 @@ def _final_attachments(
     Without `given`, the list is the current one minus the rows of the dropped names (urls from the read); a dropped name
     that more than one current attachment carries is refused, because it does not say which one. With `given`, an entry
     that matches a current attachment (same name and same url without its query) is that attachment (the url of the READ is
-    sent, it is the fresher one) and any other entry is a new file. Each current attachment that is neither kept nor named
+    sent, it is the fresher one) and any other entry is a new file; an entry with an upload id is always a new file and
+    never keeps a current one. Each current attachment that is neither kept nor named
     in `drops` is refused: nothing is dropped silently. The result may be empty only when `drops` names every current
     attachment (the caller said so)."""
     keys = _keys(current)
@@ -1280,7 +1379,11 @@ def _final_attachments(
         by_key = dict(zip(keys, current))
         final = []
         kept: set[tuple[str, str]] = set()
-        for name, url in given:
+        for entry in given:
+            if isinstance(entry, dict):  # a new file named by its upload id: never a current one
+                final.append(dict(entry))
+                continue
+            name, url = entry
             key = (name, _url_key(url))
             if key in by_key:
                 kept.add(key)
@@ -1333,8 +1436,8 @@ async def update_project_comment(
     attachments: Annotated[
         list[CommentAttachment] | None,
         Field(
-            description="The COMPLETE new list (max 100). Pass only name and url: new files as upload_attachment returned "
-            "them, current ones as get_project_comment shows them. One left out is refused unless named in "
+            description='The COMPLETE new list (max 100). New files: {"id"} from upload_attachment (name optional). '
+            "Current ones: name and url as get_project_comment shows them. One left out is refused unless named in "
             "remove_attachment_names."
         ),
     ] = None,
@@ -1370,16 +1473,16 @@ async def update_project_comment(
         )
     path_params = {"projectId": pid, "commentId": cid}
     client = client_of(ctx)
-    expected: list[str] | None = None  # the file names the read-back must show (None: files are not touched)
+    expected: tuple[list[str], int, frozenset[str], frozenset[str], int] | None = None  # (known names, file count) the read-back must show (None: untouched)
     if files is not None or drops is not None:
         before = await client.get_one(GET_PROJECT_COMMENT, path_params=path_params, tool="update_project_comment")
         current = _current_attachments(
             expect_object(before, GET_PROJECT_COMMENT, tool="update_project_comment"), GET_PROJECT_COMMENT
         )
         final = _final_attachments(cid, current, files, drops)
-        if _keys(final) != _keys(current):
+        if any("Id" in row for row in final) or _keys(final) != _keys(current):
             wire["Attachments"] = final
-            expected = sorted(row["Name"] for row in final)
+            expected = _expected_files(current, final)
         elif body is None:
             raise ValueError("nothing to change: the comment already has exactly that attachment list")
     written = await client.patch(UPDATE_PROJECT_COMMENT, path_params=path_params, json_body=wire, tool="update_project_comment")
@@ -1388,12 +1491,6 @@ async def update_project_comment(
         ctx, GET_PROJECT_COMMENT, path_params=path_params, tool="update_project_comment", written_id=cid
     )
     if expected is not None and "warning" not in record:
-        shown = record.get("Attachments")
-        names = (
-            sorted(row["Name"] for row in shown if isinstance(row, dict) and isinstance(row.get("Name"), str))
-            if isinstance(shown, list)
-            else None
-        )
-        if names != expected:
+        if not _shows_files(record.get("Attachments"), expected):
             raise _unconfirmed(UPDATE_PROJECT_COMMENT, "the comment read after the edit does not show the files that were asked for")
     return record

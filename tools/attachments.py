@@ -1,11 +1,14 @@
 """Attachment upload, multipart (toolset "tickets").
 
 upload_attachment stores a file against an existing ticket, task, project or document and returns the
-{name, url} pair that a comment takes in its attachments (create_ticket_comment for a ticket; for a task or a
-project create_project_comment makes a new comment, and update_task_comment or update_project_comment, since 1.5.0, add
-the file to a PRIVATE comment that already exists, with the complete list of its files) or that update_document takes
-in its attachments (a document; the url can also go in an img tag in the body of the document): the note in the result
-names the right one. The file
+{id, name, url} the file is attached by. Since contract 6152d33c2f82 (2026-12-10) Gorelo answers an Id with the upload
+and every attachments entry takes it: pass {"id": ...} (the name is optional and renames the file; the url is ignored
+when an id is sent, and attaching by url is deprecated but still works). The entry goes in the attachments of
+create_ticket_comment for a ticket; for a task or a project create_project_comment makes a new comment, and
+update_task_comment or update_project_comment, since 1.5.0, add the file to a PRIVATE comment that already exists, with
+the complete list of its files; update_document takes it for a document (the url can also go in an img tag in the body
+of the document); create_time_entry takes it too. The note in the result names the right one. "id" is left out of the
+result only when Gorelo's answer has no usable uuid (nothing is invented); the note then says to pass name and url. The file
 arrives inline (base64 or UTF-8 text): the tool never fetches a URL, so it cannot be used to make the
 server request an address of the caller's choosing.
 
@@ -90,12 +93,22 @@ DOCUMENT_IMAGE_NOTE = " For an image in the body, use the url in an img tag in t
 _MEDIA_TYPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*")
 
 
-def next_step_note(item_type: str) -> str:
-    """The note that travels with the result: what to do with name and url, by item_type."""
+def next_step_note(item_type: str, *, has_id: bool = True) -> str:
+    """The note that travels with the result: what to do with id (or name and url), by item_type."""
+    if has_id:
+        how = (
+            'Pass {"id": <id>} (name optional: it renames the file; leave the url out) as one entry of the '
+            f"attachments of {NEXT_STEP[item_type]}; url with name only as a fallback. The url carries a "
+            "time-limited access token: do not store the url. "
+        )
+    else:
+        how = (
+            "Gorelo gave no usable id for this upload. The url carries a time-limited access token. Pass name and url "
+            f"together, unchanged, as one entry of the attachments of {NEXT_STEP[item_type]}; do not store the url. "
+        )
     return (
-        "The url carries a time-limited access token. Pass name and url together, unchanged, as one entry of the "
-        f"attachments of {NEXT_STEP[item_type]}; do not store the url. "
-        f"Until {CARRIER[item_type]} carries it the file stays orphaned on the record."
+        how
+        + f"Until {CARRIER[item_type]} carries it the file stays orphaned on the record."
         + (DOCUMENT_IMAGE_NOTE if item_type == "document" else "")
     )
 
@@ -293,7 +306,7 @@ async def upload_attachment(
     ] = None,
     content_type: Annotated[str | None, Field(description="Media type; omit to guess from the filename.")] = None,
 ) -> dict:
-    """Upload a file to a ticket, task, project or document; returns name and url to pass, together and unchanged, in a comment's attachments (update_document's for a document; the result's note names the tool). Give exactly one of content_base64 or content_text (max 10 MB decoded); URLs are never fetched. The url has a time-limited token: attach soon, do not store it. An unattached file stays orphaned (no API delete). Nothing is emailed. If a call fails or times out the file may already be stored: do not upload again without asking the user."""
+    """Upload a file to a ticket, task, project or document; returns id, name and url: pass {"id": id} (name optional, renames the file) as an entry of a comment's attachments (update_document's for a document; the result's note names the tool), name and url only as a fallback. Give exactly one of content_base64 or content_text (max 10 MB decoded); URLs are never fetched. The url has a time-limited token: attach soon, do not store it. An unattached file stays orphaned (no API delete). Nothing is emailed. If a call fails or times out the file may already be stored: do not upload again without asking the user."""
     kind = _item_type(item_type)
     _toolset_on(ctx, item_type)
     item = guid("item_id", item_id)
@@ -315,4 +328,9 @@ async def upload_attachment(
     missing = [label for label in ("Name", "Url") if not _usable_text(record.get(label))]
     if missing:
         raise _not_confirmed(f"Gorelo answered success but its answer has no usable {' and '.join(missing)}", None)
-    return {"name": record["Name"], "url": record["Url"], "note": next_step_note(item_type)}
+    try:
+        upload_id: str | None = guid("Id", record.get("Id"))
+    except ValueError:
+        upload_id = None  # Gorelo gave none (an older answer): nothing is invented
+    result = {"id": upload_id} if upload_id is not None else {}
+    return {**result, "name": record["Name"], "url": record["Url"], "note": next_step_note(item_type, has_id=upload_id is not None)}

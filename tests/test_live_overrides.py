@@ -168,7 +168,7 @@ def test_the_description_says_what_the_file_is_for_how_to_drop_an_entry_and_what
     assert "move it to retired with the five keys listed above" in text
 
 
-def test_the_raw_index_is_the_spec_of_2026_12_08_and_still_mirrors_the_published_spec():
+def test_the_raw_index_is_the_spec_of_2026_12_20_and_still_mirrors_the_published_spec():
     raw = raw_index()
     # 96 on 2026-10-02, plus the two payments operations of 2026-10-08, plus the five of 2026-10-12 (api keys list and revoke,
     # custom asset create and update, custom asset hardware types); the 2026-10-14 spec (contract 1b1c0cec0e9a) added no
@@ -180,9 +180,17 @@ def test_the_raw_index_is_the_spec_of_2026_12_08_and_still_mirrors_the_published
     # the 2026-11-05 spec (contract b0850edb962d) added one operation (GET /v1/tickets/sla/policies) and four schemas (170 and 435 in all)
     # the 2026-12-04 spec (contract 46a5742d3069) added no operation or schema: it made the contact update partial
     # the 2026-12-08 spec (contract 533e6ec8e09e) added two operations (the contact tag writes) and four schemas (172 and 439 in all)
-    assert len(raw["ops"]) == 172 and raw["op_count"] == 172
-    assert len(raw["schemas"]) == 439
-    assert raw["contract_sha256"].startswith("533e6ec8e09e") and raw["sha256"] != PREVIOUS_SPEC_SHA256
+    # the 2026-12-12 spec (contract 359395fc669e) added no operation and one schema, SlaResolutionModel (one more than the 439 above); the
+    # 2026-12-15 spec (contract 732a9fee8c84) added one operation (PATCH /v1/tickets/{ticketId}/comments/{commentId}) and three
+    # schemas (UpdateCommentCommand, UpdateCommentResult and its envelope): 173 and 443 in all
+    assert len(raw["ops"]) == 173 and raw["op_count"] == 173
+    # the 2026-12-20 spec (contract b20ea105cdf6) added no operation and two schemas, removed one: 444 in all
+    assert len(raw["schemas"]) == 444
+    # the 2026-12-10 spec (contract 6152d33c2f82) added no operation or schema: three attachment schemas gained an optional Id
+    # the 2026-12-11 spec (contract 844248224839) added no operation or schema: POST /v1/tickets gained Number and DisplayNumber
+    # the 2026-12-15 spec (contract 732a9fee8c84) added the optional request header Idempotency-Key on POST /v1/tickets (header_params)
+    # the 2026-12-20 spec (contract b20ea105cdf6) changed the POST /v1/alerts answer and the POST /v1/contacts PrimaryEmail
+    assert raw["contract_sha256"].startswith("b20ea105cdf6") and raw["sha256"] != PREVIOUS_SPEC_SHA256
     for collection, published_as in PUBLISHED_AS.items():
         assert published_as in raw["ops"] and collection not in raw["ops"]
         name = RETIRED[collection][1]
@@ -241,7 +249,7 @@ def test_no_active_override_is_caught_up_by_the_published_spec_or_stale():
 
 def test_nothing_is_swapped_in_the_loaded_index(spec_index):
     raw = raw_index()
-    assert dict(spec_index.override_ops) == {} and len(spec_index.ops) == 172  # 170 until the 2026-12-08 spec, 169 until the 2026-11-05 spec, 125 until the 2026-10-29 spec
+    assert dict(spec_index.override_ops) == {} and len(spec_index.ops) == 173  # 172 until the 2026-12-15 spec, 170 until the 2026-12-08 spec, 169 until the 2026-11-05 spec, 125 until the 2026-10-29 spec
     assert list(spec_index.ops) == list(raw["ops"])  # the published operations, in the published order
     assert spec_index.overrides_path == DEFAULT_OVERRIDES_PATH  # the file was read; it swaps nothing
     assert all(op.overridden_from is None and op.is_live_override is False for op in spec_index.ops.values())

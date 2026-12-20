@@ -62,6 +62,18 @@ def assert_alert_advice(text):
     assert "retrying is safe" not in text and "may or may not have been applied" not in text
 
 
+NEW_ID = uid(77)
+NEW_PATH = f"{ALERTS}/{NEW_ID}"
+
+
+def new_alert(mock_gorelo, *, data=None, record=None):
+    """Gorelo's answer since contract b20ea105cdf6: POST gives Data {"Id"}, and the read-back GET gives the alert."""
+    mock_gorelo.on("POST", ALERTS, envelope({"Id": NEW_ID} if data is None else data))
+    row = record if record is not None else alert_row(77)
+    mock_gorelo.on("GET", NEW_PATH, envelope(row))
+    return row
+
+
 # --------------------------------------------------------------------------
 # Declaration
 # --------------------------------------------------------------------------
@@ -69,9 +81,11 @@ def assert_alert_advice(text):
 
 def test_post_alert_is_declared_as_a_core_write_tool_over_post_alerts(spec_index):
     spec = next(s for s in REGISTRY.specs if s.name == "post_alert")
-    assert (spec.toolset, spec.kind, spec.ops) == ("core", "write", ["POST /v1/alerts"])
+    assert (spec.toolset, spec.kind, spec.ops) == ("core", "write", ["POST /v1/alerts", "GET /v1/alerts/{alertId}"])
     assert spec.destructive_hint is False
-    assert "POST /v1/alerts" in spec_index.ops and not set(spec.ops) & FORBIDDEN_OPS
+    assert set(spec.ops) <= set(spec_index.ops) and not set(spec.ops) & FORBIDDEN_OPS
+    assert spec_index.op("POST /v1/alerts").response["data"] == "CreateAlertResult"
+    assert set(spec_index.schema("CreateAlertResult")["fields"]) == {"Id"}
 
 
 def test_every_field_map_path_is_a_body_field_of_the_op(spec_index):
@@ -132,7 +146,8 @@ def test_the_docstring_states_the_side_effects_and_what_to_do_when_a_call_fails(
     assert "cannot be deleted through the API" in doc and "cannot be listed" not in doc
     assert "do not post it again until list_alerts" in doc and "ask the user first" in doc
     assert "(newest first, no client_ids filter: external alerts carry no client id)" in doc
-    assert 'returns {"ok": true}' in doc
+    assert doc.startswith("Post an external alert for a client's resource; returns the new alert, read back by its Id")
+    assert 'returns {"ok": true}' not in doc
 
 
 # --------------------------------------------------------------------------
@@ -140,32 +155,32 @@ def test_the_docstring_states_the_side_effects_and_what_to_do_when_a_call_fails(
 # --------------------------------------------------------------------------
 
 
-async def test_post_alert_posts_the_three_required_fields_and_the_severity_and_returns_ok_true(server, mock_gorelo):
-    mock_gorelo.on("POST", ALERTS, envelope(True))
+async def test_post_alert_posts_the_three_required_fields_and_the_severity_and_returns_the_alert_read_back(server, mock_gorelo):
+    row = new_alert(mock_gorelo)
     result = await call_tool(server, "post_alert", GIVEN)
-    assert result == {"ok": True}
-    assert len(mock_gorelo.requests) == 1
-    request = mock_gorelo.last
+    assert result == row
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("POST", ALERTS), ("GET", NEW_PATH)]
+    request = mock_gorelo.requests[0]
     assert (request.method, request.path, request.query) == ("POST", ALERTS, {})
     assert request.json == {"Name": "Disk usage above 90%", "ClientId": 9101, "Resource": "SRV-DB-01", "Severity": 2}
 
 
 async def test_post_alert_uses_the_path_without_a_trailing_slash(server, mock_gorelo):
     # the legacy tool posted to /alerts/ (the July path); the spec path is /v1/alerts
-    mock_gorelo.on("POST", ALERTS, envelope(True))
+    new_alert(mock_gorelo)
     await call_tool(server, "post_alert", GIVEN)
-    assert mock_gorelo.last.raw_path == "/v1/alerts"
+    assert mock_gorelo.requests[0].raw_path == "/v1/alerts"
 
 
 async def test_post_alert_sends_the_description_when_given_and_only_then(server, mock_gorelo):
-    mock_gorelo.on("POST", ALERTS, envelope(True))
+    new_alert(mock_gorelo)
     await call_tool(server, "post_alert", {**GIVEN, "description": "C: is at 93 percent"})
-    assert mock_gorelo.last.json == {
+    assert mock_gorelo.requests[0].json == {
         "Name": "Disk usage above 90%", "ClientId": 9101, "Resource": "SRV-DB-01", "Severity": 2,
         "Description": "C: is at 93 percent",
     }
     await call_tool(server, "post_alert", GIVEN)
-    assert "Description" not in mock_gorelo.last.json
+    assert "Description" not in mock_gorelo.requests[-2].json
 
 
 @pytest.mark.parametrize(
@@ -173,13 +188,13 @@ async def test_post_alert_sends_the_description_when_given_and_only_then(server,
     [("agent_asset_id", "AgentAssetId"), ("custom_asset_id", "CustomAssetId"), ("uptime_id", "UptimeId")],
 )
 async def test_post_alert_sends_the_one_subject_as_a_canonical_guid_under_its_pascal_name(server, mock_gorelo, param, field):
-    mock_gorelo.on("POST", ALERTS, envelope(True))
-    assert await call_tool(server, "post_alert", {**GIVEN, param: uid(5).upper()}) == {"ok": True}
-    assert mock_gorelo.last.json == {
+    row = new_alert(mock_gorelo)
+    assert await call_tool(server, "post_alert", {**GIVEN, param: uid(5).upper()}) == row
+    assert mock_gorelo.requests[0].json == {
         "Name": "Disk usage above 90%", "ClientId": 9101, "Resource": "SRV-DB-01", "Severity": 2, field: uid(5),
     }
     await call_tool(server, "post_alert", GIVEN)
-    assert not {"AgentAssetId", "CustomAssetId", "UptimeId"} & set(mock_gorelo.last.json)
+    assert not {"AgentAssetId", "CustomAssetId", "UptimeId"} & set(mock_gorelo.requests[-2].json)
 
 
 @pytest.mark.parametrize(
@@ -211,10 +226,19 @@ async def test_a_gorelo_400_about_a_subject_names_the_snake_case_parameter(serve
 
 @pytest.mark.parametrize("severity", [1, 2, 3, 4])
 async def test_each_severity_from_1_to_4_is_sent_as_a_number(server, mock_gorelo, severity):
-    mock_gorelo.on("POST", ALERTS, envelope(True))
+    new_alert(mock_gorelo)
     await call_tool(server, "post_alert", {**GIVEN, "severity": severity})
-    assert mock_gorelo.last.json["Severity"] == severity
-    assert isinstance(mock_gorelo.last.json["Severity"], int) and not isinstance(mock_gorelo.last.json["Severity"], bool)
+    sent = mock_gorelo.requests[0].json
+    assert sent["Severity"] == severity
+    assert isinstance(sent["Severity"], int) and not isinstance(sent["Severity"], bool)
+
+
+async def test_the_old_answer_data_true_gives_ok_true_and_reads_nothing_back(server, mock_gorelo):
+    # the answer before contract b20ea105cdf6: it stays accepted, so a Gorelo that goes back cannot make a created alert look failed
+    mock_gorelo.on("POST", ALERTS, envelope(True))
+    result = await call_tool(server, "post_alert", GIVEN)
+    assert result == {"ok": True}
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("POST", ALERTS)]
 
 
 async def test_the_result_is_an_object_never_a_bare_boolean(server, mock_gorelo):
@@ -223,25 +247,84 @@ async def test_the_result_is_an_object_never_a_bare_boolean(server, mock_gorelo)
     assert isinstance(result, dict) and result["ok"] is True
 
 
+async def test_the_alert_is_read_back_by_the_id_gorelo_answered_and_returned_unchanged(server, mock_gorelo):
+    row = new_alert(mock_gorelo, record=alert_row(77, Status={"Id": 1, "Name": "New"}, Extra="kept"))
+    assert await call_tool(server, "post_alert", GIVEN) == row
+    assert [(r.method, r.path, r.query) for r in mock_gorelo.requests] == [("POST", ALERTS, {}), ("GET", NEW_PATH, {})]
+
+
+async def test_other_keys_next_to_the_id_are_ignored(server, mock_gorelo):
+    row = new_alert(mock_gorelo, data={"Id": NEW_ID, "Number": 5, "Note": "x"})
+    assert await call_tool(server, "post_alert", GIVEN) == row
+    assert len(mock_gorelo.requests) == 2
+
+
+async def test_an_uppercase_id_is_read_back_in_its_canonical_lowercase_form(server, mock_gorelo):
+    row = new_alert(mock_gorelo, data={"Id": NEW_ID.upper()})
+    assert await call_tool(server, "post_alert", GIVEN) == row
+    assert mock_gorelo.requests[1].path == NEW_PATH  # lowercase, as every other tool sends a GUID
+
+
+@pytest.mark.parametrize(
+    "failure, fragment",
+    [
+        (error_envelope(404, [("070202", "The requested resource was not found.")]), "404"),
+        (error_envelope(500, [("010101", "Boom.")]), "500"),
+    ],
+)
+async def test_a_failing_read_back_returns_the_id_and_a_warning_and_never_posts_again(server, mock_gorelo, failure, fragment):
+    mock_gorelo.on("POST", ALERTS, envelope({"Id": NEW_ID}))
+    mock_gorelo.on("GET", NEW_PATH, failure)
+    result = await call_tool(server, "post_alert", GIVEN)
+    assert set(result) == {"Id", "warning"} and result["Id"] == NEW_ID
+    assert fragment in result["warning"] and "Do not repeat the write" in result["warning"]
+    assert len([r for r in mock_gorelo.requests if r.method == "POST"]) == 1
+
+
+async def test_a_read_back_that_times_out_returns_the_warning_and_the_post_is_sent_once(server, mock_gorelo):
+    mock_gorelo.on("POST", ALERTS, envelope({"Id": NEW_ID}))
+    mock_gorelo.on("GET", NEW_PATH, httpx.ReadTimeout("slow"))
+    result = await call_tool(server, "post_alert", GIVEN)
+    assert set(result) == {"Id", "warning"}
+    assert len([r for r in mock_gorelo.requests if r.method == "POST"]) == 1
+
+
 @pytest.mark.parametrize(
     "data, found",
     [
         (False, "a boolean"),
         (None, "null"),
         ({}, "an empty object"),
-        ({"Id": 1}, "an object"),
+        ({"Id": None}, "an object"),
+        ({"Id": ""}, "an object"),
+        ({"Id": 5}, "an object"),
+        ({"Id": "not-a-uuid"}, "an object"),
+        ({"Id": NEW_ID.replace("-", "")}, "an object"),
+        ({"Id": f"{{{NEW_ID}}}"}, "an object"),
+        ({"Id": [NEW_ID]}, "an object"),
+        ({"Id": "urn:0123456789abcdef0123456789abcdef"}, "an object"),  # 36 characters, uuid.UUID strips the prefix
+        ({"Id": "{--0123456789abcdef0123456789abcdef}"}, "an object"),  # 36 characters, braces and hyphens stripped
+        ({"Id": "0a1b-2c3d-1111-4222-8333444455556666"}, "an object"),  # 36 characters, hyphens in the wrong places
         ("true", "a string"),
+        (NEW_ID, "a string"),
         (1, "a number"),
         ([], "an empty list"),
+        ([NEW_ID], "a list of 1 item"),
     ],
 )
-async def test_data_other_than_true_is_an_error_never_a_success_and_never_ok_false(server, mock_gorelo, data, found):
-    # Data false used to come back as {"ok": false, "warning": ...}; a write whose answer is not the expected one raises
+async def test_an_answer_that_is_neither_the_new_alerts_id_nor_true_is_an_error_with_no_read_back(server, mock_gorelo, data, found):
+    # a write whose answer is not the expected one raises; the alert may exist, so the alert-specific advice applies
     mock_gorelo.on("POST", ALERTS, envelope(data))
     text = await call_tool_error(server, "post_alert", GIVEN)
-    assert text.startswith(f"Gorelo did not confirm post_alert (Gorelo answered success but its Data was {found}, not true).")
+    assert text.startswith(
+        f"Gorelo did not confirm post_alert (Gorelo answered success but its Data was {found}, "
+        "neither the new alert's Id nor true)."
+    )
     assert_alert_advice(text)
-    assert len(mock_gorelo.requests) == 1  # never repeated by the tool
+    assert NEW_ID not in text and "not-a-uuid" not in text  # the value is described, never quoted
+    for odd in ("0a1b2c3d1111", "8333444455556666"):  # the odd 36-character Ids are never quoted either
+        assert odd not in text
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("POST", ALERTS)]  # no read-back, no second post
 
 
 # --------------------------------------------------------------------------
@@ -425,10 +508,10 @@ async def test_a_rate_limited_post_says_it_was_not_processed_and_gives_no_alert_
     assert "rate limiting requests (HTTP 429) for post_alert" in text and "may already be posted" not in text
 
 
-async def test_post_alert_declares_no_read_so_it_makes_no_other_request(server, mock_gorelo):
-    mock_gorelo.on("POST", ALERTS, envelope(True))
+async def test_post_alert_sends_one_post_and_one_read_back_and_nothing_else(server, mock_gorelo):
+    new_alert(mock_gorelo)
     await call_tool(server, "post_alert", {**GIVEN, "description": "d"})
-    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("POST", ALERTS)]
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("POST", ALERTS), ("GET", NEW_PATH)]
 
 
 # --------------------------------------------------------------------------
@@ -496,7 +579,7 @@ def test_list_alerts_is_declared_as_a_core_read_tool_over_get_alerts(spec_index)
 def test_the_module_declares_exactly_the_four_alert_tools_and_names_every_op():
     names = {s.name: (s.kind, s.ops) for s in REGISTRY.specs if s.fn.__module__ == alerts_module.__name__}
     assert names == {
-        "post_alert": ("write", ["POST /v1/alerts"]),
+        "post_alert": ("write", ["POST /v1/alerts", "GET /v1/alerts/{alertId}"]),  # the read-back of the new alert
         "list_alerts": ("read", ["GET /v1/alerts"]),
         "get_alert": ("read", ["GET /v1/alerts/{alertId}"]),
         "set_alert_status": ("write", ["PATCH /v1/alerts", "GET /v1/tickets"]),  # the ticket reference lookup

@@ -14,6 +14,10 @@ and it uses cursor paging. The published text, in short:
 
 * Each record appears once, with its latest deletion; this is not a history. A record restored in the Gorelo app
   leaves the feed and shows in its normal list again.
+* Deletions do not expire (contract 732a9fee8c84, published text, not probed live): a deleted record stays in the feed
+  until it is restored, for every type, however long ago it was deleted. The recycle bin in the Gorelo app shows only
+  the last 90 days, but older deletions are still listed here. An agent asset leaves the feed when its agent is
+  installed again. Gorelo's advice: keep the newest DeletedOn processed and pass it as since next time.
 * DeletedOn is the deleted record's last update, so it can move later if the deleted record is edited. A record with
   no recorded last update has no deletion time and is not listed.
 * A contact is listed when it was deleted and also when its client was deleted (GET /v1/contacts stops listing a
@@ -107,8 +111,8 @@ async def list_deletions(
         str | None,
         Field(
             description=(
-                "At or after this instant, UTC offset required (for example 2026-10-01T00:00:00Z). "
-                "Omit for no time filter; a record with no recorded last update is never listed."
+                "At or after this instant, UTC offset required (for example 2026-10-01T00:00:00Z). Pass the newest "
+                "DeletedOn you processed. Omit it to read the whole feed; a record with no last update is never listed."
             )
         ),
     ] = None,
@@ -119,8 +123,8 @@ async def list_deletions(
     ] = None,
 ) -> dict:
     """List records deleted in Gorelo, oldest first, one page per call; returns {items, has_more, next_cursor, ...}.
-    Not a history: each record appears once, with its latest deletion; a record restored in the Gorelo app leaves the list. Id is text: a number for clients, contacts and contracts, a GUID for the others. DeletedOn is the record's last update, so it can move later if the record is edited; since is inclusive. A contact is also listed when its client was deleted, a task when its project was. A voided invoice is not deleted.
-    Read scope per type: clients Clients, contacts Contacts, contracts, items and invoices Billing, tickets Tickets, custom assets Assets, projects and tasks Project. A type the key cannot read fails the call with a 403, code 070208 on type_ids.
+    Not a history: each record appears once, with its latest deletion; a restored record leaves the list. Deletions never expire here (the app's recycle bin shows 90 days): pass the newest DeletedOn you processed as since. Id is text (number for clients, contacts, contracts; else a GUID). DeletedOn is the record's last update (it can move later if edited); since is inclusive. A contact is also listed if its client was deleted, a task if its project was. A voided invoice is not deleted.
+    Scopes: Clients, Contacts, Billing (contracts, items, invoices), Tickets, Assets (custom assets), Project (projects, tasks). A type the key cannot read: 403, code 070208 on type_ids.
     Side effects: None (read-only).
     Paging: pass next_cursor back as cursor with the SAME filters until has_more is false.
     """

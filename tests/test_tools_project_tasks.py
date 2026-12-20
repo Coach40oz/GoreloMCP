@@ -2278,3 +2278,149 @@ async def test_the_task_comment_body_tells_the_model_to_escape_angle_brackets(ds
     body = tools["update_task_comment"].inputSchema["properties"]["body"]["description"]
     assert body == "New comment body as HTML, not blank. It replaces the text; it cannot be cleared. " + ANGLE_BRACKET_TEXT
     assert len(body) <= 220
+
+
+# --------------------------------------------------------------------------
+# Attaching by the upload id (contract 6152d33c2f82, 2026-12-10)
+# --------------------------------------------------------------------------
+
+UPLOAD_ID = uid(41)
+FRESH = {"Name": "fresh.png", "Url": "https://files.example.test/u/fresh.png?t=9"}
+
+
+async def test_update_task_comment_keeps_a_current_file_by_url_and_adds_a_new_one_by_id(server, mock_gorelo):
+    route_edit(mock_gorelo, before=task_comment(Attachments=[PLAN]), after=task_comment(Attachments=[PLAN, FRESH]))
+    stale = {"name": "plan.pdf", "url": "https://files.example.test/c/plan.pdf?token=stale"}
+    result = await call_tool(
+        server, "update_task_comment",
+        {**EDIT, "attachments": [stale, {"id": UPLOAD_ID}]},
+    )
+    assert result["Attachments"] == [PLAN, FRESH]
+    assert sent(mock_gorelo) == [("GET", TASK_COMMENT_URL), ("PATCH", TASK_COMMENT_URL), ("GET", TASK_COMMENT_URL)]
+    assert mock_gorelo.requests[1].json == {"Attachments": [PLAN, {"Id": UPLOAD_ID}]}  # the read's url for the current file, no url for the id
+
+
+async def test_update_task_comment_sends_the_id_and_name_of_the_full_upload_result_and_no_url(server, mock_gorelo):
+    after = task_comment(Attachments=[{"Name": "renamed.png", "Url": FRESH["Url"]}])
+    route_edit(mock_gorelo, before=task_comment(Attachments=[]), after=after)
+    entry = {"id": UPLOAD_ID, "name": "renamed.png", "url": "https://files.example.test/u/x?sig=1"}
+    await call_tool(server, "update_task_comment", {**EDIT, "attachments": [entry]})
+    assert mock_gorelo.requests[1].json == {"Attachments": [{"Id": UPLOAD_ID, "Name": "renamed.png"}]}
+
+
+async def test_update_task_comment_an_id_entry_never_keeps_a_current_file(server, mock_gorelo):
+    # even an id entry that carries the name of a current file is a NEW file: the current one would be dropped, so refused
+    mock_gorelo.on("GET", TASK_COMMENT_URL, envelope(task_comment(Attachments=[PLAN])))
+    text = await call_tool_error(
+        server, "update_task_comment",
+        {**EDIT, "attachments": [{"id": UPLOAD_ID, "name": "plan.pdf"}]},
+    )
+    assert "the current attachment(s) 'plan.pdf' would be removed" in text and "Nothing was changed." in text
+    assert sent(mock_gorelo) == [("GET", TASK_COMMENT_URL)]
+
+
+async def test_update_task_comment_replaces_a_current_file_by_an_id_when_the_old_one_is_named_for_removal(server, mock_gorelo):
+    route_edit(mock_gorelo, before=task_comment(Attachments=[PLAN, SHEET]), after=task_comment(Attachments=[FRESH]))
+    await call_tool(
+        server, "update_task_comment",
+        {**EDIT, "attachments": [{"id": UPLOAD_ID}],
+         "remove_attachment_names": ["plan.pdf", "sheet.xlsx"]},
+    )
+    assert mock_gorelo.requests[1].json == {"Attachments": [{"Id": UPLOAD_ID}]}
+
+
+async def test_update_task_comment_an_id_entry_is_sent_even_when_the_comment_has_no_files(server, mock_gorelo):
+    route_edit(mock_gorelo, before=task_comment(Attachments=[]), after=task_comment(Attachments=[FRESH]))
+    await call_tool(
+        server, "update_task_comment", {**EDIT, "attachments": [{"id": UPLOAD_ID}]}
+    )
+    assert mock_gorelo.requests[1].json == {"Attachments": [{"Id": UPLOAD_ID}]}
+
+
+async def test_update_task_comment_checks_the_read_back_count_for_an_id_only_entry_and_invents_no_name(server, mock_gorelo):
+    # a read-back with one file too few (the id file is missing) is an unconfirmed write ...
+    route_edit(mock_gorelo, before=task_comment(Attachments=[PLAN]), after=task_comment(Attachments=[PLAN]))
+    text = await call_tool_error(
+        server, "update_task_comment",
+        {**EDIT,
+         "attachments": [{"name": "plan.pdf", "url": PLAN["Url"]}, {"id": UPLOAD_ID}]},
+    )
+    assert "does not show the files that were asked for" in text and VERIFY in text
+
+
+async def test_update_task_comment_a_read_back_that_lost_a_known_name_is_unconfirmed_even_with_the_right_count(server, mock_gorelo):
+    route_edit(mock_gorelo, before=task_comment(Attachments=[PLAN]), after=task_comment(Attachments=[SHEET, FRESH]))
+    text = await call_tool_error(
+        server, "update_task_comment",
+        {**EDIT,
+         "attachments": [{"name": "plan.pdf", "url": PLAN["Url"]}, {"id": UPLOAD_ID}]},
+    )
+    assert "does not show the files that were asked for" in text
+
+
+async def test_update_task_comment_an_id_with_a_name_must_show_that_name_in_the_read_back(server, mock_gorelo):
+    route_edit(mock_gorelo, before=task_comment(Attachments=[]), after=task_comment(Attachments=[FRESH]))
+    text = await call_tool_error(
+        server, "update_task_comment",
+        {**EDIT, "attachments": [{"id": UPLOAD_ID, "name": "renamed.png"}]},
+    )
+    assert "does not show the files that were asked for" in text
+
+
+@pytest.mark.parametrize(
+    "attachments, fragment",
+    [
+        ([{"id": "nope"}], "attachments[0].id: expected a GUID"),
+        ([{"id": UPLOAD_ID}, {"id": UPLOAD_ID}], "attachments[1]: repeats attachments[0] (same id)"),
+        ([{"id": UPLOAD_ID, "name": " "}], "attachments[0].name: must not be empty or whitespace only"),
+        ([{}], "attachments[0]: needs an id (or name and url together)"),
+        ([{"name": "a.png"}], "attachments[0]: missing url"),
+        ([{"url": "https://x.test/a"}], "attachments[0]: missing name"),
+    ],
+)
+async def test_update_task_comment_refuses_a_bad_attachment_entry_before_any_request(server, mock_gorelo, attachments, fragment):
+    text = await call_tool_error(
+        server, "update_task_comment", {**EDIT, "attachments": attachments}
+    )
+    assert fragment in text
+    assert mock_gorelo.requests == []
+
+
+def test_final_attachments_treats_an_id_entry_as_a_new_file_and_keeps_the_order():
+    current = [{"Name": "plan.pdf", "Url": PLAN["Url"]}]
+    final = module._final_attachments(
+        COMMENT, current, [{"Id": UPLOAD_ID}, ("plan.pdf", "https://files.example.test/c/plan.pdf?token=zzz")], None
+    )
+    assert final == [{"Id": UPLOAD_ID}, current[0]]
+    assert module._keys(final)[0] == ("\0id", UPLOAD_ID) and module._keys(final)[1] == module._keys(current)[0]
+
+
+async def test_update_task_comment_an_unchanged_read_back_after_a_drop_plus_an_id_entry_is_unconfirmed(server, mock_gorelo):
+    route_edit(mock_gorelo, before=task_comment(Attachments=[PLAN, SHEET]), after=task_comment(Attachments=[PLAN, SHEET]))
+    text = await call_tool_error(
+        server, "update_task_comment",
+        {**EDIT,
+         "attachments": [{"name": "sheet.xlsx", "url": SHEET["Url"]}, {"id": UPLOAD_ID}], "remove_attachment_names": ["plan.pdf"]},
+    )
+    assert "does not show the files that were asked for" in text and VERIFY in text
+
+
+async def test_update_task_comment_a_renamed_id_entry_that_shares_a_current_name_is_not_confirmed_by_the_old_file(server, mock_gorelo):
+    route_edit(mock_gorelo, before=task_comment(Attachments=[PLAN]), after=task_comment(Attachments=[PLAN]))
+    text = await call_tool_error(
+        server, "update_task_comment",
+        {**EDIT, "attachments": [{"id": UPLOAD_ID, "name": "plan.pdf"}],
+         "remove_attachment_names": ["plan.pdf"]},
+    )
+    assert "does not show the files that were asked for" in text
+
+
+async def test_update_task_comment_a_changed_read_back_after_a_drop_plus_an_id_entry_is_confirmed(server, mock_gorelo):
+    fresh = {"Name": "fresh.png", "Url": "https://files.example.test/u/fresh.png?t=3"}
+    route_edit(mock_gorelo, before=task_comment(Attachments=[PLAN, SHEET]), after=task_comment(Attachments=[SHEET, fresh]))
+    result = await call_tool(
+        server, "update_task_comment",
+        {**EDIT,
+         "attachments": [{"name": "sheet.xlsx", "url": SHEET["Url"]}, {"id": UPLOAD_ID}], "remove_attachment_names": ["plan.pdf"]},
+    )
+    assert result["Attachments"] == [SHEET, fresh]

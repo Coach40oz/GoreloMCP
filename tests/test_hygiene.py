@@ -18,8 +18,8 @@ EN_DASH = chr(0x2013)
 # They are pinned here so the guard needs no git (a checkout without tags, a release tree and a sandbox without git all still
 # check). If a dependency change is made on purpose, replace them in the same commit.
 PINNED_SHA256 = {
-    "pyproject.toml": "8cd03f06b75a2d35f605fe7e79c620bbf378a95e0950bd559eaf01ffccb9195d",
-    "uv.lock": "a51ef48e0bab5561cf108f4778db5bf5e013481ae03ab7ae5d0d31d158f0ce27",
+    "pyproject.toml": "2997c6564d552f55d2089b5be6a23b5c135d105840673bad7510027794b5da2b",
+    "uv.lock": "9d44ee3941d37f1aaceb210314cfb10e8e8f7e01f057ffb95c99e1a8dd4332a0",
 }
 
 

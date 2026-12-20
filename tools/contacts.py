@@ -383,7 +383,10 @@ async def list_contacts(
             description="1 Active, 3 Temporary, 4 Archived, up to 100. Omit it and Archived contacts are left out; give it and only those are returned."
         ),
     ] = None,
-    query: Annotated[str | None, Field(description="Matches email addresses, first name and last name.")] = None,
+    query: Annotated[
+        str | None,
+        Field(description="Matches email addresses, first name, last name and, with 8+ digits, phone numbers (last 8 digits)."),
+    ] = None,
     created_since: Annotated[str | None, Field(description=f"Created at or after; {SINCE_HELP}")] = None,
     created_before: Annotated[str | None, Field(description="Created before.")] = None,
     updated_since: Annotated[str | None, Field(description="Updated at or after.")] = None,

@@ -3054,3 +3054,29 @@ async def test_the_create_texts_do_not_promise_update_contract_when_it_may_be_di
     refusal = await call_tool_error(server, "create_contract", create_args(confirm=False))
     assert "archived with update_contract when that tool is enabled, else in the Gorelo app" in refusal
     assert "only archived with update_contract" not in refusal
+
+
+# 1.7.5: UpdateContractCommand.Reference "Send null or an empty string to clear it" (published text of 2026-12-12,
+# contract 359395fc669e; not probed live). The tool clears it with null through clear_fields, which the text allows.
+
+
+async def test_clearing_only_the_reference_sends_a_null_reference(server, mock_gorelo):
+    after = three_lines(Reference=None)
+    mock_gorelo.on("PATCH", "/v1/contracts/9", envelope(after))
+    mock_gorelo.on("GET", "/v1/contracts/9", envelope(after))
+    result = await call_tool(server, "update_contract", update_args(clear_fields=["reference"]))
+    assert mock_gorelo.requests[0].json == {"Reference": None}
+    assert result["Reference"] is None
+
+
+async def test_a_reference_still_set_after_a_clear_is_reported_as_unconfirmed(server, mock_gorelo):
+    after = three_lines(Reference="MSA-2026")
+    mock_gorelo.on("PATCH", "/v1/contracts/9", envelope(after))
+    mock_gorelo.on("GET", "/v1/contracts/9", envelope(after))
+    text = await call_tool_error(server, "update_contract", update_args(clear_fields=["reference"]))
+    assert "Reference is still set" in text
+
+
+async def test_the_reference_text_points_to_clear_fields(server):
+    tool = next(t for t in await list_tools(server) if t.name == "update_contract")
+    assert "clear_fields" in tool.inputSchema["properties"]["reference"]["description"]

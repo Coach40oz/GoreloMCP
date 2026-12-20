@@ -50,7 +50,16 @@ attribute shows up as a difference and never reads as "No differences":
   primitive, inline or through a $ref) its type, format and items;
 * schemas: type, format, enum, items (array schemas), required list, fields and
   the same constraint keys;
-* operations: deprecated and their own security requirements;
+* operations: deprecated, their own security requirements and their request
+  header parameters (the index key "header_params", present only on an op that
+  declares one; compared like query params: added, removed, changed, now or no
+  longer required, case-only renames; an added one is labelled like a query
+  param, with ", required" when it is). An index written before
+  1.7.5 records no header parameter on any op, so reading one against a newer
+  index or raw spec reports every declared header parameter as added: regenerate
+  that index from its raw snapshot to compare like with like. The report carries
+  a note about it whenever no op of one input records a header parameter and some
+  op of the other does (it cannot tell an old index from a spec that declares none);
 * the spec: OpenAPI version, security schemes and the top-level security
   requirements.
 
@@ -715,6 +724,12 @@ def diff_op(old_op: dict[str, Any], new_op: dict[str, Any], counts: Counter) -> 
     counts["query_case_renames"] += len(query.case_renamed)
     lines += map_diff_lines("query params", query)
 
+    # Request header parameters (since 1.7.5). An index written before that records none, so an op that declares
+    # one reads as "added" against it. The op cannot tell why one side has none: render_markdown notes it, once, when
+    # no op of one input records any and some op of the other does (see _header_params_note).
+    headers = diff_maps(old_op.get("header_params", {}), new_op.get("header_params", {}))
+    lines += map_diff_lines("header params", headers)
+
     if old_op.get("paged") != new_op.get("paged"):
         lines.append(f"- paged: {old_op.get('paged')} -> {new_op.get('paged')}")
     if old_op.get("page_size_rule") != new_op.get("page_size_rule"):
@@ -1159,6 +1174,35 @@ def description_lines(found: DescriptionChanges) -> list[str]:
 
 
 
+def _records_header_params(index: dict[str, Any]) -> bool:
+    """True when some operation of the index records request header parameters. The key "header_params" is present only on
+    an operation that declares one (1.7.5 and later), so an index written before then has it on no operation."""
+    return any(op.get("header_params") for op in index.get("ops", {}).values())
+
+
+def _header_params_note(old: dict[str, Any], new: dict[str, Any]) -> str | None:
+    """The note for a report where no operation of one input records header parameters and some operation of the other does.
+
+    The cause cannot be seen from the inputs: either that side really declares none, or it is an index written before 1.7.5
+    (which records none), and then every declared header parameter reads as added (or, the other way round, as removed). The
+    note says so and says how to compare like with like. It names no change itself: the changes are the lines of the
+    operations below. None when both inputs record some or neither does."""
+    old_has, new_has = _records_header_params(old), _records_header_params(new)
+    if old_has == new_has:
+        return None
+    if new_has:
+        return (
+            "Note: only the NEW input records request header parameters. If the first input (OLD) is an index written "
+            "before 1.7.5 it records none, so they read as added: regenerate it from its raw snapshot, or compare the raw "
+            "spec against the raw spec."
+        )
+    return (
+        "Note: only the OLD input records request header parameters. If the second input (NEW) is an index written "
+        "before 1.7.5 it records none, so they read as removed: regenerate it from its raw snapshot, or compare the raw "
+        "spec against the raw spec."
+    )
+
+
 def render_markdown(
     result: DiffResult,
     old: dict[str, Any],
@@ -1174,7 +1218,7 @@ def render_markdown(
     out += [
         "",
         "Only API shape is compared (paths, params with their defaults and constraints, "
-        "bodies, required fields, responses, paging, schemas, deprecation, security); "
+        "bodies, required fields, responses, paging, request header parameters, schemas, deprecation, security); "
         "descriptions, summaries and examples are ignored. Names are matched "
         "case-insensitively and reported as case-only renames, operations ignore a trailing "
         "slash and path parameter names, and schema names ignore the `public-cluster_` prefix "
@@ -1190,6 +1234,9 @@ def render_markdown(
             "composition). Differences in those attributes below may only reflect the older "
             "index format: regenerate that index from its raw snapshot to be sure.",
         ]
+    header_note = _header_params_note(old, new)
+    if header_note is not None:
+        out += ["", header_note]
     out += ["", "## Summary", ""]
 
     if not result.recorded_differences:
@@ -1230,6 +1277,15 @@ def render_markdown(
     if result.ops_added:
         out += ["| Operation | Paged (PageSize rule) | Body | Response |", "|---|---|---|---|"]
         out += [_op_row(key, new["ops"][key]) for key in result.ops_added]
+        headed = [(key, new["ops"][key].get("header_params")) for key in result.ops_added]
+        headed = [(key, params) for key, params in headed if params]
+        if headed:
+            out.append("")
+            out += [
+                f"- `{key}` header params: "
+                + ", ".join(f"`{name}` ({entry_label(entry)})" for name, entry in params.items())
+                for key, params in headed
+            ]
     else:
         out.append("None.")
     out.append("")

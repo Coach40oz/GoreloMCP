@@ -407,6 +407,15 @@ def test_the_module_text_names_the_contact_status_scale():
 # --------------------------------------------------------------------------
 
 
+async def test_the_query_text_says_it_also_matches_phone_numbers_as_published_in_contract_732a9fee8c84(server):
+    tool = next(t for t in await list_tools(server) if t.name == "list_contacts")
+    text = tool.inputSchema["properties"]["query"]["description"]
+    assert text == (
+        "Matches email addresses, first name, last name and, with 8+ digits, phone numbers (last 8 digits)."
+    )
+    assert len(text) <= 160  # the core parameter cap of tests/test_tools_meta.py
+
+
 async def test_list_contacts_with_no_filters_sends_only_the_page_size(server, mock_gorelo):
     rows = [contact_record(5), contact_record(6, FirstName="Joe")]
     mock_gorelo.on("GET", CONTACTS, paged_envelope(rows, total_count=1234))

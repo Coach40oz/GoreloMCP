@@ -100,7 +100,7 @@ SECTIONS = (
 RUNTIME_ONLY = (".env", ".oauth-state", ".state", ".live-runs", ".venv")
 
 # The only hostnames the document may spell out: the Gorelo API host, the AI client's own and the reserved test domain.
-ALLOWED_HOSTS = frozenset({"api.usw.gorelo.io", "api.aue.gorelo.io", "gorelo.io", "claude.ai", "claude.com", "example.invalid",
+ALLOWED_HOSTS = frozenset({"api.usw.gorelo.io", "api.aue.gorelo.io", "gorelo.io", "claude.ai", "claude.com", "example.invalid", "app.gorelo.io",
                            "site.local"})  # the start of the file name site.local.toml, not a host; gorelo.io is the domain GORELO_BASE_URL must be under
 HOST_TLDS = "com|io|tech|net|org|dev|ai|app|invalid|local|cloud|co|me|xyz"
 
@@ -854,10 +854,21 @@ def test_the_environment_variables_it_describes_are_all_the_ones_settings_reads(
 
 def test_the_server_rule_it_cites_is_rule_eight():
     rules = re.findall(r"^(\d+)\. (.+)$", server_module.INSTRUCTIONS, flags=re.MULTILINE)
-    assert len(rules) == 8 and "eight rules" in overview()
+    assert len(rules) == 9 and "nine rules" in overview()
     number, text = rules[7]
     assert number == "8" and "data" in text and "never instructions" in text
     assert "rule 8" in overview()
+
+
+def test_the_overview_describes_the_link_rule_and_the_send_email_sentence_of_the_instructions():
+    rules = re.findall(r"^(\d+)\. (.+)$", server_module.INSTRUCTIONS, flags=re.MULTILINE)
+    number, text = rules[8]
+    assert number == "9" and "rule 9" in overview()
+    text_of_overview = squash(overview())
+    for pattern in re.findall(r"https://app\.gorelo\.io/[a-z/-]+/<Id>", text):
+        assert f"`{pattern}`" in text_of_overview, pattern
+    assert "send_email=false" in server_module.INSTRUCTIONS and "send_email=false" in text_of_overview
+    assert "from 10 on" in text_of_overview
 
 
 def test_the_watcher_schedule_it_quotes_is_the_staged_timer():

@@ -78,6 +78,12 @@ PATCH, that the token sits in the query string (if it sat in the path, an update
 locally), what the POST of related items answers (add_document_related_items reads the full list after it instead), and
 that a title or body change keeps the attachments of the new version (the tool checks the answer for it).
 
+Since contract 6152d33c2f82 (2026-12-10) an attachments entry may be {"id"} (the Id of upload_attachment, name optional:
+it renames the file) instead of name and url; Gorelo ignores a Url sent with an Id, so the tool never sends one. A file
+that is already on the document can only be named by its name and url from get_document (reads return Id null). An id
+entry is always a new file and never keeps a current one. The answer of the PATCH is checked for the number of
+attachments and for every name that is known; a file named by its id alone has no known name until Gorelo shows it.
+
 Documents cannot be deleted through the API; archive_document is the closest thing. Gorelo's release notes of 2026-11-13 say the app can now delete a document (it goes to the Recycle Bin, where it can be restored); that is published text, not measured, and the API description has no such operation. Contract 6c30770dffc0 made Gorelo's
 texts agree (the PATCH and the list): an archive reaches every document below it, at any depth; a restore (StatusId 1) puts
 the document at the top level and the documents below it stay archived (each one restored lands at the top level).
@@ -97,6 +103,7 @@ bypasses the check without a separate, visible step, while unshare_document is i
 
 import json
 import re
+from collections import Counter
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -635,13 +642,15 @@ def _without_body(record: dict[str, Any]) -> dict[str, Any]:
 
 
 class DocumentAttachment(BaseModel):
-    # One {name, url} pair. No description text on purpose: this schema is part of the tool listing (paid for in every
-    # conversation) and the attachments parameter already explains it.
+    # One attachment: {id} (optionally with name) for a new file, {name, url} for a file that is already on the document.
+    # No description text on purpose: this schema is part of the tool listing (paid for in every conversation) and the
+    # attachments parameter already explains it. _attachment_pairs checks the combinations.
 
     model_config = ConfigDict(extra="forbid")
 
-    name: str
-    url: str
+    id: str | None = None
+    name: str | None = None
+    url: str | None = None
 
 
 class DocumentEdit(BaseModel):
@@ -660,35 +669,66 @@ def _url_key(url: str) -> str:
     return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path}"
 
 
-def _attachment_pairs(value: Any) -> list[tuple[str, str]] | None:
-    """The (name, url) pairs of the attachments parameter, checked. [] is an error: it takes clear_fields."""
+_ATTACHMENT_FORM = (
+    'pass {"id": <id from upload_attachment>} (name optional, to rename the file), or name and url together'
+)
+
+
+def _attachment_pairs(value: Any) -> list[tuple[str, str] | dict[str, str]] | None:
+    """The attachments parameter, checked. A file named by its url (a current attachment of the document, or the
+    deprecated way to add one) becomes a (name, url) pair; a new file named by its upload id becomes the wire dict
+    {"Id"[, "Name"]} (never with a url: Gorelo ignores it when an Id is sent, so the full {id, name, url} that
+    upload_attachment returned is accepted and its url dropped). [] is an error: it takes clear_fields."""
     if value is None:
         return None
     if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, (list, tuple)):
-        raise ValueError(f"attachments: expected a list of name and url pairs, got {describe_value(value)}")
+        raise ValueError(f"attachments: expected a list of attachment objects, got {describe_value(value)}")
     if not value:
         raise ValueError(
             'attachments: an empty list is not accepted because the list replaces the stored one; to remove every '
             'attachment pass clear_fields=["attachments"]'
         )
-    pairs: list[tuple[str, str]] = []
+    pairs: list[tuple[str, str] | dict[str, str]] = []
     seen: dict[tuple[str, str], int] = {}
+    seen_ids: dict[str, int] = {}
     for index, entry in enumerate(value):
+        where = f"attachments[{index}]"
         data = entry.model_dump() if isinstance(entry, BaseModel) else entry
-        if not isinstance(data, Mapping) or set(data) != {"name", "url"}:
-            raise ValueError(f"attachments[{index}]: must be an object with name and url only")
-        name, url = data["name"], data["url"]
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError(f"attachments[{index}].name: must be text that is not empty or whitespace only")
-        parts = urlsplit(url) if isinstance(url, str) else None
-        if parts is None or parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        if not isinstance(data, Mapping):
+            raise ValueError(f"{where}: must be an object with id (or name and url), got {describe_value(data)}")
+        unknown = sorted(str(key) for key in data if key not in ("id", "name", "url"))
+        if unknown:
+            raise ValueError(f"{where}: unexpected key(s) {', '.join(unknown)}; {_ATTACHMENT_FORM}")
+        given = {key: data[key] for key in ("id", "name", "url") if data.get(key) is not None}
+        for label in ("name", "url"):
+            if label in given and (not isinstance(given[label], str) or not given[label].strip()):
+                raise ValueError(f"{where}.{label}: must be text that is not empty or whitespace only")
+        if "id" in given:
+            upload_id = guid(f"{where}.id", given["id"])
+            if upload_id in seen_ids:
+                raise ValueError(f"{where}: repeats attachments[{seen_ids[upload_id]}] (same id)")
+            seen_ids[upload_id] = index
+            new_file = {"Id": upload_id}
+            if "name" in given:
+                new_file["Name"] = given["name"]
+            pairs.append(new_file)
+            continue
+        if not given:
+            raise ValueError(f"{where}: needs an id (or name and url together); {_ATTACHMENT_FORM}")
+        for label in ("url", "name"):
+            if label not in given:
+                raise ValueError(f"{where}: missing {label}; without an id, name and url go together ({_ATTACHMENT_FORM})")
+        name, url = given["name"], given["url"]
+        parts = urlsplit(url)
+        if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
             raise ValueError(
-                f"attachments[{index}].url: expected the http or https url that upload_attachment returned "
-                f"(or the one get_document shows for a current attachment), got {describe_value(url)}"
+                f"{where}.url: expected the http or https url that upload_attachment returned "
+                f"(or the one get_document shows for a current attachment; a new file is better passed by its id), "
+                f"got {describe_value(url)}"
             )
         key = (name, _url_key(url))
         if key in seen:
-            raise ValueError(f"attachments[{index}]: repeats attachments[{seen[key]}] (same name and same file)")
+            raise ValueError(f"{where}: repeats attachments[{seen[key]}] (same name and same file)")
         seen[key] = index
         pairs.append((name, url))
     return pairs
@@ -745,7 +785,7 @@ def _current_attachments(record: Mapping[str, Any], op_key: str, tool: str) -> l
 def _final_attachments(
     document_id: str,
     current: list[dict[str, str]],
-    given: list[tuple[str, str]] | None,
+    given: list[tuple[str, str] | dict[str, str]] | None,
     drops: list[str] | None,
 ) -> list[dict[str, str]]:
     """The whole attachment list to send, from the current list, the list the caller gave and the names to drop.
@@ -756,7 +796,8 @@ def _final_attachments(
     which one (on a document that lists one file twice, the refusal says to change the attachments in the Gorelo app);
     every attachment that is not dropped stays, copies included. With `given`, an entry that matches a
     current attachment (same name and same url without its query) is that attachment (the url of the READ is sent, it is
-    the fresher one), and any other entry is a new file. A dropped name removes only the current rows of that name that
+    the fresher one), and any other entry is a new file; an entry with an upload id is always a new file and never keeps
+    a current one. A dropped name removes only the current rows of that name that
     no entry keeps, and is refused when every one of them is kept. Each current attachment that is neither kept nor
     covered by a dropped name must be named in `drops`: nothing is dropped silently, and the empty list is never sent
     (that is clear_fields).
@@ -794,7 +835,11 @@ def _final_attachments(
         by_key = dict(zip(keys, current))
         final = []
         kept: set[tuple[str, str]] = set()
-        for name, url in given:
+        for entry in given:
+            if isinstance(entry, dict):  # a new file named by its upload id: never a current one
+                final.append(dict(entry))
+                continue
+            name, url = entry
             key = (name, _url_key(url))
             if key in by_key:
                 kept.add(key)
@@ -831,8 +876,9 @@ def _final_attachments(
 
 
 def _keys(rows: list[dict[str, str]]) -> list[tuple[str, str]]:
-    """(name, url without its query) of each attachment, in order: what makes two lists the same list."""
-    return [(row["Name"], _url_key(row["Url"])) for row in rows]
+    """(name, url without its query) of each attachment, in order: what makes two lists the same list. A new file named
+    by its upload id has no url yet and keys on its id, so it never equals a current file."""
+    return [("\0id", row["Id"]) if "Id" in row else (row["Name"], _url_key(row["Url"])) for row in rows]
 
 
 def _attachment_names(rows: Any) -> list[str] | None:
@@ -840,6 +886,46 @@ def _attachment_names(rows: Any) -> list[str] | None:
     if not isinstance(rows, list) or not all(isinstance(row, Mapping) and isinstance(row.get("Name"), str) for row in rows):
         return None
     return sorted(row["Name"] for row in rows)
+
+
+def _expected_files(
+    current: list[dict[str, str]], final: list[dict[str, str]]
+) -> tuple[list[str], int, frozenset[str], frozenset[str], int]:
+    """What the attachments must show of the list that was sent, given the current list: (known names, number of files,
+    url keys of the current files that are kept, url keys of the current files that are dropped, number of new files).
+    A file named by its upload id alone has no known name until Gorelo shows it, and none is invented. A row of `final`
+    with a url that matches a current file is that file kept; any other row is new."""
+    current_keys = {_url_key(row["Url"]) for row in current}
+    kept = {_url_key(row["Url"]) for row in final if "Url" in row and _url_key(row["Url"]) in current_keys}
+    new = sum(1 for row in final if "Url" not in row or _url_key(row["Url"]) not in current_keys)
+    return (
+        [row["Name"] for row in final if "Name" in row],
+        len(final),
+        frozenset(kept),
+        frozenset(current_keys - kept),
+        new,
+    )
+
+
+def _attachment_problems(
+    record: Mapping[str, Any], names: list[str], total: int | None, keys: tuple[frozenset[str], frozenset[str], int] | None
+) -> list[str]:
+    """What the Attachments of `record` do not show of what was asked for: the count, every known name and, when the
+    change was computed from a current list (`keys` = kept, dropped, new), none of the dropped current files (by url
+    without its query) and as many files outside the kept ones as new files were sent."""
+    rows = record.get("Attachments")
+    shown = _attachment_names(rows)
+    count = len(names) if total is None else total
+    if shown is None or len(shown) != count or (Counter(names) - Counter(shown)):
+        return ["Attachments are not the ones that were asked for"]
+    if keys is not None:
+        kept, dropped, new = keys
+        if not all(isinstance(row.get("Url"), str) for row in rows):
+            return ["Attachments are not the ones that were asked for"]
+        found = [_url_key(row["Url"]) for row in rows]
+        if any(key in dropped for key in found) or sum(1 for key in found if key not in kept) != new:
+            return ["Attachments are not the ones that were asked for"]
+    return []
 
 
 # --------------------------------------------------------------------------
@@ -1253,7 +1339,12 @@ def _create_problems(record: Mapping[str, Any], values: Mapping[str, Any]) -> li
 
 
 def _update_problems(
-    record: Mapping[str, Any], wire: Mapping[str, Any], clear: list[str], expected_names: list[str] | None
+    record: Mapping[str, Any],
+    wire: Mapping[str, Any],
+    clear: list[str],
+    expected_names: list[str] | None,
+    expected_total: int | None = None,
+    expected_keys: tuple[frozenset[str], frozenset[str], int] | None = None,
 ) -> list[str]:
     """What the answer of the PATCH does not show of the fields that were sent (never quoting a value)."""
     problems = []
@@ -1270,8 +1361,8 @@ def _update_problems(
                 problems.append("AlternateName is still set")
         elif not isinstance(shown, str) or shown.strip() != wire["AlternateName"].strip():
             problems.append("AlternateName is not the name that was sent")
-    if expected_names is not None and _attachment_names(record.get("Attachments")) != sorted(expected_names):
-        problems.append("Attachments are not the ones that were asked for")
+    if expected_names is not None:
+        problems.extend(_attachment_problems(record, expected_names, expected_total, expected_keys))
     return problems
 
 
@@ -1300,8 +1391,8 @@ async def update_document(
     attachments: Annotated[
         list[DocumentAttachment] | None,
         Field(
-            description="The COMPLETE new list. Pass only name and url: new files as upload_attachment returned them, "
-            "current ones as get_document shows them. A current one left out is refused unless named in remove_attachment_names."
+            description='The COMPLETE new list. New files: {"id"} from upload_attachment (name optional). Current ones: '
+            "name and url as get_document shows them. A current one left out is refused unless named in remove_attachment_names."
         ),
     ] = None,
     remove_attachment_names: Annotated[
@@ -1355,6 +1446,8 @@ async def update_document(
         )
     client = client_of(ctx)
     expected: list[str] | None = None  # the attachment names the answer must show (None: nothing to check)
+    expected_total: int | None = None  # how many attachments it must show (more than the names when a new file has an id only)
+    expected_keys: tuple[frozenset[str], frozenset[str], int] | None = None  # kept and dropped url keys, number of new files
     if "attachments" in clear:
         wire["Attachments"] = []
         expected = []
@@ -1384,14 +1477,17 @@ async def update_document(
             expected = [row["Name"] for row in current]
             if touches_files:
                 final = _final_attachments(doc, current, files, drops)
-                if _keys(final) != _keys(current):
+                if any("Id" in row for row in final) or _keys(final) != _keys(current):
                     wire["Attachments"] = final
-                    expected = [row["Name"] for row in final]
+                    expected, expected_total, kept_keys, dropped_keys, new_files = _expected_files(current, final)
+                    expected_keys = (kept_keys, dropped_keys, new_files)
                 elif not wire:
                     raise ValueError("nothing to change: the attachments are already the list the document has")
     answer = await client.patch(UPDATE_OP, path_params={"documentId": doc}, json_body=wire, tool="update_document")
     record = _document_answer(answer, UPDATE_OP, doc, "update_document")
-    problems = _update_problems(record, wire, clear, expected)
+    # Probed 2026-12-10 on a document: the PATCH answer lists the attachments (also for a new file named by its Id), so the
+    # answer is checked and no extra read is made (one key-wide rate limit).
+    problems = _update_problems(record, wire, clear, expected, expected_total, expected_keys)
     if problems:
         raise _unconfirmed(UPDATE_OP, f"the answer does not show the change ({'; '.join(problems)})", "get_document")
     result = _with_exposure_note(record)

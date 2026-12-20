@@ -316,27 +316,45 @@ def _billable_status(param: str, value: Any) -> int | None:
 
 
 def _attachments(param: str, value: Any) -> list[dict[str, str]] | None:
-    """[{"name", "url"}] as Gorelo's [{"Name", "Url"}]. Checked here because Gorelo cannot say which item was bad."""
+    """[{"id"[, "name"]}] or [{"name", "url"}] as Gorelo's [{"Id"[, "Name"]}] or [{"Name", "Url"}]. Checked here because
+    Gorelo cannot say which item was bad. An entry with an id never sends a Url (Gorelo ignores it when an Id is sent,
+    so the full {id, name, url} that upload_attachment returned is accepted and its url dropped)."""
     if value is None:
         return None
+    form = '{"id": <id from upload_attachment>} (name optional), or {"name": ..., "url": ...} together'
     if not isinstance(value, (list, tuple)) or not value:
         raise ValueError(
-            f'{param}: expected a non-empty list of objects such as [{{"name": "report.pdf", "url": "https://..."}}]; '
-            f"omit {param} to attach nothing"
+            f'{param}: expected a non-empty list of objects such as [{{"id": "<id from upload_attachment>"}}] (or '
+            f'[{{"name": "report.pdf", "url": "https://..."}}]); omit {param} to attach nothing'
         )
     cleaned: list[dict[str, str]] = []
+    seen_ids: dict[str, int] = {}
     for position, item in enumerate(value):
         where = f"{param}[{position}]"
         if not isinstance(item, Mapping):
-            raise ValueError(f'{where}: must be an object with the keys "name" and "url", got {describe_value(item)}')
-        unknown = sorted(str(key) for key in item if key not in ("name", "url"))
+            raise ValueError(f"{where}: must be an object, {form}; got {describe_value(item)}")
+        unknown = sorted(str(key) for key in item if key not in ("id", "name", "url"))
         if unknown:
-            raise ValueError(f'{where}: unknown key(s) {", ".join(unknown)}; only "name" and "url" are accepted')
+            raise ValueError(f'{where}: unknown key(s) {", ".join(unknown)}; only "id", "name" and "url" are accepted ({form})')
+        given = {key: item[key] for key in ("id", "name", "url") if item.get(key) is not None}
         for key in ("name", "url"):
-            text = item.get(key)
-            if not isinstance(text, str) or not text.strip():
-                raise ValueError(f"{where}.{key}: required, and must be non-empty text")
-        cleaned.append({"Name": item["name"], "Url": item["url"]})
+            if key in given and (not isinstance(given[key], str) or not given[key].strip()):
+                raise ValueError(f"{where}.{key}: must not be empty or whitespace only")
+        if "id" in given:
+            entry = {"Id": guid(f"{where}.id", given["id"])}
+            if entry["Id"] in seen_ids:
+                raise ValueError(f"{where}: repeats {param}[{seen_ids[entry['Id']]}] (same id)")
+            seen_ids[entry["Id"]] = position
+            if "name" in given:
+                entry["Name"] = given["name"]
+            cleaned.append(entry)
+            continue
+        if not given:
+            raise ValueError(f"{where}: needs an id (or name and url together): {form}")
+        for key in ("name", "url"):
+            if key not in given:
+                raise ValueError(f"{where}.{key}: required, and must be non-empty text (without an id, name and url go together)")
+        cleaned.append({"Name": given["name"], "Url": given["url"]})
     # a lower bound of what Gorelo measures (compact JSON, nothing escaped), so it never refuses a list Gorelo accepts
     size = len(json.dumps(cleaned, separators=(",", ":"), ensure_ascii=False))
     if size > ATTACHMENTS_MAX_CHARS:
@@ -879,8 +897,8 @@ async def create_time_entry(
     attachments: Annotated[
         list[dict[str, str]] | None,
         Field(
-            description='[{"name": "a.pdf", "url": "https://..."}]. Pass only the name and url from upload_attachment, '
-            "unchanged."
+            description='[{"id": "<id from upload_attachment>"}] (name optional, renames the file). Fallback: name and url '
+            "together. The id or url must come from an upload to this entry's ticket or task."
         ),
     ] = None,
 ) -> dict:

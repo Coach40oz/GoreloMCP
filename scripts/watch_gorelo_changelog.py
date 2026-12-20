@@ -13,6 +13,19 @@ Two checks run on every invocation:
    and compares it with contract_sha256 in spec/spec_index.json. A different hash is an API change: the
    new spec and a spec_diff report are saved under .state/.
 
+The spec_diff report of an API change has three parts after the hashes. First the shape diff of the live spec against the
+spec index (operations, parameters, bodies, schemas). Then "Description changes": every description and summary text that
+changed on an operation, parameter, response, body or schema property present in both specs. Those texts state behavior (who
+is emailed, which rules a header follows), yet the contract hash ignores them on purpose and the index keeps none, so this part
+needs the RAW spec the index was built from. The watcher reads it from backups/swagger-latest.json under the app directory (a
+symbolic link to backups/swagger-<UTC>.json; read only, never written) and uses it only when it exists, parses as a raw spec (an
+object with `paths`) and has the sha256 that spec/spec_index.json records for its raw spec, so the file provably is the
+baseline. When it cannot be used, the section is one plain line with the reason and how to compare by hand, the alert text says
+"descriptions not compared", and nothing else changes: the alert goes out in every case, and so does the shape diff, whatever
+fails in the description step. Last, "Not represented in the index" lists the warnings of the index builder for the live spec (a
+part of it that the index cannot record, such as a cookie parameter), or says "None.". A change of descriptions alone leaves
+the contract hash equal, so it raises no alert and no report: the texts are listed when a contract change is reported.
+
 Every API change gets ONE alert through the Gorelo API (POST /v1/alerts) against the alert client of site.local.toml ([watcher] alert_client_id,
 the only key of that file the watcher reads; the file is /opt/gorelo-mcp/app/site.local.toml, root:gorelo-mcp 0640),
 Resource "gorelo-mcp", Severity 2, with a short summary and the path of its report. The key comes from
@@ -35,7 +48,7 @@ Everything this script remembers or writes lives under .state/ (gitignored; the 
     .state/alerts-sent.json               {"alerts": {"<key>": {...}}}: what was alerted, so the same change
                                           never alerts twice. Keys: "changelog:<entry key>", "spec:<contract hash>"
     .state/spec/swagger-<hash16>.json     the live spec whose contract hash differed from the baseline
-    .state/reports/spec-diff-<hash16>.md  the spec_diff report for it
+    .state/reports/spec-diff-<hash16>.md  the spec_diff report for it (shape diff, description changes, index warnings)
     .state/reports/changelog-<slug>-<hash8>.md   one report per API-related changelog entry
 
 The first run with no state records a baseline of the current feed and reports nothing, so it cannot spam
@@ -85,6 +98,8 @@ ALERT_RESOURCE = "gorelo-mcp"
 ALERT_SEVERITY = 2
 TIMEOUT = 30.0
 MAX_SEEN = 500
+SUMMARY_LIMIT = 200  # the one-line summary of a spec change in the alert text; it is made of numbers, so the cut takes nothing real
+MAX_INDEX_WARNINGS = 50  # index warnings a report lists; the rest are named in one line and left to scripts/spec_snapshot.py
 
 APP_DIR = Path(__file__).resolve().parent.parent
 
@@ -227,6 +242,12 @@ class Paths:
         return cls(app_dir=APP_DIR, index_path=APP_DIR / "spec" / "spec_index.json")
 
     @property
+    def raw_baseline_path(self) -> Path:
+        """backups/swagger-latest.json under the app directory: a symbolic link to the dated raw spec that the index was built
+        from. The watcher only reads it (the unit may write under .state/ alone)."""
+        return self.app_dir / "backups" / spec_snapshot.LATEST_LINK_NAME
+
+    @property
     def state_dir(self) -> Path:
         return self.app_dir / ".state"
 
@@ -353,21 +374,154 @@ def fetch_spec(http: httpx.Client) -> tuple[bytes, dict[str, Any]]:
     return r.content, spec_snapshot.parse_spec(r.content)
 
 
-def diff_summary(result: Any) -> str:
-    if not result.recorded_differences:
-        return "No operation or schema that the spec index records differs: something outside the index changed."
+@dataclass(frozen=True)
+class DescriptionOutcome:
+    """What the description step of a drift report produced: `found` (the changed texts) and `source` (the raw baseline file they
+    were compared against), or `why_not` (the one-line reason nothing was compared)."""
+
+    found: spec_diff.DescriptionChanges | None = None
+    source: Path | None = None
+    why_not: str = ""
+
+
+def load_raw_baseline(paths: Paths, index: Any) -> tuple[dict[str, Any], Path]:
+    """(the raw spec the index was built from, the file it was read from). Only a file that provably is that spec comes back:
+    backups/swagger-latest.json under the app directory must exist, parse as a raw spec (a JSON object with `paths`) and have the
+    sha256 that the index records for the raw spec it was built from. Anything else raises WatchError, whose text is the one-line
+    reason. Read only: the bytes that were hashed are the bytes that were parsed."""
+    path = paths.raw_baseline_path
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        raise WatchError(f"there is no raw baseline at `{path}`") from None
+    except OSError as exc:
+        raise WatchError(f"the raw baseline `{path}` cannot be read ({exc.strerror or type(exc).__name__})") from exc
+    try:
+        document = json.loads(data)
+    except ValueError as exc:
+        raise WatchError(f"the raw baseline `{path}` is not valid JSON ({clean(exc, 120)})") from exc
+    if not isinstance(document, dict) or not isinstance(document.get("paths"), dict):
+        raise WatchError(f"the raw baseline `{path}` is not a raw OpenAPI spec (it has no `paths` object; a spec index is not one)")
+    recorded = index.get("sha256") if isinstance(index, dict) else None
+    if not isinstance(recorded, str) or not _SHA256.fullmatch(recorded):
+        raise WatchError(
+            "spec/spec_index.json records no valid sha256 of its raw spec, so the raw baseline cannot be proved to be the spec "
+            "it was built from"
+        )
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != recorded:
+        raise WatchError(
+            f"the raw baseline `{path}` (sha256 {actual[:12]}) is not the spec that spec/spec_index.json was built from "
+            f"(sha256 {recorded[:12]})"
+        )
+    return document, path.resolve()
+
+
+def compare_descriptions(paths: Paths, index: Any, spec: dict[str, Any]) -> DescriptionOutcome:
+    """The description step of a drift report: the description and summary texts that changed between the raw baseline and the
+    live spec. It never raises. A baseline that cannot be used (load_raw_baseline) and any other failure become the reason the
+    report prints, because the shape diff and the alert must go out whatever happens here."""
+    try:
+        baseline, source = load_raw_baseline(paths, index)
+        return DescriptionOutcome(found=spec_diff.diff_descriptions(baseline, spec), source=source)
+    except WatchError as exc:
+        return DescriptionOutcome(why_not=str(exc))
+    except Exception as exc:  # noqa: BLE001 - the description step must never cost the shape diff or the alert
+        return DescriptionOutcome(why_not=f"the description comparison failed ({type(exc).__name__}: {clean(exc, 200)})")
+
+
+def not_compared_section(why: str, saved: Path, index: Any) -> str:
+    """The "Description changes" section of a report whose descriptions were not compared: one plain line with the reason and how
+    to compare by hand (spec_diff.py lists the texts when both of its inputs are raw specs)."""
+    recorded = index.get("sha256") if isinstance(index, dict) else None
+    if isinstance(recorded, str) and _SHA256.fullmatch(recorded):
+        old = (
+            f"the raw spec that spec/spec_index.json was built from (sha256 {recorded}; find it with "
+            "`sha256sum backups/swagger-*.json`)"
+        )
+    else:
+        old = "the raw backups/swagger-<UTC>.json that spec/spec_index.json was built from"
     return (
-        f"Operations: {len(result.ops_added)} added, {len(result.ops_removed)} removed, "
-        f"{len(result.ops_changed)} changed. Schemas: {len(result.schemas_added)} added, "
-        f"{len(result.schemas_removed)} removed, {len(result.schemas_changed)} changed."
+        "\n## Description changes\n\n"
+        f"Not compared: {clean(why, 400)}. To compare by hand, run `python scripts/spec_diff.py OLD {saved}`, where OLD is {old}.\n"
     )
+
+
+def index_warnings_section(warnings: list[str], saved: Path) -> str:
+    """The "Not represented in the index" section: the warnings of the index builder for the live spec (a part of it that the
+    index cannot record), or None. A hostile or odd name in a warning stays on its one line (clean); at most MAX_INDEX_WARNINGS
+    are listed."""
+    lines = ["", "## Not represented in the index", ""]
+    if not warnings:
+        lines.append("None.")
+        return "\n".join(lines) + "\n"
+    lines += [
+        "The index builder (scripts/spec_snapshot.py) could not represent these parts of the live spec in full. A change to them "
+        "moves the contract hash but is not listed one by one in the diff above:",
+        "",
+    ]
+    lines += [f"- {clean(warning, 300)}" for warning in warnings[:MAX_INDEX_WARNINGS]]
+    left = len(warnings) - MAX_INDEX_WARNINGS
+    if left > 0:
+        lines.append(
+            f"- ... and {left} more. List them all with `python scripts/spec_snapshot.py --source {saved} --no-save-raw "
+            "--index /tmp/live-index.json` (it prints them to stderr)."
+        )
+    return "\n".join(lines) + "\n"
+
+
+def diff_summary(result: Any, descriptions: spec_diff.DescriptionChanges | None = None) -> str:
+    """The one line of the alert text: what differs in the shape, then how many description texts changed, or that they were not
+    compared (`descriptions` is None). Never longer than SUMMARY_LIMIT characters."""
+    if not result.recorded_differences:
+        shape = "No operation or schema that the spec index records differs: something outside the index changed."
+    else:
+        shape = (
+            f"Operations: {len(result.ops_added)} added, {len(result.ops_removed)} removed, "
+            f"{len(result.ops_changed)} changed. Schemas: {len(result.schemas_added)} added, "
+            f"{len(result.schemas_removed)} removed, {len(result.schemas_changed)} changed."
+        )
+    if descriptions is not None and descriptions.available:
+        tail = f"Descriptions: {len(descriptions.changes)} changed."
+    else:
+        tail = "Note: descriptions not compared (see the report)."
+    return clean(f"{shape} {tail}", SUMMARY_LIMIT)
 
 
 def spec_report(
     paths: Paths, raw: bytes, spec: dict[str, Any], live: str, baseline: str, saved: Path, detected: datetime
 ) -> tuple[str, str]:
-    """(report text, one-line summary). The diff is the scripts/spec_diff.py report; if it cannot be built
-    the report says so, because the alert must go out even then (the hash already proved a change)."""
+    """(report text, one-line summary). The report is the scripts/spec_diff.py report of the live spec against the spec index,
+    with the description changes when the raw baseline is usable (compare_descriptions) and one line saying why not otherwise,
+    then what the index builder could not represent in the live spec. If the diff cannot be built the report says so, because the
+    alert must go out even then (the hash already proved a change); a failure of the description step is held apart from it and
+    costs the report that section only."""
+    source: Path | None = None
+    try:
+        old = json.loads(paths.index_path.read_text(encoding="utf-8"))
+        new, warnings = spec_snapshot.build_index_with_warnings(spec, raw, SPEC_URL)
+        result = spec_diff.diff_indexes(old, new)
+        step = compare_descriptions(paths, old, spec)
+        try:
+            body = spec_diff.render_markdown(result, old, new, "spec/spec_index.json", str(saved), descriptions=step.found)
+        except Exception as exc:  # noqa: BLE001 - the section of the description changes must not cost the shape diff
+            if step.found is None:
+                raise  # no description section was asked for, so this is the shape diff failing: the outer guard says so
+            step = DescriptionOutcome(
+                why_not=f"the description section could not be rendered ({type(exc).__name__}: {clean(exc, 200)})"
+            )
+            body = spec_diff.render_markdown(result, old, new, "spec/spec_index.json", str(saved))
+        if step.found is None:
+            body += not_compared_section(step.why_not, saved, old)
+        body += index_warnings_section(warnings, saved)
+        summary = diff_summary(result, step.found)
+        source = step.source
+    except Exception as exc:  # noqa: BLE001 - any failure of the diff must not stop the alert
+        body = (
+            f"spec_diff could not be run ({type(exc).__name__}: {exc}).\n\n"
+            f"Run it by hand: python scripts/spec_diff.py spec/spec_index.json {saved}\n"
+        )
+        summary = "The spec_diff report could not be built; the saved spec can be diffed by hand."
     head = [
         "# Gorelo API contract changed",
         "",
@@ -376,6 +530,11 @@ def spec_report(
         f"- Live contract sha256: `{live}`",
         f"- Baseline (spec/spec_index.json) contract sha256: `{baseline}`",
         f"- Saved live spec: `{saved}`",
+        *(
+            [f"- Description texts compared against: `{source}` (the raw spec of spec/spec_index.json: its sha256 equals the index's)"]
+            if source is not None
+            else []
+        ),
         "",
         "Next: follow \"When the watcher reports an API change\" in docs/OPERATIONS.md "
         "(scripts/spec_snapshot.py, scripts/spec_diff.py, then the code).",
@@ -383,18 +542,6 @@ def spec_report(
         "---",
         "",
     ]
-    try:
-        old = json.loads(paths.index_path.read_text(encoding="utf-8"))
-        new, _warnings = spec_snapshot.build_index_with_warnings(spec, raw, SPEC_URL)
-        result = spec_diff.diff_indexes(old, new)
-        body = spec_diff.render_markdown(result, old, new, "spec/spec_index.json", str(saved))
-        summary = diff_summary(result)
-    except Exception as exc:  # noqa: BLE001 - any failure of the diff must not stop the alert
-        body = (
-            f"spec_diff could not be run ({type(exc).__name__}: {exc}).\n\n"
-            f"Run it by hand: python scripts/spec_diff.py spec/spec_index.json {saved}\n"
-        )
-        summary = "The spec_diff report could not be built; the saved spec can be diffed by hand."
     return "\n".join(head) + "\n" + body, summary
 
 
@@ -518,7 +665,8 @@ def post_alert(
     http: httpx.Client, api_key: str, alert_client_id: int, name: str, description: str, *, url: str = ALERT_URL
 ) -> tuple[bool, str]:
     """POST one alert to `url`, the alert endpoint of the region (see alert_url). (True, "") only when Gorelo answers 2xx
-    with IsSuccess true and Data true; otherwise (False, why). Never raises for a network or Gorelo problem, and never
+    with IsSuccess true and Data either {"Id": <uuid>} (the answer since contract b20ea105cdf6, first seen 2026-12-18) or
+    true (the answer before it); otherwise (False, why). Never raises for a network or Gorelo problem, and never
     repeats the request."""
     if not api_key:
         return False, f"{API_KEY_ENV} is not set in the environment"
@@ -551,9 +699,24 @@ def post_alert(
                 "hosted in (US api.usw.gorelo.io, Australia api.aue.gorelo.io)"
             )
         return False, f"Gorelo answered HTTP {response.status_code}{_notes(payload)}{where}"
-    if not (isinstance(payload, dict) and payload.get("IsSuccess") is True and payload.get("Data") is True):
-        return False, f"Gorelo answered HTTP {response.status_code} but not with IsSuccess true and Data true{_notes(payload)}"
+    if not (isinstance(payload, dict) and payload.get("IsSuccess") is True and _alert_created(payload.get("Data"))):
+        return False, (
+            f"Gorelo answered HTTP {response.status_code} but not with IsSuccess true and the new alert's Id "
+            f"(or Data true){_notes(payload)}"
+        )
     return True, ""
+
+
+_HYPHENATED_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def _alert_created(data: Any) -> bool:
+    """Data of a created alert: true (before contract b20ea105cdf6) or an object whose Id is a string that fully matches
+    the 8-4-4-4-12 hexadecimal form, in either case (no braces, no urn prefix, no bare hex). Other keys are ignored."""
+    if data is True:
+        return True
+    raw = data.get("Id") if isinstance(data, dict) else None
+    return isinstance(raw, str) and _HYPHENATED_UUID.fullmatch(raw) is not None
 
 
 def _notes(payload: Any) -> str:

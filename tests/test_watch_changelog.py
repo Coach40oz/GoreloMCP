@@ -17,6 +17,11 @@ Decision table (what triggers an alert, and the exit code):
     the same hash again, an entry alerted before          no alert  0
     an alert that Gorelo did not confirm                  not recorded, retried next run  1
     a fetch, parse, state or baseline failure             no alert  3 (an API change in the same run wins: 1)
+
+The report of a contract change also lists the description changes (when backups/swagger-latest.json under the app directory
+is provably the raw spec the index was built from: its sha256 is the index's) and the warnings of the index builder. Neither
+changes an exit code, an alert or a state file: a raw baseline that is missing, unreadable, not a raw spec or not the index's
+spec costs the report one line, and so does any failure of the description step.
 """
 
 import configparser
@@ -28,6 +33,7 @@ import re
 import stat
 import subprocess
 import sys
+import types
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -94,6 +100,9 @@ def reply_with(spec, default):
     return spec
 
 
+NEW_ALERT_DATA = {"Id": "0a1b2c3d-1111-4222-8333-444455556666"}  # an invented alert id: the new answer's Data
+
+
 class World:
     """The changelog feed, the live spec and Gorelo's alert endpoint, behind one mock transport."""
 
@@ -105,7 +114,7 @@ class World:
         self.spec_bytes = dumps(spec)
         self.feed_reply = None  # None: the entries; else a Response, an exception or a function
         self.spec_reply = None
-        self.alert_reply = None  # None: Gorelo confirms (200, IsSuccess true, Data true)
+        self.alert_reply = None  # None: Gorelo confirms (200, IsSuccess true, Data {"Id": <uuid>}, the answer since contract b20ea105cdf6)
         self.alert_host = "api.usw.gorelo.io"  # the host the alert goes to: the region of GORELO_BASE_URL in the run
         self.requests = []
         self.unmatched = []
@@ -118,7 +127,7 @@ class World:
         if route == ("GET", "api.usw.gorelo.io", "/swagger/v1/swagger.json"):
             return reply_with(self.spec_reply, lambda: httpx.Response(200, content=self.spec_bytes))
         if route == ("POST", self.alert_host, "/v1/alerts"):
-            return reply_with(self.alert_reply, lambda: httpx.Response(200, json=envelope(True)))
+            return reply_with(self.alert_reply, lambda: httpx.Response(200, json=envelope(NEW_ALERT_DATA)))
         self.unmatched.append(route)
         return httpx.Response(404, json={"error": "no such route in the test world"})
 
@@ -575,7 +584,9 @@ def test_a_contract_change_saves_the_spec_and_a_report_and_alerts_once(world, ap
         "The live Gorelo OpenAPI contract differs from spec/spec_index.json.",
         f"Live contract sha256: {live}",
         f"spec_index.json contract sha256: {baseline}",
-        "Operations: 0 added, 0 removed, 1 changed. Schemas: 0 added, 0 removed, 0 changed.",
+        # the app fixture has no raw baseline (backups/swagger-latest.json), so the descriptions are not compared
+        "Operations: 0 added, 0 removed, 1 changed. Schemas: 0 added, 0 removed, 0 changed. "
+        "Note: descriptions not compared (see the report).",
         f"Report: {report}",
         f"Saved spec: {saved}",
         "Next: follow \"When the watcher reports an API change\" in docs/OPERATIONS.md.",
@@ -637,6 +648,37 @@ def test_the_real_spec_with_one_operation_removed_is_reported(tmp_path):
     assert "`POST /v1/alerts`" in report
 
 
+def test_a_header_parameter_change_is_one_changed_operation_and_the_report_names_the_header(tmp_path):
+    """Since 1.7.5 the index records request header parameters: removing Idempotency-Key from the real spec reads as one changed
+    operation in the alert, and the report says header params removed (the watcher code itself is unchanged)."""
+    document = json.loads((REPO_ROOT / "backups" / "swagger-latest.json").read_text(encoding="utf-8"))
+    operation = document["paths"]["/v1/tickets"]["post"]
+    operation["parameters"] = [p for p in operation["parameters"] if p.get("in") != "header"]
+    w = World(small_spec())
+    w.set_spec(document)
+    paths = watch.Paths(app_dir=tmp_path, index_path=REPO_ROOT / "spec" / "spec_index.json")
+    assert run(w, paths) == 1
+    assert "Operations: 0 added, 0 removed, 1 changed." in w.alerts[0]["Description"]
+    report = next(paths.reports_dir.glob("spec-diff-*.md")).read_text(encoding="utf-8")
+    assert "### `POST /v1/tickets`" in report
+    assert "- header params removed (1): `Idempotency-Key` (string)" in report
+
+
+def test_a_new_header_parameter_on_another_operation_is_reported_as_added(tmp_path):
+    document = json.loads((REPO_ROOT / "backups" / "swagger-latest.json").read_text(encoding="utf-8"))
+    document["paths"]["/v1/alerts"]["post"].setdefault("parameters", []).append(
+        {"name": "Idempotency-Key", "in": "header", "required": True, "schema": {"type": "string"}}
+    )
+    w = World(small_spec())
+    w.set_spec(document)
+    paths = watch.Paths(app_dir=tmp_path, index_path=REPO_ROOT / "spec" / "spec_index.json")
+    assert run(w, paths) == 1
+    assert "Operations: 0 added, 0 removed, 1 changed." in w.alerts[0]["Description"]
+    report = next(paths.reports_dir.glob("spec-diff-*.md")).read_text(encoding="utf-8")
+    assert "### `POST /v1/alerts`" in report
+    assert "- header params added (1): `Idempotency-Key` (string, required)" in report
+
+
 def test_a_change_the_index_does_not_record_still_alerts(world, app):
     baselined(world, app)
     changed = copy.deepcopy(small_spec())
@@ -677,6 +719,432 @@ def test_an_unusable_baseline_is_a_failure_not_an_alert(world, app, capsys, base
     assert "ERROR checking the Gorelo spec" in err and "spec baseline" in err
     assert world.alert_posts == []
     assert sorted(seen(app)) == ["old-1", "old-2"]  # the changelog part still ran
+
+
+# --------------------------------------------------------------------------
+# Spec check: the description changes and the index warnings in the report
+# --------------------------------------------------------------------------
+
+BASELINE_DATED = "swagger-20261001-000000.json"
+
+
+def put_baseline(app, document=None):
+    """The raw spec the index was built from, where the watcher reads it: backups/swagger-latest.json, a symbolic link to a dated
+    file, as in the repository. Returns the dated file."""
+    backups = app.app_dir / "backups"
+    backups.mkdir(exist_ok=True)
+    dated = backups / BASELINE_DATED
+    dated.write_bytes(dumps(small_spec() if document is None else document))
+    app.raw_baseline_path.symlink_to(BASELINE_DATED)
+    return dated
+
+
+def drift_report(app):
+    return next(app.reports_dir.glob("spec-diff-*.md")).read_text(encoding="utf-8")
+
+
+def section(report, heading):
+    """The text of one "## heading" section of a report (without the heading), up to the next "## " heading."""
+    marker = f"\n## {heading}\n"
+    rest = report[report.index(marker) + len(marker) :]
+    end = rest.find("\n## ")
+    return (rest if end < 0 else rest[:end]).strip("\n")
+
+
+def summary_line(world):
+    """The one-line summary inside the (only) alert's Description."""
+    return world.alerts[0]["Description"].splitlines()[3]
+
+
+def with_cookie(document, name="session"):
+    document = copy.deepcopy(document)
+    document["paths"]["/v1/clients"]["get"]["parameters"].append({"name": name, "in": "cookie", "schema": {"type": "string"}})
+    return document
+
+
+def test_the_paths_name_the_raw_baseline_under_the_app_directory(tmp_path):
+    assert watch.Paths(app_dir=tmp_path, index_path=tmp_path / "i.json").raw_baseline_path == tmp_path / "backups" / "swagger-latest.json"
+    assert watch.Paths.default().raw_baseline_path == REPO_ROOT / "backups" / spec_snapshot.LATEST_LINK_NAME
+
+
+def test_the_committed_raw_baseline_is_provably_the_spec_the_committed_index_was_built_from():
+    """The condition of the real app tree: a drift there compares descriptions against this file."""
+    index = json.loads((REPO_ROOT / "spec" / "spec_index.json").read_text(encoding="utf-8"))
+    document, source = watch.load_raw_baseline(watch.Paths.default(), index)
+    assert isinstance(document["paths"], dict) and re.fullmatch(r"swagger-\d{8}-\d{6}\.json", source.name)
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == index["sha256"]
+
+
+def test_a_matching_raw_baseline_lists_the_description_changes_and_the_alert_names_their_number(world, app, capsys):
+    dated = put_baseline(app)
+    baselined(world, app)
+    capsys.readouterr()
+    live = contract_changed(small_spec())  # the shape changes too: the contract hash moves and the alert goes out
+    live["paths"]["/v1/clients"]["get"]["summary"] = "List every client"
+    live["paths"]["/v1/clients"]["get"]["parameters"][0]["description"] = "the paging cursor"
+    world.set_spec(live)
+    before = dated.read_bytes()
+
+    assert run(world, app) == 1
+
+    report = drift_report(app)
+    assert "## Description changes (2)" in report
+    assert "### `/paths//v1/clients/get/parameters[0]/description`" in report
+    block = report.split("### `/paths//v1/clients/get/summary`")[1].split("\n## ")[0]  # the OLD and NEW text of the summary
+    assert "List clients\n```" in block and "List every client\n```" in block and block.index("OLD:") < block.index("NEW:")
+    assert "Not compared" not in report
+    assert "`GET /v1/clients`" in report and "`Status`" in report  # the shape diff is still there
+    assert report.index("## Changed operations") < report.index("## Description changes (2)")  # after the shape sections
+    assert f"- Description texts compared against: `{dated.resolve()}` (" in report  # which raw file the OLD texts come from
+    assert summary_line(world) == (
+        "Operations: 0 added, 0 removed, 1 changed. Schemas: 0 added, 0 removed, 0 changed. Descriptions: 2 changed."
+    )
+    assert len(world.alert_posts) == 1
+    assert dated.read_bytes() == before and app.raw_baseline_path.is_symlink()  # read only
+    assert API_KEY not in report
+
+
+def test_a_matching_raw_baseline_with_no_changed_text_says_none(world, app):
+    put_baseline(app)
+    baselined(world, app)
+    world.set_spec(contract_changed(small_spec()))
+    assert run(world, app) == 1
+    report = drift_report(app)
+    assert "## Description changes (0)" in report and "\nNone.\n" in report.split("## Description changes (0)")[1]
+    assert summary_line(world).endswith(" Descriptions: 0 changed.")
+
+
+def test_the_description_changes_follow_the_unrecorded_branch_of_the_report_too(world, app):
+    """A change the index does not record (a cookie parameter) leaves the shape diff empty; the texts are listed all the same."""
+    put_baseline(app)
+    baselined(world, app)
+    live = with_cookie(small_spec())
+    live["paths"]["/v1/ping"]["get"]["summary"] = "Ping the service"
+    world.set_spec(live)
+    assert run(world, app) == 1
+    report = drift_report(app)
+    assert "but the raw contract is NOT: the contract hash differs" in report  # the branch of spec_diff without recorded differences
+    assert "## Description changes (1)" in report and "### `/paths//v1/ping/get/summary`" in report
+    assert summary_line(world) == (
+        "No operation or schema that the spec index records differs: something outside the index changed. "
+        "Descriptions: 1 changed."
+    )
+
+
+def baseline_missing(app):
+    pass
+
+
+def baseline_dangling_link(app):
+    (app.app_dir / "backups").mkdir()
+    app.raw_baseline_path.symlink_to("swagger-gone.json")
+
+
+def baseline_of_another_spec(app):
+    put_baseline(app, contract_changed(small_spec()))  # a raw spec, even the live one, but not the one the index was built from
+
+
+def baseline_reformatted(app):
+    (app.app_dir / "backups").mkdir()
+    app.raw_baseline_path.write_text(json.dumps(small_spec(), indent=2), encoding="utf-8")  # same content, other bytes
+
+
+def baseline_is_the_index(app):
+    (app.app_dir / "backups").mkdir()
+    app.raw_baseline_path.write_bytes(app.index_path.read_bytes())
+
+
+def baseline_not_json(app):
+    (app.app_dir / "backups").mkdir()
+    app.raw_baseline_path.write_bytes(b"<html>moved</html>")
+
+
+def baseline_not_an_object(app):
+    (app.app_dir / "backups").mkdir()
+    app.raw_baseline_path.write_bytes(b"[1, 2]")
+
+
+def baseline_is_a_directory(app):
+    app.raw_baseline_path.mkdir(parents=True)  # something that cannot be read as a file sits where the baseline should be
+
+
+def index_records_no_sha256(app):
+    put_baseline(app)
+    index = json.loads(app.index_path.read_text(encoding="utf-8"))
+    del index["sha256"]
+    app.index_path.write_text(spec_snapshot.dumps_index(index), encoding="utf-8")
+
+
+NOT_THE_BASELINE = "is not the spec that spec/spec_index.json was built from"
+UNUSABLE_BASELINES = {
+    "missing": (baseline_missing, "there is no raw baseline at `"),
+    "dangling-link": (baseline_dangling_link, "there is no raw baseline at `"),
+    "another-spec": (baseline_of_another_spec, NOT_THE_BASELINE),
+    "reformatted-copy": (baseline_reformatted, NOT_THE_BASELINE),
+    "the-index": (baseline_is_the_index, "is not a raw OpenAPI spec (it has no `paths` object; a spec index is not one)"),
+    "not-json": (baseline_not_json, "is not valid JSON ("),
+    "not-an-object": (baseline_not_an_object, "is not a raw OpenAPI spec"),
+    "a-directory": (baseline_is_a_directory, "cannot be read (Is a directory)"),
+    "index-without-sha256": (index_records_no_sha256, "spec/spec_index.json records no valid sha256 of its raw spec"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(UNUSABLE_BASELINES))
+def test_an_unusable_raw_baseline_costs_the_report_one_line_and_nothing_else(world, app, capsys, case):
+    setup, reason = UNUSABLE_BASELINES[case]
+    baselined(world, app)
+    setup(app)
+    capsys.readouterr()
+    live = contract_changed(small_spec())
+    world.set_spec(live)
+
+    assert run(world, app) == 1  # the exit code and the alert are those of a drift without any baseline
+    assert len(world.alert_posts) == 1 and f"spec:{spec_snapshot.contract_sha256(live)}" in alerted(app)
+    assert "ERROR" not in capsys.readouterr().err
+    report = drift_report(app)
+    assert "`GET /v1/clients`" in report and "`Status`" in report  # the shape diff
+    line = section(report, "Description changes")
+    assert "\n" not in line and line.startswith("Not compared: ") and reason in line  # one plain line with the reason
+    saved = next(app.spec_dir.glob("swagger-*.json"))
+    assert f". To compare by hand, run `python scripts/spec_diff.py OLD {saved}`, where OLD is " in line
+    recorded = json.loads(app.index_path.read_text(encoding="utf-8")).get("sha256")
+    if recorded:
+        assert f"(sha256 {recorded}; find it with `sha256sum backups/swagger-*.json`)." in line
+    else:
+        assert line.endswith("the raw backups/swagger-<UTC>.json that spec/spec_index.json was built from.")
+    assert "## Description changes (" not in report and "Description texts compared against" not in report
+    assert summary_line(world).endswith(" Note: descriptions not compared (see the report).")
+    assert section(report, "Not represented in the index") == "None."  # the other new section is unaffected
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [(PermissionError(13, "Permission denied"), "Permission denied"), (OSError(), "OSError")],
+    ids=["permission-denied", "bare-oserror"],
+)
+def test_a_baseline_the_unit_may_not_read_is_a_reason_and_not_a_failure(world, app, monkeypatch, capsys, error, shown):
+    """In production the watcher runs as an unprivileged user with no capabilities: a file mode that hides backups/ from it must
+    cost the report one line, never the run."""
+    put_baseline(app)
+    baselined(world, app)
+    real = Path.read_bytes
+
+    def deny(self):
+        if self == app.raw_baseline_path:
+            raise error
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", deny)
+    world.set_spec(contract_changed(small_spec()))
+    capsys.readouterr()
+    assert run(world, app) == 1
+    assert len(world.alert_posts) == 1 and "ERROR" not in capsys.readouterr().err
+    line = section(drift_report(app), "Description changes")
+    assert line.startswith(f"Not compared: the raw baseline `{app.raw_baseline_path}` cannot be read ({shown}). To compare by hand")
+    assert summary_line(world).endswith(" Note: descriptions not compared (see the report).")
+
+
+def boom(*args, **kwargs):
+    raise RuntimeError("descriptions exploded")
+
+
+FAILING_STEPS = {
+    "diff_descriptions": (watch.spec_diff, "the description comparison failed (RuntimeError: descriptions exploded)"),
+    "description_lines": (watch.spec_diff, "the description section could not be rendered (RuntimeError: descriptions exploded)"),
+    "load_raw_baseline": (watch, "the description comparison failed (RuntimeError: descriptions exploded)"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(FAILING_STEPS))
+def test_a_failure_of_the_description_step_loses_neither_the_shape_diff_nor_the_alert(world, app, monkeypatch, name):
+    put_baseline(app)  # a usable baseline, so the step really runs
+    baselined(world, app)
+    owner, reason = FAILING_STEPS[name]
+    monkeypatch.setattr(owner, name, boom)
+    world.set_spec(contract_changed(small_spec()))
+
+    assert run(world, app) == 1
+    assert len(world.alert_posts) == 1
+    report = drift_report(app)
+    assert "`GET /v1/clients`" in report and "`Status`" in report and "spec_diff could not be run" not in report
+    assert section(report, "Description changes") == (
+        f"Not compared: {reason}. To compare by hand, run `python scripts/spec_diff.py OLD "
+        f"{next(app.spec_dir.glob('swagger-*.json'))}`, where OLD is the raw spec that spec/spec_index.json was built from "
+        f"(sha256 {json.loads(app.index_path.read_text(encoding='utf-8'))['sha256']}; find it with "
+        "`sha256sum backups/swagger-*.json`)."
+    )
+    assert "Description texts compared against" not in report
+    assert summary_line(world).endswith(" Note: descriptions not compared (see the report).")
+    assert next(app.spec_dir.glob("swagger-*.json")).exists()
+
+
+@pytest.mark.parametrize("with_baseline", [True, False], ids=["baseline", "no-baseline"])
+def test_a_shape_diff_that_cannot_be_rendered_still_ends_in_the_old_fallback(world, app, monkeypatch, with_baseline):
+    if with_baseline:
+        put_baseline(app)
+    baselined(world, app)
+    monkeypatch.setattr(watch.spec_diff, "render_markdown", lambda *args, **kwargs: boom())
+    world.set_spec(contract_changed(small_spec()))
+    assert run(world, app) == 1
+    assert len(world.alert_posts) == 1 and "could not be built" in world.alerts[0]["Description"]
+    report = drift_report(app)
+    assert "spec_diff could not be run (RuntimeError: descriptions exploded)" in report
+    assert "Description texts compared against" not in report
+
+
+def test_a_change_of_descriptions_alone_still_raises_no_alert_and_never_opens_the_baseline(world, app, monkeypatch):
+    """Not built on purpose (the owner decides): the contract hash ignores descriptions, so no alert and no report."""
+    put_baseline(app)
+    baselined(world, app)
+    docs = copy.deepcopy(small_spec())
+    docs["paths"]["/v1/clients"]["get"]["summary"] = "Retitled"
+    world.set_spec(docs)
+    assert spec_snapshot.contract_sha256(docs) == spec_snapshot.contract_sha256(small_spec())
+
+    def never(*args, **kwargs):
+        raise AssertionError("the raw baseline is read only when the contract changed")
+
+    monkeypatch.setattr(watch, "load_raw_baseline", never)
+    assert run(world, app) == 0
+    assert world.alert_posts == [] and not app.spec_dir.exists() and not app.reports_dir.exists()
+
+
+def test_a_compared_run_writes_only_under_state_and_leaves_the_baseline_alone(world, app, tmp_path):
+    put_baseline(app)
+    baselined(world, app)
+
+    def outside_state():
+        found = {}
+        for path in sorted(tmp_path.rglob("*")):
+            relative = path.relative_to(tmp_path)
+            if relative.parts[0] != ".state":
+                info = path.lstat()
+                found[relative.as_posix()] = (info.st_mode, info.st_size, info.st_mtime_ns)
+        return found
+
+    before = outside_state()
+    assert "backups/swagger-latest.json" in before and "spec/spec_index.json" in before
+    world.set_spec(contract_changed(small_spec()))
+    assert run(world, app) == 1
+    assert outside_state() == before  # nothing outside .state/ was created, changed or removed
+    assert "## Description changes (0)" in drift_report(app)
+
+
+# The index builder's warnings (parts of the live spec that the index cannot record) are listed under their own heading.
+
+
+def test_a_report_says_none_when_the_index_builder_has_no_warnings(world, app):
+    baselined(world, app)
+    world.set_spec(contract_changed(small_spec()))
+    assert run(world, app) == 1
+    report = drift_report(app)
+    assert section(report, "Not represented in the index") == "None."
+    assert report.endswith("\n## Not represented in the index\n\nNone.\n")  # the last section of the report
+
+
+@pytest.mark.parametrize("recorded_change", [False, True], ids=["only-the-cookie", "with-a-recorded-change"])
+def test_the_index_warnings_for_the_live_spec_are_listed_in_the_report(world, app, recorded_change):
+    baselined(world, app)
+    live = contract_changed(small_spec()) if recorded_change else small_spec()
+    world.set_spec(with_cookie(live))
+    assert run(world, app) == 1
+    text = section(drift_report(app), "Not represented in the index")
+    assert "None." not in text
+    assert "could not represent these parts of the live spec in full" in text
+    assert "\n- GET /v1/clients: cookie parameter session is not represented in the index" in text
+    assert len([line for line in text.splitlines() if line.startswith("- ")]) == 1
+
+
+def test_the_index_warnings_of_the_baseline_spec_are_not_the_ones_listed(world, app):
+    """The warnings are those of the LIVE spec: a cookie parameter that the live spec has dropped is not listed."""
+    old = with_cookie(small_spec())
+    app.index_path.write_text(spec_snapshot.dumps_index(spec_snapshot.build_index(old, dumps(old), "test")), encoding="utf-8")
+    world.set_spec(old)  # the live spec is the baseline for now
+    baselined(world, app)
+    world.set_spec(contract_changed(small_spec()))  # no cookie any more
+    assert run(world, app) == 1
+    assert section(drift_report(app), "Not represented in the index") == "None."
+
+
+def test_the_index_warnings_are_capped_in_the_report_and_the_rest_is_named(world, app):
+    baselined(world, app)
+    live = small_spec()
+    for number in range(watch.MAX_INDEX_WARNINGS + 10):
+        live = with_cookie(live, f"c{number:03d}")
+    world.set_spec(live)
+    assert run(world, app) == 1
+    bullets = [line for line in section(drift_report(app), "Not represented in the index").splitlines() if line.startswith("- ")]
+    assert len(bullets) == watch.MAX_INDEX_WARNINGS + 1
+    assert bullets[0].startswith("- GET /v1/clients: cookie parameter c000 ")
+    assert bullets[-2].startswith(f"- GET /v1/clients: cookie parameter c{watch.MAX_INDEX_WARNINGS - 1:03d} ")
+    saved = next(app.spec_dir.glob("swagger-*.json"))
+    assert bullets[-1] == (
+        f"- ... and 10 more. List them all with `python scripts/spec_snapshot.py --source {saved} --no-save-raw "
+        "--index /tmp/live-index.json` (it prints them to stderr)."
+    )
+
+
+def test_a_hostile_parameter_name_stays_one_clean_bounded_line_in_the_warnings(world, app):
+    baselined(world, app)
+    world.set_spec(with_cookie(small_spec(), "ses\nsion\x1b[31m" + chr(0x202E) + "x" * 400))
+    assert run(world, app) == 1
+    text = section(drift_report(app), "Not represented in the index")
+    bullets = [line for line in text.splitlines() if line.startswith("- ")]
+    assert len(bullets) == 1 and bullets[0].startswith("- GET /v1/clients: cookie parameter ses sion[31m")
+    assert "\x1b" not in text and chr(0x202E) not in text
+    assert len(bullets[0]) <= len("- ") + 300 and bullets[0].endswith("...")
+
+
+def test_the_summary_line_has_the_description_number_or_says_they_were_not_compared():
+    result = types.SimpleNamespace(
+        recorded_differences=True, ops_added=[1], ops_removed=[], ops_changed=[1, 2],
+        schemas_added=[], schemas_removed=[1, 2, 3], schemas_changed=[1],
+    )
+    shape = "Operations: 1 added, 0 removed, 2 changed. Schemas: 0 added, 3 removed, 1 changed."
+    compared = watch.spec_diff.DescriptionChanges(available=True, changes=[("/p", "old", "new")] * 14)
+    assert watch.diff_summary(result, compared) == f"{shape} Descriptions: 14 changed."
+    assert watch.diff_summary(result, watch.spec_diff.DescriptionChanges(available=True)) == f"{shape} Descriptions: 0 changed."
+    for not_compared in (None, watch.spec_diff.DescriptionChanges(available=False)):
+        assert watch.diff_summary(result, not_compared) == f"{shape} Note: descriptions not compared (see the report)."
+    assert watch.diff_summary(result) == watch.diff_summary(result, None)  # the old one-argument call still works
+    outside = types.SimpleNamespace(recorded_differences=False)
+    unrecorded = "No operation or schema that the spec index records differs: something outside the index changed."
+    assert watch.diff_summary(outside, compared) == f"{unrecorded} Descriptions: 14 changed."
+    assert watch.diff_summary(outside, None) == f"{unrecorded} Note: descriptions not compared (see the report)."
+
+
+def test_the_summary_line_stays_one_line_inside_its_limit_even_for_huge_numbers():
+    huge = types.SimpleNamespace(
+        recorded_differences=True, ops_added=range(999999), ops_removed=range(999999), ops_changed=range(999999),
+        schemas_added=range(999999), schemas_removed=range(999999), schemas_changed=range(999999),
+    )
+    many = watch.spec_diff.DescriptionChanges(available=True, changes=[("/p", "old", "new")] * 99999)
+    for descriptions in (None, many):
+        line = watch.diff_summary(huge, descriptions)
+        assert "\n" not in line and len(line) <= watch.SUMMARY_LIMIT and not line.endswith("...")  # nothing real was cut
+    assert watch.diff_summary(huge, many).endswith(" Descriptions: 99999 changed.")
+
+
+def test_the_real_spec_lists_a_changed_description_next_to_a_changed_contract(tmp_path):
+    """The real spec and its real raw baseline end to end: the description step must work on the full-size documents."""
+    document = json.loads((REPO_ROOT / "backups" / "swagger-latest.json").read_text(encoding="utf-8"))
+    operation = document["paths"]["/v1/alerts"]["post"]
+    operation["description"] += "\n\nAlso written to the audit log."
+    operation.setdefault("parameters", []).append(
+        {"name": "Idempotency-Key", "in": "header", "required": True, "schema": {"type": "string"}}
+    )
+    w = World(small_spec())
+    w.set_spec(document)
+    paths = watch.Paths(app_dir=tmp_path, index_path=REPO_ROOT / "spec" / "spec_index.json")
+    paths.raw_baseline_path.parent.mkdir()
+    paths.raw_baseline_path.symlink_to(REPO_ROOT / "backups" / spec_snapshot.LATEST_LINK_NAME)
+    assert run(w, paths) == 1
+    report = next(paths.reports_dir.glob("spec-diff-*.md")).read_text(encoding="utf-8")
+    assert "## Description changes (1)" in report and "### `/paths//v1/alerts/post/description`" in report
+    assert "Also written to the audit log." in report
+    assert "- header params added (1): `Idempotency-Key` (string, required)" in report  # the shape diff, as before
+    assert w.alerts[0]["Description"].splitlines()[3].endswith(" Schemas: 0 added, 0 removed, 0 changed. Descriptions: 1 changed.")
+    assert section(report, "Not represented in the index") == "None."  # the real spec has no warnings
 
 
 # --------------------------------------------------------------------------
@@ -776,6 +1244,15 @@ ALERT_FAILURES = {
     ),
     "data-false": lambda: httpx.Response(200, json=envelope(False)),
     "data-missing": lambda: httpx.Response(200, json=envelope(None)),
+    "data-empty-object": lambda: httpx.Response(200, json=envelope({})),
+    "data-id-null": lambda: httpx.Response(200, json=envelope({"Id": None})),
+    "data-id-empty": lambda: httpx.Response(200, json=envelope({"Id": ""})),
+    "data-id-number": lambda: httpx.Response(200, json=envelope({"Id": 5})),
+    "data-id-not-a-uuid": lambda: httpx.Response(200, json=envelope({"Id": "not-a-uuid"})),
+    "data-id-unhyphenated": lambda: httpx.Response(200, json=envelope({"Id": "0123456789abcdef0123456789abcdef"})),
+    "data-id-braced": lambda: httpx.Response(200, json=envelope({"Id": "{0a1b2c3d-1111-4222-8333-444455556666}"})),
+    "data-string": lambda: httpx.Response(200, json=envelope("true")),
+    "data-list": lambda: httpx.Response(200, json=envelope([])),
     "not-json": lambda: httpx.Response(200, text="OK"),
     "redirect": lambda: httpx.Response(302, headers={"Location": "https://evil.example/alerts"}),
     "timeout": httpx.ReadTimeout("too slow"),
@@ -805,6 +1282,93 @@ def test_an_alert_gorelo_did_not_confirm_is_not_recorded_and_is_retried(world, a
     assert "changelog:e-100" in alerted(app) and "e-100" in seen(app)
     assert run(world, app) == 0
     assert len(world.alert_posts) == 2
+
+
+def test_the_new_answer_with_the_alert_id_counts_as_sent_and_is_not_posted_again(world, app, capsys):
+    baselined(world, app)
+    capsys.readouterr()
+    world.entries.insert(0, API_ENTRY)
+    assert world.alert_reply is None  # the default reply of the fake Gorelo is the new answer
+    assert run(world, app) == 1
+    assert "ALERT NOT SENT" not in capsys.readouterr().err
+    assert len(world.alert_posts) == 1
+    assert "changelog:e-100" in alerted(app) and "e-100" in seen(app)  # recorded, not pending
+    assert run(world, app) == 0
+    assert len(world.alert_posts) == 1  # the next run does not post it again
+
+
+def test_the_old_answer_data_true_is_still_accepted(world, app, capsys):
+    baselined(world, app)
+    capsys.readouterr()
+    world.entries.insert(0, API_ENTRY)
+    world.alert_reply = lambda: httpx.Response(200, json=envelope(True))
+    assert run(world, app) == 1
+    assert "ALERT NOT SENT" not in capsys.readouterr().err
+    assert "changelog:e-100" in alerted(app) and "e-100" in seen(app)
+    assert run(world, app) == 0
+    assert len(world.alert_posts) == 1
+
+
+def test_a_whole_spec_run_with_the_new_answer_alerts_once(world, app):
+    baselined(world, app)
+    world.set_spec(contract_changed(small_spec()))
+    assert run(world, app) == 1
+    assert len(alerted(app)) == 1
+    assert run(world, app) == 0
+    assert len(world.alert_posts) == 1
+
+
+@pytest.mark.parametrize(
+    "reply, sent",
+    [
+        (envelope(True), True),
+        (envelope({"Id": NEW_ALERT_DATA["Id"]}), True),
+        (envelope({"Id": NEW_ALERT_DATA["Id"].upper()}), True),
+        (envelope({"Id": NEW_ALERT_DATA["Id"], "Extra": 1}), True),
+        (envelope(False), False),
+        (envelope(None), False),
+        (envelope({}), False),
+        (envelope({"Id": None}), False),
+        (envelope({"Id": ""}), False),
+        (envelope({"Id": 5}), False),
+        (envelope({"Id": "not-a-uuid"}), False),
+        (envelope({"Id": "0123456789abcdef0123456789abcdef"}), False),
+        (envelope({"Id": "{0a1b2c3d-1111-4222-8333-444455556666}"}), False),
+        (envelope({"Id": "urn:uuid:0a1b2c3d-1111-4222-8333-444455556666"}), False),
+        (envelope({"Id": "urn:0123456789abcdef0123456789abcdef"}), False),
+        (envelope({"Id": "{--0123456789abcdef0123456789abcdef}"}), False),
+        (envelope({"Id": "0a1b-2c3d-1111-4222-8333444455556666"}), False),
+        (envelope("true"), False),
+        (envelope(1), False),
+        (envelope([]), False),
+        ({**envelope({"Id": NEW_ALERT_DATA["Id"]}), "IsSuccess": False}, False),
+    ],
+)
+def test_post_alert_accepts_data_true_or_an_object_with_a_uuid_id_and_nothing_else(reply, sent):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json=reply)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        ok, why = watch.post_alert(http, API_KEY, 7, "name", "text", url=ALERT_URL)
+    assert len(calls) == 1  # never repeated
+    assert ok is sent
+    if sent:
+        assert why == ""
+    else:
+        assert why.startswith("Gorelo answered HTTP 200 but not with IsSuccess true and the new alert's Id (or Data true)")
+        assert "Data true" in why and "Id" in why
+
+
+def test_the_failure_text_names_both_accepted_answers_and_keeps_gorelos_notes():
+    reply = {**envelope({}), "Notifications": [{"Message": "Odd answer"}]}
+    with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=reply))) as http:
+        ok, why = watch.post_alert(http, API_KEY, 7, "name", "text", url=ALERT_URL)
+    assert not ok
+    assert why.startswith("Gorelo answered HTTP 200 but not with IsSuccess true and the new alert's Id (or Data true)")
+    assert "Odd answer" in why
 
 
 def test_a_failed_spec_alert_is_retried_too(world, app):

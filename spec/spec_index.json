@@ -1,6 +1,6 @@
 {
- "contract_sha256": "533e6ec8e09ebb7f8abc8f3f43b65eeb31d67b12513da0a675a6ad6e83482a10",
- "op_count": 172,
+ "contract_sha256": "b20ea105cdf69d70adf8b2a5b544aca49da5ce5e49e3585dae542a156d31c6f6",
+ "op_count": 173,
  "openapi": "3.0.4",
  "ops": {
   "DELETE /v1/api-keys/{apiKeyId}": {
@@ -5021,6 +5021,10 @@
       "nullable": true,
       "type": "string"
      },
+     "DisplayNumber": {
+      "nullable": true,
+      "type": "string"
+     },
      "DueDate": {
       "format": "date-time",
       "nullable": true,
@@ -5770,6 +5774,10 @@
       "ref": "TicketPriority",
       "type": null
      },
+     "SendEmail": {
+      "nullable": true,
+      "type": "boolean"
+     },
      "SourceId": {
       "nullable": false,
       "ref": "TicketSource",
@@ -5893,6 +5901,56 @@
     "400",
     "401",
     "404",
+    "500"
+   ]
+  },
+  "PATCH /v1/tickets/{ticketId}/comments/{commentId}": {
+   "body": {
+    "content_type": "application/json-patch+json",
+    "fields": {
+     "Attachments": {
+      "items": {
+       "ref": "CommentAttachmentModel",
+       "type": null
+      },
+      "nullable": true,
+      "type": "array"
+     },
+     "Body": {
+      "nullable": true,
+      "type": "string"
+     }
+    },
+    "required": [],
+    "schema": "UpdateCommentCommand"
+   },
+   "method": "PATCH",
+   "operation_id": "patch_v1_tickets_ticketId_comments_commentId",
+   "page_size_rule": null,
+   "paged": false,
+   "path": "/v1/tickets/{ticketId}/comments/{commentId}",
+   "path_params": {
+    "commentId": {
+     "format": "uuid",
+     "type": "string"
+    },
+    "ticketId": {
+     "format": "uuid",
+     "type": "string"
+    }
+   },
+   "query_params": {},
+   "response": {
+    "data": "UpdateCommentResult",
+    "kind": "envelope",
+    "schema": "UpdateCommentResultBaseResponse"
+   },
+   "status_codes": [
+    "200",
+    "400",
+    "401",
+    "404",
+    "409",
     "500"
    ]
   },
@@ -6131,9 +6189,9 @@
    "path_params": {},
    "query_params": {},
    "response": {
-    "data": "boolean",
+    "data": "CreateAlertResult",
     "kind": "envelope",
-    "schema": "BooleanBaseResponse"
+    "schema": "CreateAlertResultBaseResponse"
    },
    "status_codes": [
     "200",
@@ -6146,6 +6204,13 @@
    "body": {
     "content_type": "application/json-patch+json",
     "fields": {
+     "AllowedIpRanges": {
+      "items": {
+       "type": "string"
+      },
+      "nullable": true,
+      "type": "array"
+     },
      "Description": {
       "nullable": true,
       "type": "string"
@@ -6595,8 +6660,7 @@
       "type": "string"
      },
      "PrimaryEmail": {
-      "min_length": 1,
-      "nullable": false,
+      "nullable": true,
       "type": "string"
      },
      "SecondaryEmail": {
@@ -6621,8 +6685,7 @@
     },
     "required": [
      "FirstName",
-     "LastName",
-     "PrimaryEmail"
+     "LastName"
     ],
     "schema": "CreateContactCommand"
    },
@@ -7013,6 +7076,10 @@
       "format": "int64",
       "nullable": false,
       "type": "integer"
+     },
+     "DisplayNumber": {
+      "nullable": true,
+      "type": "string"
      },
      "DueDate": {
       "format": "date-time",
@@ -7886,6 +7953,11 @@
       "nullable": true,
       "type": "integer"
      },
+     "Number": {
+      "format": "int64",
+      "nullable": true,
+      "type": "integer"
+     },
      "PriorityId": {
       "nullable": false,
       "ref": "TicketPriority",
@@ -7953,6 +8025,12 @@
     ],
     "schema": "CreateTicketCommand"
    },
+   "header_params": {
+    "Idempotency-Key": {
+     "required": false,
+     "type": "string"
+    }
+   },
    "method": "POST",
    "operation_id": "post_v1_tickets",
    "page_size_rule": null,
@@ -7969,7 +8047,9 @@
     "200",
     "400",
     "401",
-    "500"
+    "409",
+    "500",
+    "502"
    ]
   },
   "POST /v1/tickets/{ticketId}/comments": {
@@ -8006,6 +8086,10 @@
       "format": "date-time",
       "nullable": true,
       "type": "string"
+     },
+     "SendEmail": {
+      "nullable": true,
+      "type": "boolean"
      }
     },
     "required": [
@@ -9569,6 +9653,17 @@
   "ApiKeyModel": {
    "additional_properties": false,
    "fields": {
+    "AllowedIpRanges": {
+     "items": {
+      "type": "string"
+     },
+     "nullable": false,
+     "type": "array"
+    },
+    "AllowedIpRangesEnabled": {
+     "nullable": false,
+     "type": "boolean"
+    },
     "CreatedAt": {
      "format": "date-time",
      "nullable": false,
@@ -10030,39 +10125,6 @@
    "required": [],
    "type": "object"
   },
-  "BooleanBaseResponse": {
-   "additional_properties": false,
-   "fields": {
-    "Data": {
-     "nullable": false,
-     "type": "boolean"
-    },
-    "DataContext": {
-     "additional_properties": false,
-     "nullable": true,
-     "type": "object"
-    },
-    "IsSuccess": {
-     "nullable": false,
-     "type": "boolean"
-    },
-    "Notifications": {
-     "items": {
-      "ref": "Error",
-      "type": null
-     },
-     "nullable": false,
-     "type": "array"
-    },
-    "StatusCode": {
-     "nullable": false,
-     "ref": "HttpStatusCode",
-     "type": null
-    }
-   },
-   "required": [],
-   "type": "object"
-  },
   "ChecklistSummaryModel": {
    "additional_properties": false,
    "fields": {
@@ -10223,6 +10285,18 @@
     },
     "Name": {
      "nullable": false,
+     "type": "string"
+    },
+    "Phone": {
+     "nullable": true,
+     "type": "string"
+    },
+    "PhoneCountryCode": {
+     "nullable": true,
+     "type": "string"
+    },
+    "PhoneExt": {
+     "nullable": true,
      "type": "string"
     },
     "Status": {
@@ -10557,6 +10631,18 @@
      "nullable": false,
      "type": "string"
     },
+    "Phone": {
+     "nullable": true,
+     "type": "string"
+    },
+    "PhoneCountryCode": {
+     "nullable": true,
+     "type": "string"
+    },
+    "PhoneExt": {
+     "nullable": true,
+     "type": "string"
+    },
     "Status": {
      "nullable": false,
      "ref": "CodeModel",
@@ -10802,6 +10888,11 @@
   "CommentAttachmentInput": {
    "additional_properties": false,
    "fields": {
+    "Id": {
+     "format": "uuid",
+     "nullable": true,
+     "type": "string"
+    },
     "Name": {
      "nullable": false,
      "type": "string"
@@ -10817,6 +10908,11 @@
   "CommentAttachmentModel": {
    "additional_properties": false,
    "fields": {
+    "Id": {
+     "format": "uuid",
+     "nullable": true,
+     "type": "string"
+    },
     "Name": {
      "nullable": false,
      "type": "string"
@@ -12289,9 +12385,62 @@
    "required": [],
    "type": "object"
   },
+  "CreateAlertResult": {
+   "additional_properties": false,
+   "fields": {
+    "Id": {
+     "format": "uuid",
+     "nullable": false,
+     "type": "string"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "CreateAlertResultBaseResponse": {
+   "additional_properties": false,
+   "fields": {
+    "Data": {
+     "nullable": false,
+     "ref": "CreateAlertResult",
+     "type": null
+    },
+    "DataContext": {
+     "additional_properties": false,
+     "nullable": true,
+     "type": "object"
+    },
+    "IsSuccess": {
+     "nullable": false,
+     "type": "boolean"
+    },
+    "Notifications": {
+     "items": {
+      "ref": "Error",
+      "type": null
+     },
+     "nullable": false,
+     "type": "array"
+    },
+    "StatusCode": {
+     "nullable": false,
+     "ref": "HttpStatusCode",
+     "type": null
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
   "CreateApiKeyCommand": {
    "additional_properties": false,
    "fields": {
+    "AllowedIpRanges": {
+     "items": {
+      "type": "string"
+     },
+     "nullable": true,
+     "type": "array"
+    },
     "Description": {
      "nullable": true,
      "type": "string"
@@ -12314,6 +12463,13 @@
   "CreateApiKeyResult": {
    "additional_properties": false,
    "fields": {
+    "AllowedIpRanges": {
+     "items": {
+      "type": "string"
+     },
+     "nullable": false,
+     "type": "array"
+    },
     "CreatedAt": {
      "format": "date-time",
      "nullable": false,
@@ -12622,6 +12778,10 @@
      "format": "date-time",
      "nullable": true,
      "type": "string"
+    },
+    "SendEmail": {
+     "nullable": true,
+     "type": "boolean"
     }
    },
    "required": [
@@ -12728,8 +12888,7 @@
      "type": "string"
     },
     "PrimaryEmail": {
-     "min_length": 1,
-     "nullable": false,
+     "nullable": true,
      "type": "string"
     },
     "SecondaryEmail": {
@@ -12754,8 +12913,7 @@
    },
    "required": [
     "FirstName",
-    "LastName",
-    "PrimaryEmail"
+    "LastName"
    ],
    "type": "object"
   },
@@ -13024,6 +13182,10 @@
      "format": "int64",
      "nullable": false,
      "type": "integer"
+    },
+    "DisplayNumber": {
+     "nullable": true,
+     "type": "string"
     },
     "DueDate": {
      "format": "date-time",
@@ -14341,6 +14503,11 @@
      "nullable": true,
      "type": "integer"
     },
+    "Number": {
+     "format": "int64",
+     "nullable": true,
+     "type": "integer"
+    },
     "PriorityId": {
      "nullable": false,
      "ref": "TicketPriority",
@@ -14411,10 +14578,19 @@
   "CreateTicketResult": {
    "additional_properties": false,
    "fields": {
+    "DisplayNumber": {
+     "nullable": true,
+     "type": "string"
+    },
     "Id": {
      "format": "uuid",
      "nullable": true,
      "type": "string"
+    },
+    "Number": {
+     "format": "int64",
+     "nullable": true,
+     "type": "integer"
     }
    },
    "required": [],
@@ -19831,6 +20007,11 @@
      "nullable": true,
      "type": "number"
     },
+    "HalfwayOn": {
+     "format": "date-time",
+     "nullable": true,
+     "type": "string"
+    },
     "RespondedOn": {
      "format": "date-time",
      "nullable": true,
@@ -19866,6 +20047,11 @@
     "Resolution": {
      "nullable": false,
      "ref": "SlaStatusModel",
+     "type": null
+    },
+    "ResolutionDetails": {
+     "nullable": false,
+     "ref": "SlaResolutionModel",
      "type": null
     }
    },
@@ -19950,7 +20136,63 @@
      "nullable": false,
      "type": "integer"
     },
+    "ResolutionTargetBusinessMinutes": {
+     "format": "int32",
+     "nullable": true,
+     "type": "integer"
+    },
     "TargetBusinessMinutes": {
+     "format": "int32",
+     "nullable": true,
+     "type": "integer"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "SlaResolutionModel": {
+   "additional_properties": false,
+   "fields": {
+    "AtRiskOn": {
+     "format": "date-time",
+     "nullable": true,
+     "type": "string"
+    },
+    "DueOn": {
+     "format": "date-time",
+     "nullable": true,
+     "type": "string"
+    },
+    "HalfwayOn": {
+     "format": "date-time",
+     "nullable": true,
+     "type": "string"
+    },
+    "OnHoldBusinessMinutes": {
+     "format": "int32",
+     "nullable": true,
+     "type": "integer"
+    },
+    "PauseReason": {
+     "nullable": true,
+     "type": "string"
+    },
+    "RemainingBusinessMinutes": {
+     "format": "int32",
+     "nullable": true,
+     "type": "integer"
+    },
+    "ResolvedOn": {
+     "format": "date-time",
+     "nullable": true,
+     "type": "string"
+    },
+    "TargetBusinessMinutes": {
+     "format": "int32",
+     "nullable": true,
+     "type": "integer"
+    },
+    "WaitingOnClientBusinessMinutes": {
      "format": "int32",
      "nullable": true,
      "type": "integer"
@@ -22427,6 +22669,11 @@
   "TimeEntryAttachmentModel": {
    "additional_properties": false,
    "fields": {
+    "Id": {
+     "format": "uuid",
+     "nullable": true,
+     "type": "string"
+    },
     "Name": {
      "nullable": false,
      "type": "string"
@@ -23059,6 +23306,71 @@
    "required": [],
    "type": "object"
   },
+  "UpdateCommentCommand": {
+   "additional_properties": false,
+   "fields": {
+    "Attachments": {
+     "items": {
+      "ref": "CommentAttachmentModel",
+      "type": null
+     },
+     "nullable": true,
+     "type": "array"
+    },
+    "Body": {
+     "nullable": true,
+     "type": "string"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "UpdateCommentResult": {
+   "additional_properties": false,
+   "fields": {
+    "Id": {
+     "format": "uuid",
+     "nullable": false,
+     "type": "string"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "UpdateCommentResultBaseResponse": {
+   "additional_properties": false,
+   "fields": {
+    "Data": {
+     "nullable": false,
+     "ref": "UpdateCommentResult",
+     "type": null
+    },
+    "DataContext": {
+     "additional_properties": false,
+     "nullable": true,
+     "type": "object"
+    },
+    "IsSuccess": {
+     "nullable": false,
+     "type": "boolean"
+    },
+    "Notifications": {
+     "items": {
+      "ref": "Error",
+      "type": null
+     },
+     "nullable": false,
+     "type": "array"
+    },
+    "StatusCode": {
+     "nullable": false,
+     "ref": "HttpStatusCode",
+     "type": null
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
   "UpdateContactCommand": {
    "additional_properties": false,
    "fields": {
@@ -23444,6 +23756,10 @@
    "fields": {
     "BrandingThemeId": {
      "format": "uuid",
+     "nullable": true,
+     "type": "string"
+    },
+    "DisplayNumber": {
      "nullable": true,
      "type": "string"
     },
@@ -24312,6 +24628,10 @@
      "ref": "TicketPriority",
      "type": null
     },
+    "SendEmail": {
+     "nullable": true,
+     "type": "boolean"
+    },
     "SourceId": {
      "nullable": false,
      "ref": "TicketSource",
@@ -25055,6 +25375,6 @@
    "type": "apiKey"
   }
  },
- "sha256": "9c04861996f53779bea54a4483080409c0394609371047d7fe84967434e6edad",
- "source": "https://api.usw.gorelo.io/swagger/v1/swagger.json"
+ "sha256": "04ce7ecb8ad84c602210acb6b9fb7b18f00d68dcce294fbd404b165d6fd7ab8b",
+ "source": "/tmp/claude-0/s/936852969172/scratchpad/spec-1751/live-swagger.json"
 }

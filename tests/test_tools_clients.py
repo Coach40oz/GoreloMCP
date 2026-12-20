@@ -310,9 +310,10 @@ def test_the_docstrings_carry_the_documented_facts():
     assert "Update a client's name, status, billing name, alternate name or custom fields" in update
     assert "group_ids REPLACES the whole group list" in update
     # contract 1b1c0cec0e9a: the single record has the custom fields, the list rows leave them out
-    assert "Rows carry GroupIds but leave out CustomProperties: get_client has them" in listing
+    assert "Rows carry GroupIds and the main phone (Phone, PhoneCountryCode, PhoneExt: the phone of the default location, null when it has none) but leave out CustomProperties: get_client has them" in listing
+    assert "phone" not in update.lower()  # update_client has no phone field and its text makes no phone claim (1.7.5 check)
     record = flat(clients_module.get_client.__doc__)
-    assert "The record includes GroupIds (the groups the client is subscribed to) and CustomProperties (each client custom field: Id, Name, Type, Value, IsSet" in record
+    assert "The record includes GroupIds (the groups the client is subscribed to), the main phone (Phone, PhoneCountryCode, PhoneExt: the phone of the default location, null when it has none) and CustomProperties (each client custom field: Id, Name, Type, Value, IsSet" in record
     assert "IsHidden true when the Value is hidden from the API and always null" in record
     assert "A deleted client is a 404 like an unknown id; an Archived client is returned" in record
 

@@ -2,7 +2,7 @@
 
 Tools:
 
-    post_alert        write  POST /v1/alerts
+    post_alert        write  POST /v1/alerts (the new alert is then read back with GET /v1/alerts/{alertId})
     list_alerts       read   GET /v1/alerts
     get_alert         read   GET /v1/alerts/{alertId}
     set_alert_status  write  PATCH /v1/alerts (a ticket number or display number is first looked up with GET /v1/tickets)
@@ -15,9 +15,16 @@ Ops owned by this module:
     PATCH /v1/alerts
     GET /v1/tickets
 
-POST /v1/alerts (no trailing slash; the legacy tool used /alerts/) answers 200 with Data true. Data is
-a boolean, so post_alert returns {"ok": true} instead of the bare boolean that used to break the MCP
-serialization. Resource is required here as in the spec (the legacy tool made it optional), and so is
+POST /v1/alerts (no trailing slash; the legacy tool used /alerts/) answers 200 with Data {"Id": <uuid>} (CreateAlertResult)
+since contract b20ea105cdf6 (first seen 2026-12-18; Gorelo's release notes say to use the Id with GET /v1/alerts/{alertId}). Before it
+the answer was Data true, a boolean. post_alert returns the alert read back with GET /v1/alerts/{alertId} (the record as
+Gorelo sends it, or {"Id", "warning"} when that read fails, which never raises: the alert exists and the POST is never sent
+again). Keys next to Id are ignored. The Id is read back in its canonical lowercase form. Data true (the old answer) still
+gives {"ok": true} with no read, so that Gorelo going back to it cannot make a created alert look failed (the bare boolean
+used to break the MCP serialization). Every other value of Data (false, null, a number, a string, a list, {} or an Id that
+is not a UUID) is the alert-specific "did not confirm" error: the POST was answered 2xx, so the alert may exist. Measured
+2026-12-18 to 2026-12-20: production answered 200 and the alerts existed, so the old check for Data true reported a
+created alert as unconfirmed. Resource is required here as in the spec (the legacy tool made it optional), and so is
 Severity: the spec only requires ClientId, Name and Resource, but a severity nobody chose would be an
 invented default, so the tool asks for one. Severity is a STRICT integer: JSON true or "2" is refused
 instead of becoming a level, because an alert cannot be taken back.
@@ -28,8 +35,8 @@ deleted through the API, so a mistaken alert can only be dealt with in the Gorel
 
 GET /v1/alerts (new in the same contract, paged like the other 18) lists the alerts of the provider, including
 the ones post_alert raised, so a post whose outcome is unknown CAN now be checked by a read. Until 2026-10-02 it
-could not, which is why every such outcome (timeout, connection failure, 5xx, an unusable answer, Data other than
-true) is still reported with alert-specific text instead of the generic "verify with a read" advice: the alert may
+could not, which is why every such outcome (timeout, connection failure, 5xx, an unusable answer, Data that is neither
+the new alert's Id nor true) is still reported with alert-specific text instead of the generic "verify with a read" advice: the alert may
 already exist, so it must not be posted again until list_alerts has been looked at, and the text says how to look.
 One trap is named in that text: a check for an alert that post_alert raised must not filter by client. The spec
 says an alert type that carries no client id (Uptime, External and Script alerts) never matches the ClientIds
@@ -64,6 +71,8 @@ number up with GET /v1/tickets after the local checks and before the PATCH (a GU
 is the TicketId of the body. The answer is Gorelo's {UpdatedIds}; an answer without that list is an unconfirmed write.
 """
 
+import re
+import uuid
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
@@ -88,6 +97,7 @@ from tools._common import (
     paged_result,
     positive_id,
     positive_ids,
+    reread_after_write,
     utc_iso,
 )
 from tools._ticket_ref import TICKET_LIST_OP, resolve_ticket_id
@@ -173,7 +183,7 @@ SET_STATUS_FIELD_MAP = {"alert_ids": "AlertIds", "status": "StatusId", "ticket_i
 ALERT_IDS_MAX = 100
 
 
-@gorelo_tool(toolset="core", kind="write", ops=[POST_OP], field_map=FIELD_MAP)
+@gorelo_tool(toolset="core", kind="write", ops=[POST_OP, GET_OP], field_map=FIELD_MAP)
 async def post_alert(
     ctx: Context,
     name: Annotated[str, Field(description="Alert title.")],
@@ -189,7 +199,7 @@ async def post_alert(
     ] = None,
     uptime_id: Annotated[str | None, Field(description="Uptime GUID (list_uptime_checks) the alert is about. At most one subject.")] = None,
 ) -> dict:
-    """Post an external alert for a client's resource; returns {"ok": true} when Gorelo accepts it.
+    """Post an external alert for a client's resource; returns the new alert, read back by its Id.
     Severity: 1 Critical, 2 Error, 3 Warning, 4 Information. Optionally link it to one agent asset, custom asset or uptime (not more than one). Side effects: per the tenant's alert rules it may open a ticket or notify technicians; posting twice may notify twice. Alerts cannot be deleted through the API, so a mistake is fixed in the Gorelo app. If a call fails or times out, do not post it again until list_alerts (newest first, no client_ids filter: external alerts carry no client id) shows whether it arrived; ask the user first.
     """
     non_empty("name", name)
@@ -220,9 +230,29 @@ async def post_alert(
         if err.write_unconfirmed:
             raise _not_confirmed(_how_it_failed(err), err.trace_id) from err
         raise
-    if data is not True:
-        raise _not_confirmed(f"Gorelo answered success but its Data was {describe_value(data)}, not true", None)
-    return ok_result(data)
+    if data is True:  # the answer before contract b20ea105cdf6
+        return ok_result(True)
+    alert_id = _new_alert_id(data)
+    if alert_id is None:
+        raise _not_confirmed(
+            f"Gorelo answered success but its Data was {describe_value(data)}, neither the new alert's Id nor true", None
+        )
+    return await reread_after_write(ctx, GET_OP, path_params={"alertId": alert_id}, tool="post_alert", written_id=alert_id)
+
+
+_HYPHENATED_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def _new_alert_id(data: Any) -> str | None:
+    """The Id of CreateAlertResult as canonical lowercase hyphenated text, or None when Data is not such an object.
+    Strict: the Id must be a string that fully matches the 8-4-4-4-12 hexadecimal form, in either case (no braces, no
+    urn prefix, no bare hex, no hyphens elsewhere). Other keys are ignored."""
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("Id")
+    if not isinstance(raw, str) or not _HYPHENATED_UUID.fullmatch(raw):
+        return None
+    return str(uuid.UUID(raw))
 
 
 def _severity(value: Any) -> int:

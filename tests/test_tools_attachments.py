@@ -50,34 +50,43 @@ URL = "https://files.example.test/tickets/00000001/notes.txt?sig=AbC%2Bd%3D&se=2
 MIB = 1024 * 1024
 
 
+# the notes of an upload whose answer has no usable Id (the shape before contract 6152d33c2f82): name and url together
 TICKET_NOTE = (
-    "The url carries a time-limited access token. Pass name and url together, unchanged, as one entry of the "
+    "Gorelo gave no usable id for this upload. The url carries a time-limited access token. Pass name and url together, unchanged, as one entry of the "
     "attachments of create_ticket_comment; do not store the url. "
     "Until a comment carries it the file stays orphaned on the record."
 )
 TASK_NOTE = (
-    "The url carries a time-limited access token. Pass name and url together, unchanged, as one entry of the "
+    "Gorelo gave no usable id for this upload. The url carries a time-limited access token. Pass name and url together, unchanged, as one entry of the "
     "attachments of create_project_comment with project_id and task_id (a new comment) or update_task_comment (a private "
     "comment that exists: send its complete list, the current files and this one); do not store the url. "
     "Until a comment carries it the file stays orphaned on the record."
 )
 PROJECT_NOTE = (
-    "The url carries a time-limited access token. Pass name and url together, unchanged, as one entry of the "
+    "Gorelo gave no usable id for this upload. The url carries a time-limited access token. Pass name and url together, unchanged, as one entry of the "
     "attachments of create_project_comment with project_id (a new comment) or update_project_comment (a private comment "
     "that exists: send its complete list, the current files and this one); do not store the url. "
     "Until a comment carries it the file stays orphaned on the record."
 )
 DOCUMENT_NOTE = (
-    "The url carries a time-limited access token. Pass name and url together, unchanged, as one entry of the "
+    "Gorelo gave no usable id for this upload. The url carries a time-limited access token. Pass name and url together, unchanged, as one entry of the "
     "attachments of update_document (that list is the complete new list: keep the current attachments in it); do not "
     "store the url. Until update_document carries it the file stays orphaned on the record. For an image in the body, "
     "use the url in an img tag in the body of update_document instead."
 )
 
 
+UPLOAD_ID = uid(9)
+
+
 def stored(name="notes.txt", url=URL):
-    """What Gorelo answers: a CommentAttachmentModel."""
+    """What Gorelo answered before contract 6152d33c2f82: a CommentAttachmentModel with no Id."""
     return {"Name": name, "Url": url}
+
+
+def stored_with_id(name="notes.txt", url=URL, upload_id=UPLOAD_ID):
+    """What Gorelo answers since contract 6152d33c2f82: Id, Name and Url."""
+    return {"Id": upload_id, "Name": name, "Url": url}
 
 
 @pytest.fixture
@@ -141,7 +150,7 @@ async def test_the_docstring_states_what_the_documentation_requires(server_facto
     text = " ".join(tools["upload_attachment"].description.split())
     for fragment in (
         "content_base64", "content_text", "Give exactly one of", "10 MB decoded", "URLs are never fetched",
-        "together and unchanged", "comment's attachments", "the result's note names the tool",
+        "returns id, name and url", 'pass {"id": id} (name optional, renames the file)', "name and url only as a fallback", "comment's attachments", "the result's note names the tool",
         "time-limited token", "do not store it", "orphaned", "no API delete", "Nothing is emailed",
         # what to do when the outcome is unknown
         "If a call fails or times out the file may already be stored: do not upload again without asking the user",
@@ -907,3 +916,70 @@ async def test_a_rate_limit_that_persists_is_reported_as_not_processed(server, m
     text = await call_tool_error(server, "upload_attachment", text_upload())
     assert "rate limiting" in text and "did not process this request" in text
     assert len(mock_gorelo.requests) == 1
+
+
+# --------------------------------------------------------------------------
+# The upload Id (contract 6152d33c2f82, 2026-12-10)
+# --------------------------------------------------------------------------
+
+ID_NOTES = {
+    "ticket": "create_ticket_comment",
+    "task": "create_project_comment with project_id and task_id",
+    "project": "create_project_comment with project_id",
+    "document": "update_document",
+}
+
+
+async def test_the_result_carries_the_upload_id_first_and_a_note_that_says_to_pass_it(server, mock_gorelo):
+    mock_gorelo.on("POST", UPLOAD, envelope(stored_with_id()))
+    result = await call_tool(server, "upload_attachment", text_upload())
+    assert list(result) == ["id", "name", "url", "note"]
+    assert result["id"] == UPLOAD_ID and result["name"] == "notes.txt" and result["url"] == URL
+    note = " ".join(result["note"].split())
+    for fragment in ('Pass {"id": <id>}', "name optional", "renames the file", "leave the url out", "do not store the url",
+                     "url with name only as a fallback", "time-limited access token", "orphaned", "create_ticket_comment"):
+        assert fragment in note, fragment
+    assert "Gorelo gave no usable id" not in note
+
+
+@pytest.mark.parametrize("kind", list(ID_NOTES))
+async def test_the_note_of_an_upload_with_an_id_names_the_right_tool_for_each_item_type(server_factory, mock_gorelo, kind):
+    server = server_factory()
+    mock_gorelo.on("POST", UPLOAD, envelope(stored_with_id()))
+    result = await call_tool(server, "upload_attachment", text_upload(item_type=kind))
+    assert ID_NOTES[kind] in result["note"] and result["id"] == UPLOAD_ID
+    assert result["note"] == attachments.next_step_note(kind)
+    assert attachments.next_step_note(kind).count("attachments of ") == 1
+
+
+async def test_the_id_is_returned_in_canonical_lowercase_form(server, mock_gorelo):
+    mock_gorelo.on("POST", UPLOAD, envelope(stored_with_id(upload_id=UPLOAD_ID.upper())))
+    result = await call_tool(server, "upload_attachment", text_upload())
+    assert result["id"] == UPLOAD_ID
+
+
+@pytest.mark.parametrize("bad", [None, "", "not-a-guid", 5, True, ["x"], {"a": 1}], ids=repr)
+async def test_an_answer_without_a_usable_id_returns_no_id_and_invents_none(server, mock_gorelo, bad):
+    answer = {"Id": bad, "Name": "notes.txt", "Url": URL}
+    mock_gorelo.on("POST", UPLOAD, envelope(answer))
+    result = await call_tool(server, "upload_attachment", text_upload())
+    assert "id" not in result and set(result) == {"name", "url", "note"}
+    assert result["note"] == TICKET_NOTE and "Gorelo gave no usable id" in result["note"]
+
+
+async def test_an_answer_with_an_id_but_no_name_or_url_is_still_refused(server, mock_gorelo):
+    mock_gorelo.on("POST", UPLOAD, envelope({"Id": UPLOAD_ID, "Name": "notes.txt"}))
+    text = await call_tool_error(server, "upload_attachment", text_upload())
+    assert "no usable Url" in text and "do not upload it again" in text
+
+
+async def test_the_result_feeds_straight_into_a_comment_by_id(server_factory, mock_gorelo):
+    server = server_factory()
+    mock_gorelo.on("POST", UPLOAD, envelope(stored_with_id()))
+    mock_gorelo.on("POST", COMMENTS, envelope({"Id": COMMENT}))
+    mock_gorelo.on("GET", f"{COMMENTS}/{COMMENT}", envelope({"Id": COMMENT, "Attachments": [{**stored(), "Id": None}]}))
+    uploaded = await call_tool(server, "upload_attachment", text_upload())
+    entry = {key: uploaded[key] for key in ("id", "name", "url")}  # exactly as returned
+    await call_tool(server, "create_ticket_comment", {"ticket_id": ITEM, "body": "<p>x</p>", "attachments": [entry]})
+    post = [r for r in mock_gorelo.requests if r.method == "POST" and r.path == COMMENTS][0]
+    assert post.json["Attachments"] == [{"Id": UPLOAD_ID, "Name": "notes.txt"}]  # the url is not sent

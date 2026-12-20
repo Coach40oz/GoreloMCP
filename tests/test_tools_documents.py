@@ -69,6 +69,7 @@ URL_PLAN = "https://files.example.test/documents/1/plan.pdf?sig=READ-TOKEN&se=20
 URL_PLAN_OTHER_TOKEN = "https://files.example.test/documents/1/plan.pdf?sig=MODEL-COPY&se=2026-10-16T00%3A00%3A00Z"
 URL_MAP = "https://files.example.test/documents/1/map.png?sig=READ-TOKEN-2"
 URL_NEW = "https://files.example.test/documents/1/new.txt?sig=UPLOAD-TOKEN"
+UPLOAD_ID = uid(51)  # the Id of an upload (upload_attachment)
 PLAN = {"Name": "plan.pdf", "Url": URL_PLAN}
 MAP = {"Name": "map.png", "Url": URL_MAP}
 NEW_FILE = {"Name": "new.txt", "Url": URL_NEW}
@@ -1048,7 +1049,16 @@ ATTACHMENT_ERRORS = [
     pytest.param({"attachments": [{"name": "", "url": URL_NEW}]}, "attachments[0].name: must be text that is not empty or whitespace only", id="blank-name"),
     pytest.param({"attachments": [{"name": "a.txt", "url": "ftp://x/y"}]}, "attachments[0].url: expected the http or https url that upload_attachment returned", id="ftp-url"),
     pytest.param({"attachments": [{"name": "a.txt", "url": "data:text/plain;base64,QQ=="}]}, "attachments[0].url: expected the http or https url", id="data-url"),
-    pytest.param({"attachments": [{"name": "a.txt", "url": ""}]}, "attachments[0].url: expected the http or https url", id="blank-url"),
+    pytest.param({"attachments": [{"name": "a.txt", "url": ""}]}, "attachments[0].url: must be text that is not empty or whitespace only", id="blank-url"),
+    pytest.param({"attachments": [{"name": "a.txt"}]}, "attachments[0]: missing url; without an id, name and url go together", id="name-without-url"),
+    pytest.param({"attachments": [{"url": URL_NEW}]}, "attachments[0]: missing name", id="url-without-name"),
+    pytest.param({"attachments": [{}]}, "attachments[0]: needs an id (or name and url together)", id="neither-id-nor-url"),
+    pytest.param({"attachments": [{"id": "nope"}]}, "attachments[0].id: expected a GUID", id="bad-id"),
+    pytest.param({"attachments": [{"id": UPLOAD_ID}, {"id": 5}]}, "attachments.1.id\n  Input should be a valid string", id="id-not-text"),
+    pytest.param({"attachments": [{"id": UPLOAD_ID, "color": "x"}]}, "attachments.0.color\n  Extra inputs are not permitted", id="unknown-key"),
+    pytest.param({"attachments": [{"id": UPLOAD_ID, "name": " "}]}, "attachments[0].name: must be text that is not empty or whitespace only", id="id-with-blank-name"),
+    pytest.param({"attachments": [{"id": UPLOAD_ID, "url": ""}]}, "attachments[0].url: must be text that is not empty or whitespace only", id="id-with-blank-url"),
+    pytest.param({"attachments": [{"id": UPLOAD_ID}, {"id": UPLOAD_ID.upper(), "name": "b"}]}, "attachments[1]: repeats attachments[0] (same id)", id="repeated-id"),
     pytest.param(
         {"attachments": [{"name": "a.txt", "url": URL_NEW}, {"name": "a.txt", "url": URL_NEW + "&x=1"}]},
         "attachments[1]: repeats attachments[0] (same name and same file)", id="repeated-entry",
@@ -1068,7 +1078,7 @@ async def test_attachment_validation_errors_name_the_param_and_send_nothing(serv
     "entry", [{"name": "a.txt"}, {"url": URL_NEW}, {"name": "a.txt", "url": URL_NEW, "size": 5}, "a.txt", 5],
     ids=["no-url", "no-name", "extra-key", "text", "number"],
 )
-async def test_an_attachment_entry_must_be_exactly_name_and_url(server, mock_gorelo, entry):
+async def test_an_attachment_entry_must_be_an_id_or_name_and_url_together(server, mock_gorelo, entry):
     assert "attachments" in await call_tool_error(server, "update_document", {"document_id": DOC, "attachments": [entry]})
     assert mock_gorelo.requests == []
 
@@ -3342,7 +3352,8 @@ def test_the_fixtures_are_shaped_like_the_spec(spec_index):
     assert set(detail()["Status"]) == set(spec_index.schema("CodeModel")["fields"])
     assert set(version_row()) == set(spec_index.schema("DocumentVersionListItemModel")["fields"])
     assert set(related()) == set(spec_index.schema("DocumentRelatedItemModel")["fields"])
-    assert set(PLAN) == set(spec_index.schema("CommentAttachmentModel")["fields"])
+    # a read returns Id null for an attachment (contract 6152d33c2f82); the fixtures leave it out and the tool ignores it
+    assert set(PLAN) == set(spec_index.schema("CommentAttachmentModel")["fields"]) - {"Id"}
     assert set(spec_index.schema("RemoveDocumentRelatedItemResult")["fields"]) == {"Id"}
     assert set(spec_index.schema("UpdateDocumentMove")["fields"]) == {"ParentDocumentId", "ClientId"}
     assert set(spec_index.schema("AddDocumentRelatedItem")["fields"]) == {"ItemId", "ItemTypeId"}
@@ -3522,3 +3533,145 @@ async def test_archive_document_says_the_app_can_delete_but_this_server_cannot(s
     tool = next(t for t in await list_tools(server) if t.name == "archive_document")
     text = " ".join(tool.description.split())
     assert "Documents cannot be deleted through this server" in text and "Gorelo says its app can now delete one" in text and "Recycle Bin" in text and len(text) <= 900
+
+
+# --------------------------------------------------------------------------
+# Attaching by the upload id (contract 6152d33c2f82, 2026-12-10)
+# --------------------------------------------------------------------------
+
+FRESH = {"Name": "fresh.png", "Url": "https://files.example.test/documents/1/fresh.png?sig=READ-TOKEN-9"}
+
+
+@pytest.mark.parametrize(
+    "entry, wire",
+    [
+        pytest.param({"id": UPLOAD_ID}, {"Id": UPLOAD_ID}, id="id-only"),
+        pytest.param({"id": UPLOAD_ID.upper(), "name": "fresh.png"}, {"Id": UPLOAD_ID, "Name": "fresh.png"}, id="id-and-name"),
+        pytest.param(
+            {"id": UPLOAD_ID, "name": "fresh.png", "url": "https://files.example.test/documents/1/fresh.png?sig=UP"},
+            {"Id": UPLOAD_ID, "Name": "fresh.png"},
+            id="full-result-of-upload_attachment",
+        ),
+    ],
+)
+async def test_update_document_sends_an_id_entry_without_a_url_next_to_the_kept_current_file(server, mock_gorelo, entry, wire):
+    get_route(mock_gorelo, with_files(PLAN))
+    patch_route(mock_gorelo, detail(Attachments=[PLAN, FRESH]))
+    await call_tool(
+        server, "update_document",
+        {"document_id": DOC, "attachments": [{"name": "plan.pdf", "url": URL_PLAN_OTHER_TOKEN}, entry]},
+    )
+    assert mock_gorelo.last.json == {"Attachments": [PLAN, wire]}  # the url of the READ for the current file, none for the id
+    assert [r.method for r in mock_gorelo.requests] == ["GET", "PATCH"]
+
+
+async def test_update_document_the_legacy_name_and_url_entry_is_sent_as_before(server, mock_gorelo):
+    get_route(mock_gorelo, with_files(PLAN))
+    patch_route(mock_gorelo, detail(Attachments=[PLAN, NEW_FILE]))
+    await call_tool(
+        server, "update_document",
+        {"document_id": DOC, "attachments": [{"name": "plan.pdf", "url": URL_PLAN}, {"name": "new.txt", "url": URL_NEW}]},
+    )
+    assert mock_gorelo.last.json == {"Attachments": [PLAN, NEW_FILE]}
+
+
+async def test_update_document_an_id_entry_never_keeps_a_current_file(server, mock_gorelo):
+    get_route(mock_gorelo, with_files(PLAN, MAP))
+    text = await call_tool_error(
+        server, "update_document", {"document_id": DOC, "attachments": [{"id": UPLOAD_ID, "name": "plan.pdf"}]}
+    )
+    assert "the current attachment(s) 'plan.pdf', 'map.png' would be removed" in text and "Nothing was changed." in text
+    assert [r.method for r in mock_gorelo.requests] == ["GET"]
+
+
+async def test_update_document_an_id_entry_replaces_a_current_file_that_is_named_for_removal(server, mock_gorelo):
+    get_route(mock_gorelo, with_files(PLAN, MAP))
+    patch_route(mock_gorelo, detail(Attachments=[MAP, FRESH]))
+    await call_tool(
+        server, "update_document",
+        {"document_id": DOC, "attachments": [{"name": "map.png", "url": URL_MAP}, {"id": UPLOAD_ID}],
+         "remove_attachment_names": ["plan.pdf"]},
+    )
+    assert mock_gorelo.last.json == {"Attachments": [MAP, {"Id": UPLOAD_ID}]}
+
+
+async def test_update_document_an_id_entry_on_a_document_without_files_is_sent(server, mock_gorelo):
+    get_route(mock_gorelo, with_files())
+    patch_route(mock_gorelo, detail(Attachments=[FRESH]))
+    result = await call_tool(server, "update_document", {"document_id": DOC, "attachments": [{"id": UPLOAD_ID}]})
+    assert mock_gorelo.last.json == {"Attachments": [{"Id": UPLOAD_ID}]}
+    assert result["Attachments"] == [FRESH]  # the name is only known from the answer: none is invented before
+
+
+async def test_update_document_checks_the_count_of_the_answer_for_an_id_only_entry(server, mock_gorelo):
+    get_route(mock_gorelo, with_files(PLAN))
+    patch_route(mock_gorelo, detail(Attachments=[PLAN]))  # the id file is missing from the answer
+    text = await call_tool_error(
+        server, "update_document",
+        {"document_id": DOC, "attachments": [{"name": "plan.pdf", "url": URL_PLAN}, {"id": UPLOAD_ID}]},
+    )
+    assert "Attachments are not the ones that were asked for" in text and "verify it with a read before repeating it" in text
+
+
+async def test_update_document_a_known_name_must_be_in_the_answer_even_when_the_count_is_right(server, mock_gorelo):
+    get_route(mock_gorelo, with_files(PLAN))
+    patch_route(mock_gorelo, detail(Attachments=[MAP, FRESH]))
+    text = await call_tool_error(
+        server, "update_document",
+        {"document_id": DOC, "attachments": [{"name": "plan.pdf", "url": URL_PLAN}, {"id": UPLOAD_ID}]},
+    )
+    assert "Attachments are not the ones that were asked for" in text
+
+
+async def test_update_document_an_id_with_a_name_must_show_that_name_in_the_answer(server, mock_gorelo):
+    get_route(mock_gorelo, with_files())
+    patch_route(mock_gorelo, detail(Attachments=[FRESH]))
+    text = await call_tool_error(
+        server, "update_document", {"document_id": DOC, "attachments": [{"id": UPLOAD_ID, "name": "renamed.png"}]}
+    )
+    assert "Attachments are not the ones that were asked for" in text
+
+
+def test_the_dropped_attachments_check_counts_an_id_entry_as_new_in_final_attachments():
+    final = documents._final_attachments(DOC, [dict(PLAN)], [{"Id": UPLOAD_ID}, ("plan.pdf", URL_PLAN_OTHER_TOKEN)], None)
+    assert final == [{"Id": UPLOAD_ID}, PLAN]
+    assert documents._keys(final)[0] == ("\0id", UPLOAD_ID) and documents._keys(final)[1] == documents._keys([PLAN])[0]
+    with pytest.raises(documents.AttachmentsWouldBeDropped):
+        documents._final_attachments(DOC, [dict(PLAN)], [{"Id": UPLOAD_ID}], None)
+
+
+async def test_update_document_an_unchanged_answer_after_a_drop_plus_an_id_entry_is_unconfirmed(server, mock_gorelo):
+    get_route(mock_gorelo, with_files(PLAN, MAP))
+    patch_route(mock_gorelo, detail(Attachments=[PLAN, MAP]))  # nothing changed
+    text = await call_tool_error(
+        server, "update_document",
+        {"document_id": DOC, "attachments": [{"name": "map.png", "url": URL_MAP}, {"id": UPLOAD_ID}], "remove_attachment_names": ["plan.pdf"]},
+    )
+    assert "Attachments are not the ones that were asked for" in text
+
+
+async def test_update_document_a_renamed_id_entry_that_shares_a_current_name_is_not_confirmed_by_the_old_file(server, mock_gorelo):
+    get_route(mock_gorelo, with_files(PLAN))
+    patch_route(mock_gorelo, detail(Attachments=[PLAN]))
+    text = await call_tool_error(
+        server, "update_document",
+        {"document_id": DOC, "attachments": [{"id": UPLOAD_ID, "name": "plan.pdf"}], "remove_attachment_names": ["plan.pdf"]},
+    )
+    assert "Attachments are not the ones that were asked for" in text
+
+
+async def test_update_document_a_changed_answer_after_a_drop_plus_an_id_entry_is_confirmed_from_the_patch_answer_alone(server, mock_gorelo):
+    get_route(mock_gorelo, with_files(PLAN, MAP))
+    patch_route(mock_gorelo, detail(Attachments=[MAP, FRESH]))
+    await call_tool(
+        server, "update_document",
+        {"document_id": DOC, "attachments": [{"name": "map.png", "url": URL_MAP}, {"id": UPLOAD_ID}], "remove_attachment_names": ["plan.pdf"]},
+    )
+    assert [r.method for r in mock_gorelo.requests] == ["GET", "PATCH"]  # no extra read: the PATCH answer lists the attachments
+
+
+async def test_update_document_an_answer_with_no_attachments_is_unconfirmed_for_an_id_entry(server, mock_gorelo):
+    get_route(mock_gorelo, with_files())
+    patch_route(mock_gorelo, detail(Attachments=[]))
+    text = await call_tool_error(server, "update_document", {"document_id": DOC, "attachments": [{"id": UPLOAD_ID}]})
+    assert "Attachments are not the ones that were asked for" in text

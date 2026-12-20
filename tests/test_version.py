@@ -22,11 +22,11 @@ def test_version_is_the_version_of_the_pyproject_beside_the_module():
     assert Path(version.__file__).resolve().parent == REPO_ROOT and PYPROJECT == REPO_ROOT / "pyproject.toml"
     declared = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["version"]
     assert VERSION == declared == read_version()
-    assert re.fullmatch(r"\d+\.\d+\.\d+", VERSION)
+    assert re.fullmatch(r"\d+\.\d+\.\d+(\.\d+)?", VERSION)  # a fourth part marks a hotfix of a release (1.7.5.1)
 
 
-def test_this_release_is_1_7_4():
-    assert VERSION == "1.7.4"
+def test_this_release_is_1_7_5_1():
+    assert VERSION == "1.7.5.1"
 
 
 def test_the_version_is_read_from_the_given_file(tmp_path):

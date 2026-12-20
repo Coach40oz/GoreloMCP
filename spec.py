@@ -99,6 +99,10 @@ class OpSpec:
     schemas: Mapping[str, Any] = field(default_factory=dict, repr=False)
     # For an operation that came from the live overrides: the published operation key it replaced.
     overridden_from: str | None = None
+    # The request HEADER parameters the spec declares, {name as published: entry like a query parameter}. Empty
+    # when the op declares none (the index has no "header_params" key then). Only the client's idempotent create
+    # sends one; nothing else reads this.
+    header_params: dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_live_override(self) -> bool:
@@ -166,6 +170,7 @@ class SpecIndex:
                 response=dict(entry.get("response") or {}),
                 schemas=self._schemas,
                 overridden_from=replaced.get(key),
+                header_params=dict(entry.get("header_params") or {}),
             )
         self.ops: Mapping[str, OpSpec] = MappingProxyType(ops)
         self.override_ops: Mapping[str, str] = MappingProxyType(dict(replaced))

@@ -10,7 +10,8 @@ Tools:
     update_invoice           write        GET, PATCH /v1/invoices/{invoiceId}, GET /v1/taxes (no_tax only); never sends StatusId
     approve_invoice          destructive  GET, PATCH /v1/invoices/{invoiceId}; sends StatusId 5 and nothing else
     export_invoice_pdf       write        GET /v1/invoices/{invoiceId}/pdf
-    delete_invoice           destructive  GET /v1/invoices, DELETE /v1/invoices/{invoiceId}
+    delete_invoice           destructive  GET /v1/invoices (by invoice_number) or GET /v1/invoices/{invoiceId} (by invoice_id),
+                                          DELETE /v1/invoices/{invoiceId}
     list_payments            read         GET /v1/payments
     get_payment              read         GET /v1/payments/{paymentId}
 
@@ -24,6 +25,19 @@ Ops owned by this module:
     DELETE /v1/invoices/{invoiceId}
     GET /v1/payments
     GET /v1/payments/{paymentId}
+
+Release 1.7.5 (built against contract 732a9fee8c84). DisplayNumber arrived on the invoice bodies with contract 359395fc669e
+(first seen 2026-12-12); every DisplayNumber rule below is published text of the current spec (contract 732a9fee8c84), none
+was measured 2026-12-15: create_invoice, create_approved_invoice and update_invoice take display_number (DisplayNumber): the invoice
+number exactly as it should read. Omitted on create it is the next automatic number. A number given is used as is by
+Gorelo, surrounding spaces trimmed (so a value with leading or trailing whitespace is refused here and what is sent is
+what is stored), unused among ALL invoices of the account (Void and Deleted included), at most 100 characters (21 while
+QuickBooks is connected, which this server cannot know: Gorelo answers). Such an invoice does not move the automatic
+sequence and reads Number null, so list_invoices(number=) never finds it (query does) and delete_invoice needs invoice_id.
+If the connected accounting system already holds the number the invoice saves and its sync reports the clash. On update the
+number can change only while the invoice is a Draft, is not clearable (null or omitted keeps it, blank is rejected) and a
+synced invoice is renamed in the accounting system. delete_invoice takes invoice_number OR invoice_id (exactly one);
+invoice_id reads GET /v1/invoices/{invoiceId} and applies the same status check.
 
 Release 1.5.0 (contract 6c30770dffc0). update_invoice and approve_invoice share one read-and-check
 (_invoice_open_for_change): they read the invoice and refuse unless it is Draft or Submitted (the spec also lets
@@ -135,6 +149,8 @@ GET_OP = "GET /v1/invoices/{invoiceId}"
 CREATE_OP = "POST /v1/invoices"
 PDF_OP = "GET /v1/invoices/{invoiceId}/pdf"
 DELETE_OP = "DELETE /v1/invoices/{invoiceId}"
+# The longest invoice number Gorelo takes (100 characters; 21 while QuickBooks is connected, which only Gorelo can know).
+DISPLAY_NUMBER_MAX = 100
 UPDATE_OP = "PATCH /v1/invoices/{invoiceId}"
 TAXES_OP = "GET /v1/taxes"
 PAYMENTS_OP = "GET /v1/payments"
@@ -169,11 +185,15 @@ LOOKUP_PAGE_SIZE = 10
 # What a delete_invoice call without confirm=true says would happen, by the status the caller expects. An Approved invoice
 # has been pushed to the connected accounting system. The published DELETE text says the void is sent there too and a void
 # of 2026-10-31 reached Xero, but on 2026-10-04 the Xero copy was still open minutes after one. The user has to hear that
-# BEFORE confirming, so the Approved text says it; a Draft was never pushed, so its text does not.
+# BEFORE confirming, so the Approved text says it; a Draft was never pushed, so its text does not. It does say that a custom
+# display_number of a deleted Draft stays taken (published text of the invoice DisplayNumber: no other invoice of the account
+# may have it, Void and Deleted included), so the user hears that before confirming too. The words "for good" are not used
+# here: no text of delete_invoice may say that a delete is permanent (tests/test_tools_invoices.py scans for them), and the
+# create_invoice description, which is not about the delete, says "taken for good".
 DELETE_EFFECT = {
     "Draft": (
-        "A Draft invoice is deleted (no longer listed); an Approved invoice is voided (status Void, still listed). "
-        "Nothing has been sent to Gorelo."
+        "A Draft invoice is deleted (no longer listed; a custom display_number stays taken); an Approved invoice "
+        "is voided (status Void, still listed). Nothing has been sent to Gorelo."
     ),
     "Approved": (
         "An Approved invoice is voided (status Void, still listed). Gorelo's spec says the void is sent to the "
@@ -224,8 +244,14 @@ CREATE_FIELDS = {
     "invoice_date": "InvoiceDate",
     "due_date": "DueDate",
     "reference": "Reference",
+    "display_number": "DisplayNumber",
 }
 APPROVED_FIELDS = {**CREATE_FIELDS, "recipient_emails": "RecipientEmails"}
+
+DISPLAY_NUMBER_TEXT = (
+    "Invoice number as it should read: max 100 characters (21 with QuickBooks), no outer spaces, never used by another "
+    "invoice (removed ones too). Omit: next number."
+)
 
 # What the line_items parameter of both create tools says about a line field that is left out. It follows the field
 # texts of CreateInvoiceLineItem (contract e15cb5a18ec2, tax text of 2026-10-29): the description, the price, the cost and
@@ -430,7 +456,10 @@ async def list_invoices(
         Field(description="1 Draft, 2 Submitted, 3 Paid, 4 Void, 5 Approved. Omitted: every status; deleted invoices are never listed."),
     ] = None,
     contract_ids: Annotated[list[StrictId] | None, Field(description="From list_contracts.")] = None,
-    number: Annotated[StrictId | None, Field(description="Bare number: 1042 for INV-1042.")] = None,
+    number: Annotated[
+        StrictId | None,
+        Field(description="Exact Number: 1042 for INV-1042, not DisplayNumber. A custom display_number has none: use query."),
+    ] = None,
     invoice_date_since: Annotated[str | None, Field(description="YYYY-MM-DD, inclusive.")] = None,
     invoice_date_before: Annotated[str | None, Field(description="YYYY-MM-DD, exclusive.")] = None,
     due_date_since: Annotated[str | None, Field(description="YYYY-MM-DD, inclusive.")] = None,
@@ -440,7 +469,7 @@ async def list_invoices(
     created_before: Annotated[str | None, Field(description="At or before.")] = None,
     updated_since: Annotated[str | None, Field(description="At or after.")] = None,
     updated_before: Annotated[str | None, Field(description="At or before.")] = None,
-    query: Annotated[str | None, Field(description="Number, reference or name.")] = None,
+    query: Annotated[str | None, Field(description="Number (custom ones too), reference or name.")] = None,
     sort_by: Annotated[
         Literal["createdOn", "updatedOn", "date", "dueDate", "totalAmount"] | None,
         Field(description="Default createdOn."),
@@ -457,7 +486,7 @@ async def list_invoices(
 ) -> dict:
     """List invoices, one page at a time; filter by number, client, status or dates.
     Rows carry Id (the GUID get_invoice and export_invoice_pdf need), Number, Status and amounts; only get_invoice
-    returns the lines. Without status_ids every status is listed; deleted invoices never are. A Void invoice can still show AmountDue: read Status first. view=summary keeps only the identifying, date and amount fields.
+    returns the lines. number= matches only the bare sequential Number; a custom display_number is found with query. Without status_ids every status is listed; deleted invoices never are. A Void invoice can still show AmountDue: read Status first. view=summary keeps only the identifying, date and amount fields.
     """
     filters = {
         "client_ids": positive_ids("client_ids", client_ids),
@@ -635,6 +664,27 @@ def _invoice_dates(invoice_date: Any, due_date: Any) -> tuple[str | None, str | 
     return start, due
 
 
+def _display_number(value: Any) -> str | None:
+    """display_number as the text to send, or None (left out). Never blank (omitting is how the automatic number is taken)
+    and never with surrounding whitespace: Gorelo trims it, so the value sent is the value stored and can be compared."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"display_number: must be text, got {describe_value(value)}")
+    if not value.strip():
+        raise ValueError("display_number: must not be blank; omit it to take the next automatic invoice number")
+    if value != value.strip():
+        raise ValueError(
+            "display_number: must not start or end with spaces (Gorelo trims them); give the number exactly as it "
+            "should read"
+        )
+    if len(value) > DISPLAY_NUMBER_MAX:
+        raise ValueError(
+            f"display_number: at most {DISPLAY_NUMBER_MAX} characters (21 while QuickBooks is connected), got {len(value)}"
+        )
+    return value
+
+
 def _recipient_emails(value: Any) -> list[str] | None:
     if value is None:
         return None
@@ -663,6 +713,7 @@ def _invoice_request(
     due_date: Any,
     reference: Any,
     recipient_emails: Any = None,
+    display_number: Any = None,
     no_tax_id: int | None = None,
 ) -> dict[str, Any]:
     """The body of POST /v1/invoices WITHOUT its StatusId (each tool adds the one it is allowed to send).
@@ -683,6 +734,7 @@ def _invoice_request(
             "invoice_date": None if start is None else f"{start}T00:00:00Z",
             "due_date": None if due is None else f"{due}T00:00:00Z",
             "reference": non_empty("reference", reference),
+            "display_number": _display_number(display_number),
             "recipient_emails": _recipient_emails(recipient_emails),
         },
         APPROVED_FIELDS,
@@ -745,6 +797,28 @@ def _with_warning(record: Mapping[str, Any], warning: str | None) -> dict[str, A
     return {**record, "warning": f"{record['warning']} {warning}" if record.get("warning") else warning}
 
 
+def _display_number_warning(record: Mapping[str, Any], sent: str, approved: bool) -> str | None:
+    """The warning when the read-back does not show the display_number that was sent, else None. A read-back that failed
+    (it carries its own `warning` and no invoice fields) cannot be compared and is left to that warning. The numbers are not
+    quoted (the result shows DisplayNumber); the invoice was created, so the text says it exists."""
+    if set(record) <= {"Id", "warning"}:  # the read-back failed: {Id, warning}
+        return None
+    shown = record.get("DisplayNumber")
+    if shown == sent:
+        return None
+    pushed = (
+        " It is APPROVED and already pushed to the accounting system under the number Gorelo shows: tell the user at once."
+        if approved
+        else ""
+    )
+    return (
+        "display_number was sent but the invoice reads a different DisplayNumber"
+        f"{' (none)' if shown is None else ''}. The invoice WAS created: do not create it again. Compare "
+        f"DisplayNumber in this result with what the user asked for.{pushed}"
+        + ("" if approved else " A Draft's number can be changed with update_invoice(display_number=...).")
+    )
+
+
 async def _post_and_read_back(
     ctx: Context,
     tool: str,
@@ -759,10 +833,13 @@ async def _post_and_read_back(
     unconfirmed and the tool text says to check list_invoices before creating it again). `no_tax_lines` (positions of the
     lines sent with no_tax) and `no_tax_id` (the Tax Exempt rate they carry) add a `note` naming the tax id, and a line that
     still shows a tax amount in the read-back adds a `warning` naming it (`approved`: a loud one, the invoice is pushed).
+    A display_number that was sent and that the read-back does not show adds a `warning` too (the invoice exists).
     """
     written = await client_of(ctx).post(CREATE_OP, json_body=body, tool=tool)
     new_id = created_id(written, CREATE_OP, tool=tool)
     record = await reread_after_write(ctx, GET_OP, path_params={"invoiceId": new_id}, tool=tool, written_id=new_id)
+    if "DisplayNumber" in body:
+        record = _with_warning(record, _display_number_warning(record, body["DisplayNumber"], approved))
     if not no_tax_lines:
         return record
     record = _with_note(record, _no_tax_note(no_tax_id))
@@ -794,19 +871,21 @@ async def create_invoice(
         str | None, Field(description="YYYY-MM-DD, not before invoice_date. Default: invoice_date.")
     ] = None,
     reference: Annotated[str | None, Field(description="Free text on the invoice, e.g. a PO number.")] = None,
+    display_number: Annotated[str | None, Field(description=DISPLAY_NUMBER_TEXT)] = None,
 ) -> dict:
     """Create a DRAFT invoice for a client from catalog items and return it with its lines and totals.
-    A Draft is not pushed to accounting or sent to anyone, and nothing here makes it Approved: for that use
-    create_approved_invoice, when enabled.
-    Resolve ids first: client_id -> list_clients, item_id -> list_items, tax_id -> list_taxes. Unset price, cost and COA code
-    use the item's; unset tax is Gorelo's default (item's, else tenant's; client's first with advanced tax). For no tax use no_tax or tax_id; a no_tax line that still shows tax gets a warning.
-    Side effects: creates a real invoice that gets a number; to remove a mistaken Draft use delete_invoice, when
-    deletes are enabled. If the result is {Id, warning} the draft exists: do not create it again (read it with
-    get_invoice). After a "did not confirm" error check list_invoices for the client (newest first) before creating
-    it again.
+    A Draft is not pushed to accounting or sent to anyone (approve: create_approved_invoice, when enabled).
+    Unset price, cost and COA code use the item's; unset tax is Gorelo's default (item's, else tenant's; client's first with advanced tax).
+    display_number: omitted, the next automatic number is used; blank, outer spaces or over 100 characters are refused before any request. An invoice with one has no Number: find it with list_invoices(query=), not number=.
+    Fix a Draft with update_invoice; deleting one (delete_invoice, when deletes are enabled, by invoice_id) leaves a custom display_number taken for good. If the result is {Id, warning} the draft exists: do not create it again (get_invoice). After a "did not confirm" error check list_invoices for the client (newest first) before creating it again.
     """
     fields = dict(
-        client_id=client_id, line_items=line_items, invoice_date=invoice_date, due_date=due_date, reference=reference
+        client_id=client_id,
+        line_items=line_items,
+        invoice_date=invoice_date,
+        due_date=due_date,
+        reference=reference,
+        display_number=display_number,
     )
     request = _invoice_request(**fields)
     no_tax_lines = _no_tax_positions(line_items)
@@ -842,13 +921,13 @@ async def create_approved_invoice(
         list[str] | None,
         Field(description="Addresses Gorelo is to send the invoice to; it may email them at once. Omit for none."),
     ] = None,
+    display_number: Annotated[str | None, Field(description=DISPLAY_NUMBER_TEXT)] = None,
     confirm: Annotated[StrictBool, Field(description="Must be true; only after the user approves.")] = False,
 ) -> dict:
-    """Create an APPROVED invoice for a client and return it. Arguments work as in create_invoice (no_tax too; a no_tax
-    line that still shows tax gets a loud warning).
-    Side effects: approving on create pushes the invoice to the connected accounting system at once.
+    """Create an APPROVED invoice for a client and return it. Arguments work as in create_invoice.
+    Side effects: approving on create pushes the invoice to the connected accounting system at once; a display_number already held there still saves, and the sync reports the clash.
     Gorelo's spec says a void is sent to the accounting system too (one reached Xero on 2026-10-31, another was still open there on 2026-10-04): tell the user to check the accounting system. A total of exactly 0 is created as Paid: check Status.
-    Emails: Gorelo may email an Approved invoice to the client's contacts on its own (not verified for a manual
+    Gorelo may email an Approved invoice to the client's contacts on its own (not verified for a manual
     approval) and sends to recipient_emails when given: tell the user who may get it before confirming.
     If the result is {Id, warning} the invoice exists: do not create it again (get_invoice). After a "did not confirm"
     error check list_invoices first.
@@ -861,6 +940,7 @@ async def create_approved_invoice(
         due_date=due_date,
         reference=reference,
         recipient_emails=recipient_emails,
+        display_number=display_number,
     )
     request = _invoice_request(**fields)
     no_tax_lines = _no_tax_positions(line_items)
@@ -932,12 +1012,13 @@ async def export_invoice_pdf(
 # --------------------------------------------------------------------------
 
 
-def _lookup_shape_error(detail: str) -> GoreloAPIError:
-    """Gorelo's answer to the Number lookup cannot be trusted: nothing has been deleted or voided."""
+def _lookup_shape_error(detail: str, op_key: str = LIST_OP) -> GoreloAPIError:
+    """Gorelo's answer to the lookup (by Number: the list; by invoice_id: the read) cannot be trusted: nothing has been
+    deleted or voided."""
     return GoreloAPIError(
-        f"{LIST_OP}: {detail}; refusing to delete or void anything",
+        f"{op_key}: {detail}; refusing to delete or void anything",
         status=200,
-        op_key=LIST_OP,
+        op_key=op_key,
         kind="shape",
     )
 
@@ -961,7 +1042,8 @@ def _the_invoice_to_remove(page: Page, number: int, expected_status: str) -> str
     if not rows:
         raise ValueError(
             f"invoice_number: no invoice has the number {number} (deleted invoices are not listed); "
-            f"nothing was deleted or voided. Check it with list_invoices(number={number})."
+            f"nothing was deleted or voided. Check it with list_invoices(number={number}). An invoice with a custom "
+            "display_number has no Number: find it with list_invoices(query=...) and delete it with invoice_id."
         )
     if len(rows) > 1 or page.has_more:
         found = "; ".join(_describe_invoice(row) for row in rows[:5])
@@ -975,25 +1057,48 @@ def _the_invoice_to_remove(page: Page, number: int, expected_status: str) -> str
     returned_number = row.get("Number")
     if isinstance(returned_number, bool) or returned_number != number:
         raise _lookup_shape_error(f"asked for the invoice numbered {number} but Gorelo returned a different one")
-    status = row.get("Status")
-    status_id = status.get("Id") if isinstance(status, dict) else None
-    if isinstance(status_id, bool) or not isinstance(status_id, int):
-        raise _lookup_shape_error("the invoice row has no readable Status.Id")
-    if status_id != REMOVABLE_STATUS_IDS[expected_status]:
-        status_name = status.get("Name") if isinstance(status.get("Name"), str) else None
-        actual = status_name or INVOICE_STATUSES.get(status_id) or "an unknown status"
-        raise ValueError(
-            f"expected_status: invoice {number} has status {actual} (id {status_id}), not {expected_status}; "
-            "nothing was deleted or voided. Gorelo only removes Draft invoices (deleted, no longer listed) and "
-            "Approved invoices (voided, still listed)."
-        )
+    _check_removable_status(row, str(number), expected_status, LIST_OP)
     try:
         return guid("Id", row.get("Id"))
     except ValueError:
         raise _lookup_shape_error("the invoice row has no usable Id") from None
 
 
-def _delete_report(record: Mapping[str, Any], number: int, expected_status: str) -> dict[str, Any]:
+def _check_removable_status(row: Mapping[str, Any], which: str, expected_status: str, op_key: str) -> None:
+    """The status check of both delete paths: the row (a list row or the read of the invoice) must show a readable Status.Id
+    that is the one expected_status leads to. `which` names the invoice in the refusal ("1042" or the id)."""
+    status = row.get("Status")
+    status_id = status.get("Id") if isinstance(status, dict) else None
+    if isinstance(status_id, bool) or not isinstance(status_id, int):
+        raise _lookup_shape_error("the invoice row has no readable Status.Id", op_key)
+    if status_id != REMOVABLE_STATUS_IDS[expected_status]:
+        status_name = status.get("Name") if isinstance(status.get("Name"), str) else None
+        actual = status_name or INVOICE_STATUSES.get(status_id) or "an unknown status"
+        raise ValueError(
+            f"expected_status: invoice {which} has status {actual} (id {status_id}), not {expected_status}; "
+            "nothing was deleted or voided. Gorelo only removes Draft invoices (deleted, no longer listed) and "
+            "Approved invoices (voided, still listed)."
+        )
+
+
+def _the_invoice_read_to_remove(data: Any, invoice_guid: str, expected_status: str) -> str:
+    """The canonical Id of the invoice that GET /v1/invoices/{invoiceId} read for `invoice_guid`, after the same status
+    check as the number path. The read must be an object whose Id is the one asked for; nothing else is trusted."""
+    if not isinstance(data, dict):
+        raise _lookup_shape_error("the read of the invoice is not an object", GET_OP)
+    try:
+        returned = guid("Id", data.get("Id"))
+    except ValueError:
+        raise _lookup_shape_error("the invoice has no usable Id", GET_OP) from None
+    if returned != invoice_guid:
+        raise _lookup_shape_error("asked for one invoice but Gorelo returned a different one", GET_OP)
+    _check_removable_status(data, invoice_guid, expected_status, GET_OP)
+    return returned
+
+
+def _delete_report(
+    record: Mapping[str, Any], number: int | None, expected_status: str, invoice_guid: str | None = None
+) -> dict[str, Any]:
     """What the DELETE did, read from the StatusId of Gorelo's answer and from nothing else:
     {previous_status, outcome[, note]}.
 
@@ -1017,7 +1122,7 @@ def _delete_report(record: Mapping[str, Any], number: int, expected_status: str)
         raise GoreloAPIError(
             f"{DELETE_OP}: the answer's StatusId is {shown}, expected {DELETED_STATUS_ID} (Deleted) or "
             f"{VOID_STATUS_ID} (Void); the delete may have been applied, so verify it with a read before repeating it "
-            f"(list_invoices(number={number}))",
+            f"({f'get_invoice(invoice_id={invoice_guid})' if number is None else f'list_invoices(number={number})'})",
             status=200,
             op_key=DELETE_OP,
             kind="shape",
@@ -1048,14 +1153,11 @@ def _delete_report(record: Mapping[str, Any], number: int, expected_status: str)
 @gorelo_tool(
     toolset="billing",
     kind="destructive",
-    ops=[LIST_OP, DELETE_OP],
-    field_map={"invoice_number": "Number"},
+    ops=[LIST_OP, GET_OP, DELETE_OP],
+    field_map={"invoice_number": "Number", "invoice_id": "invoiceId"},
 )
 async def delete_invoice(
     ctx: Context,
-    invoice_number: Annotated[
-        StrictId, Field(description="Number field of the list_invoices row, e.g. 1042 for INV-1042 (not DisplayNumber).")
-    ],
     expected_status: Annotated[
         Literal["Draft", "Approved"],
         Field(
@@ -1063,33 +1165,65 @@ async def delete_invoice(
             "Draft: deleted (no longer listed). Approved: voided (status Void, still listed)."
         ),
     ],
+    invoice_number: Annotated[
+        StrictId | None,
+        Field(
+            description="Number of the list_invoices row, e.g. 1042 for INV-1042 (not DisplayNumber). This or invoice_id; "
+            "a custom display_number has no Number."
+        ),
+    ] = None,
+    invoice_id: Annotated[
+        str | None,
+        Field(description="Id of a list_invoices row (GUID). Give this or invoice_number. Works for any invoice."),
+    ] = None,
     confirm: Annotated[StrictBool, Field(description="Must be true; only after the user approves.")] = False,
 ) -> dict:
-    """Delete a Draft invoice or void an Approved one, by invoice number, only on the user's request. It
-    must be the only match and have status expected_status, else nothing changes. Draft: deleted (no longer
-    listed). Approved: voided (status Void, still listed). The result's StatusId is Gorelo's answer: 6 Deleted
-    or 4 Void; previous_status is read from it too (6 was a Draft, 4 was Approved). Void is refused here (Gorelo
-    itself treats deleting a void invoice as success); Paid, Submitted and others are refused by Gorelo with 409.
+    """Delete a Draft invoice or void an Approved one, only on the user's request. Give invoice_number or invoice_id, exactly
+    one (an invoice with a custom display_number has no Number). It must be the only match and have status
+    expected_status, else nothing changes. Draft: deleted (no longer listed). Approved: voided (status Void, still
+    listed). The result's StatusId is Gorelo's answer: 6 Deleted or 4 Void; previous_status is read from it too (6 was
+    a Draft, 4 was Approved). Void is refused here (Gorelo itself treats deleting a void invoice as success); Paid,
+    Submitted and others are refused by Gorelo with 409.
     Gorelo's spec says a void is sent to the accounting system too (one reached Xero on 2026-10-31, another was still open there on 2026-10-04): tell the user to check the accounting system. A Void invoice can still show AmountDue: read Status first.
     Ask the user first; needs confirm=true.
     """
-    number = positive_id("invoice_number", invoice_number)
+    if invoice_number is not None and invoice_id is not None:
+        raise ValueError(
+            "invoice_number: give invoice_number or invoice_id, not both (invoice_id works for every invoice, including "
+            "one with a custom display_number, which has no Number)"
+        )
+    if invoice_number is None and invoice_id is None:
+        raise ValueError(
+            "invoice_number: give invoice_number (the bare Number of a list_invoices row) or invoice_id (its Id, a GUID); "
+            "an invoice with a custom display_number has no Number, so use invoice_id"
+        )
+    number = positive_id("invoice_number", invoice_number) if invoice_id is None else None
+    invoice_guid = guid("invoice_id", invoice_id) if invoice_id is not None else None
     if expected_status not in REMOVABLE_STATUS_IDS:
         raise ValueError("expected_status: must be 'Draft' or 'Approved'")
     require_confirm(
         confirm,
-        action=f"delete or void invoice number {number} (expected status {expected_status})",
+        action=(
+            f"delete or void invoice number {number} (expected status {expected_status})"
+            if number is not None
+            else f"delete or void invoice {invoice_guid} (expected status {expected_status})"
+        ),
         effect=DELETE_EFFECT[expected_status],
     )
     client = client_of(ctx)
-    page = await client.get_page(
-        LIST_OP, query={"Number": str(number)}, page_size=LOOKUP_PAGE_SIZE, tool="delete_invoice"
-    )
-    invoice_id = _the_invoice_to_remove(page, number, expected_status)
-    data = await client.delete(DELETE_OP, path_params={"invoiceId": invoice_id}, tool="delete_invoice")
+    if number is not None:
+        page = await client.get_page(
+            LIST_OP, query={"Number": str(number)}, page_size=LOOKUP_PAGE_SIZE, tool="delete_invoice"
+        )
+        target = _the_invoice_to_remove(page, number, expected_status)
+    else:
+        data = await client.get_one(GET_OP, path_params={"invoiceId": invoice_guid}, tool="delete_invoice")
+        target = _the_invoice_read_to_remove(data, invoice_guid, expected_status)
+    data = await client.delete(DELETE_OP, path_params={"invoiceId": target}, tool="delete_invoice")
     record = expect_object(data, DELETE_OP, tool="delete_invoice")
     # previous_status comes from the answer (via _delete_report), never from expected_status
-    return {**record, "invoice_number": number, **_delete_report(record, number, expected_status)}
+    asked = {"invoice_number": number} if number is not None else {"invoice_id": target}
+    return {**record, **asked, **_delete_report(record, number, expected_status, target)}
 
 
 # --------------------------------------------------------------------------
@@ -1115,7 +1249,10 @@ UPDATE_FIELDS = {
     "invoice_template_id": "InvoiceTemplateId",
     "invoice_email_template_id": "InvoiceEmailTemplateId",
     "branding_theme_id": "BrandingThemeId",
+    "display_number": "DisplayNumber",
 }
+# display_number is never clearable (published: omit it or send null to keep the number, blank is rejected), so it is not in
+# UPDATE_CLEARABLE below.
 # The line parameters are NOT in the map on purpose: update_lines, add_lines and remove_line_ids all become one LineItems
 # array (kept lines first, in invoice order, then the new ones), so a Gorelo error about LineItems[n] cannot be turned back
 # into one parameter and keeps Gorelo's own name.
@@ -1533,6 +1670,10 @@ def _update_problems(
             shown = record.get(key)
             if not isinstance(shown, str) or shown[:10] != wire[key][:10]:
                 problems.append(f"{key} is not the date that was sent")
+    if "DisplayNumber" in wire:
+        shown = record.get("DisplayNumber")
+        if not isinstance(shown, str) or shown != wire["DisplayNumber"]:
+            problems.append("DisplayNumber is not the text that was sent (text not shown)")
     if "Reference" in wire:
         want, shown = wire["Reference"], record.get("Reference")
         if want is None:
@@ -1573,6 +1714,13 @@ async def update_invoice(
     invoice_template_id: Annotated[StrictId | None, Field(description="PDF template id.")] = None,
     invoice_email_template_id: Annotated[StrictId | None, Field(description="Email template id.")] = None,
     branding_theme_id: Annotated[str | None, Field(description="Branding theme GUID of the accounting system.")] = None,
+    display_number: Annotated[
+        str | None,
+        Field(
+            description="New invoice number, only on a Draft. Max 100 characters (21 with QuickBooks), no outer spaces, "
+            "never used by another invoice (removed ones too). Not clearable."
+        ),
+    ] = None,
     update_lines: Annotated[
         list[InvoiceLineChange] | None,
         Field(description="Changes to lines the invoice has, by line_id. Fields left out keep their value."),
@@ -1583,7 +1731,7 @@ async def update_invoice(
     ] = None,
     remove_line_ids: Annotated[
         list[str] | None,
-        Field(description="Line ids to remove; the time or charges they billed return to waiting to be invoiced."),
+        Field(description="Line ids to remove (get_invoice LineItems[].Id); the time or charges they billed return to waiting to be invoiced."),
     ] = None,
     clear_fields: Annotated[
         list[InvoiceClearable] | None,
@@ -1592,8 +1740,9 @@ async def update_invoice(
 ) -> dict:
     """Change a Draft or Submitted invoice and return it read back. Send only what changes. It refuses any other status and never changes the status (approve_invoice, when enabled).
     Lines: update_lines changes lines by line_id, add_lines appends new ones, remove_line_ids removes some; every other line is kept (Gorelo replaces the whole set, so the tool resends them). Quantity cannot change on a line billing a time entry (Gorelo refuses).
-    Resolve ids first: invoice_id -> list_invoices, line ids -> get_invoice, item_id -> list_items, tax_id -> list_taxes. For no tax use no_tax (the account's Tax Exempt rate, looked up in list_taxes; refused unless there is exactly one) or tax_id.
-    Side effects: overwrites what you send; a new price or billable status on a time line carries to the time entry. After a "did not confirm" error read get_invoice before repeating.
+    display_number: only a Draft changes its number, which cannot be cleared; blank, outer spaces or over 100 characters are refused before any request. The invoice then has no Number: find it by query, not number=.
+    For no tax use no_tax (the account's Tax Exempt rate, refused unless exactly one) or tax_id.
+    Side effects: a new price or billable status on a time line carries to the time entry. After a "did not confirm" error read get_invoice before repeating.
     """
     invoice_guid = guid("invoice_id", invoice_id)
     clears = _clear_names(clear_fields)
@@ -1612,6 +1761,7 @@ async def update_invoice(
     if isinstance(reference, str) and not reference.strip():
         raise ValueError('reference: must not be blank; to remove it pass clear_fields=["reference"]')
     values = {
+        "display_number": _display_number(display_number),
         "invoice_date": None if start is None else f"{start}T00:00:00Z",
         "due_date": None if due is None else f"{due}T00:00:00Z",
         "reference": reference,
@@ -1627,9 +1777,21 @@ async def update_invoice(
     if not body and line_request is None:
         raise ValueError(
             "nothing to change: give at least one of invoice_date, due_date, reference, invoice_template_id, "
-            "invoice_email_template_id, branding_theme_id, update_lines, add_lines, remove_line_ids or clear_fields"
+            "invoice_email_template_id, branding_theme_id, display_number, update_lines, add_lines, remove_line_ids or "
+            "clear_fields"
         )
     record = await _invoice_open_for_change(ctx, "update_invoice", invoice_guid, verb="changes")
+    if "DisplayNumber" in body and _invoice_status_id(record) != DRAFT_STATUS_ID:
+        # Published text of UpdateInvoiceCommand.DisplayNumber: "Can be changed only while the invoice is a Draft (sending its
+        # current number on any status changes nothing)." What Gorelo does with a DIFFERENT number on another status is not
+        # published and was not measured. The tool refuses any display_number on a non-Draft invoice (the current number too,
+        # which the published text says changes nothing) before any write, instead of guessing
+        read = INVOICE_STATUSES.get(_invoice_status_id(record), "an unknown status")
+        raise ValueError(
+            f"display_number: invoice {_invoice_name(record)} has status {read} (id {_invoice_status_id(record)}); Gorelo "
+            "changes the invoice number only while the invoice is a Draft. Omit display_number to change the other "
+            "fields. Nothing was changed."
+        )
     if start is not None or due is not None:
         _header_dates(record, invoice_date, due_date)
     # the lines are read only when a line parameter is given: a header-only update must not depend on them

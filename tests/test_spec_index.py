@@ -47,7 +47,7 @@ EN_DASH = chr(0x2013)
 # requestBody.required is true (see the spec_snapshot module docstring).
 BODY_KEYS = {"content_type", "schema", "fields", "required", "type", "format", "items", "body_required"}
 # Keys an op entry carries only when the spec declares them.
-OPTIONAL_OP_KEYS = {"deprecated", "security"}
+OPTIONAL_OP_KEYS = {"deprecated", "security", "header_params"}
 
 sys.path.insert(0, str(SCRIPTS))
 import spec_diff  # noqa: E402
@@ -86,7 +86,7 @@ def _walk_keys(node, path=""):
 # --------------------------------------------------------------------------
 
 
-def test_op_count_is_172(index, ops):
+def test_op_count_is_173(index, ops):
     # 96 operations in contract e15cb5a18ec2 (2026-10-02); the 2026-10-08 spec (contract 56005ff28330) added POST /v1/payments and
     # DELETE /v1/payments/{paymentId}; the 2026-10-12 spec (contract bce2fad59937) added GET /v1/api-keys, DELETE /v1/api-keys/{apiKeyId},
     # POST /v1/assets/custom, PATCH /v1/assets/custom/{customAssetId} and GET /v1/assets/custom/hardware-types; the 2026-10-14 spec
@@ -99,11 +99,20 @@ def test_op_count_is_172(index, ops):
     # locations and domains, contracts, contact tags, invoice updates and lines, payments reads, product charges, structured
     # documents, roles, users, groups, project templates, ticket priorities and sources, comment edits and more
     # the 2026-11-05 spec (contract b0850edb962d) added one (170 in all): GET /v1/tickets/sla/policies
-    assert index["op_count"] == 172
-    assert len(ops) == 172
+    assert index["op_count"] == 173
+    assert len(ops) == 173
     # the 2026-12-08 spec (contract 533e6ec8e09e) added two (172 in all): POST /v1/contacts/tags and PATCH /v1/contacts/tags/{tagId}
     # the 2026-12-04 spec (contract 46a5742d3069) added no operation: PATCH /v1/contacts/{contactId} became a partial update
-    assert index["contract_sha256"].startswith("533e6ec8e09e")
+    # the 2026-12-10 spec (contract 6152d33c2f82) added no operation: three attachment schemas gained an optional Id
+    # the 2026-12-11 spec (contract 844248224839) added no operation or schema: POST /v1/tickets gained Number (create body) and
+    # Number and DisplayNumber (create answer)
+    # the 2026-12-12 spec (contract 359395fc669e) added no operation (172 in all) and one schema (SlaResolutionModel); the two
+    # invoice bodies gained DisplayNumber and the SLA models gained ResolutionDetails, HalfwayOn and ResolutionTargetBusinessMinutes
+    # the 2026-12-15 spec (contract 732a9fee8c84) added one operation (PATCH /v1/tickets/{ticketId}/comments/{commentId}, 173 in all) and
+    # three schemas; POST /v1/tickets gained the optional request header Idempotency-Key and the status codes 409 and 502
+    # the 2026-12-20 spec (contract b20ea105cdf6) added no operation (173 in all): POST /v1/alerts answers CreateAlertResult {Id} instead of a
+    # boolean, and POST /v1/contacts no longer requires PrimaryEmail
+    assert index["contract_sha256"].startswith("b20ea105cdf6")
     # 252 schemas on 2026-10-01, 268 on 2026-10-02, 274 on 2026-10-08, 286 on 2026-10-12; the 2026-10-14 spec added two:
     # CustomPropertyUpdate and CustomPropertyValue; the 2026-10-17 spec added twenty two (310 in all: the document, deletion
     # and related item schemas)
@@ -111,7 +120,10 @@ def test_op_count_is_172(index, ops):
     # the 2026-10-29 spec added 98 (431 in all: the new operations' bodies and rows)
     # the 2026-11-05 spec added four (435 in all: SlaPolicyListItemModel, its list envelope, SlaPolicyTargetModel and SlaStatusModel)
     # the 2026-12-08 spec added four (439 in all: ContactTagResult, its envelope and the two contact tag commands)
-    assert len(index["schemas"]) == 439
+    # the 2026-12-12 spec (contract 359395fc669e) added one schema, SlaResolutionModel (one more than the 439 above)
+    # the 2026-12-15 spec (contract 732a9fee8c84) added three (443 in all: UpdateCommentCommand, UpdateCommentResult and its envelope)
+    # the 2026-12-20 spec (contract b20ea105cdf6) added two (CreateAlertResult and its envelope) and removed one (BooleanBaseResponse): 444 in all
+    assert len(index["schemas"]) == 444
 
 
 def test_index_has_no_description_or_summary_keys(index):
@@ -182,7 +194,7 @@ def test_page_size_rule_is_null_exactly_without_page_size(ops):
     # 2026-11-05 measurement: no page size 140 (the SLA policy list is unpaged); the others as on 2026-10-29: reject 26, unknown 4 (the description of PageSize does not say what an out-of-range
     # value does: GET /v1/alerts, the two project comment lists and GET /v1/scripts); every paged operation takes PageSize
     rules = [op["page_size_rule"] for op in ops.values()]
-    assert {rule: rules.count(rule) for rule in set(rules)} == {None: 140, "reject": 26, "unknown": 6}  # 2026-12-08: the two per-agent lists became paged (unknown rule); 140 unpaged: 138 + 2 new tag writes
+    assert {rule: rules.count(rule) for rule in set(rules)} == {None: 141, "reject": 26, "unknown": 6}  # 2026-12-08: the two per-agent lists became paged (unknown rule); 140 unpaged: 138 + 2 new tag writes; 141 since the 2026-12-15 spec (the comment edit)
     assert sorted(key for key, op in ops.items() if op["page_size_rule"] == "unknown") == [
         "GET /v1/alerts", "GET /v1/assets/agents/{agentAssetId}/apps", "GET /v1/assets/agents/{agentAssetId}/patches",
         "GET /v1/projects/{projectId}/comments", "GET /v1/projects/{projectId}/tasks/{taskId}/comments",
@@ -196,7 +208,9 @@ def test_create_contact_uses_location_id(ops):
     assert "ClientLocationId" not in body["fields"]
     # ClientId was required until the 2026-10-08 spec made it nullable and optional; the create_contact tool still requires
     # client_id (a contact without a client is not something this server creates)
-    assert sorted(body["required"]) == ["FirstName", "LastName", "PrimaryEmail"]
+    # PrimaryEmail was required until the 2026-12-20 spec (contract b20ea105cdf6); the create_contact tool still requires primary_email
+    assert sorted(body["required"]) == ["FirstName", "LastName"]
+    assert body["fields"]["PrimaryEmail"]["nullable"] is True and "min_length" not in body["fields"]["PrimaryEmail"]
     assert body["fields"]["ClientId"]["nullable"] is True
 
 
@@ -299,10 +313,14 @@ def test_six_families_of_path_placeholders_were_renamed_without_changing_the_url
     assert not [key for key in ops if re.search(r"/\{id\}", key)]  # no operation has a placeholder called id any more
 
 
-def test_post_alert_requires_name_client_resource_and_returns_boolean(ops):
+def test_post_alert_requires_name_client_resource_and_returns_the_new_alert_id(ops, schemas):
     alert = ops["POST /v1/alerts"]
     assert {"Name", "ClientId", "Resource"} <= set(alert["body"]["required"])
-    assert alert["response"]["data"] == "boolean"
+    # Data was a boolean until the 2026-12-20 spec (contract b20ea105cdf6); BooleanBaseResponse is no longer in the spec
+    assert alert["response"]["schema"] == "CreateAlertResultBaseResponse"
+    assert alert["response"]["data"] == "CreateAlertResult"
+    assert "BooleanBaseResponse" not in schemas
+    assert schemas["CreateAlertResult"]["fields"]["Id"]["type"] == "string"
 
 
 def test_create_ticket_requires_status_and_allows_backdating(ops):
@@ -339,7 +357,7 @@ def test_every_request_body_of_the_live_spec_is_an_object(ops):
     # "format" or "items"); if one appears, Gorelo added a new body shape: read the
     # build warnings and the spec_diff.py report before relying on body["fields"].
     bodies = {key: op["body"] for key, op in ops.items() if op["body"] is not None}
-    assert len(bodies) == 56  # 54 until the 2026-12-08 spec added the two contact tag bodies
+    assert len(bodies) == 57  # 56 until the 2026-12-15 spec added the comment edit body; 54 until the 2026-12-08 spec added the two contact tag bodies
     for key, body in bodies.items():
         assert not {"type", "format", "items"} & set(body), key
 
@@ -364,7 +382,8 @@ def test_invoice_create_and_get_by_id_exist_since_2026_10_02(ops):
     create = ops["POST /v1/invoices"]
     assert create["body"]["schema"] == "CreateInvoiceCommand" and create["response"]["data"] == "CreateInvoiceResult"
     assert create["body"]["required"] == []  # even ClientId and LineItems are not marked required by the spec
-    assert {"ClientId", "LineItems", "StatusId", "InvoiceDate", "DueDate", "Reference", "RecipientEmails"} == set(
+    # DisplayNumber since the 2026-12-12 spec (contract 359395fc669e)
+    assert {"ClientId", "LineItems", "StatusId", "InvoiceDate", "DueDate", "Reference", "RecipientEmails", "DisplayNumber"} == set(
         create["body"]["fields"]
     )
     detail = ops["GET /v1/invoices/{invoiceId}"]
@@ -375,7 +394,7 @@ def test_invoice_create_and_get_by_id_exist_since_2026_10_02(ops):
 def test_the_api_key_creation_is_published_and_the_alert_list_is_paged(ops, schemas):
     # POST /v1/api-keys is in the spec and must never be callable: it is one of gorelo_client.FORBIDDEN_OPS.
     assert ops["POST /v1/api-keys"]["body"]["schema"] == "CreateApiKeyCommand"
-    assert set(ops["POST /v1/api-keys"]["body"]["fields"]) == {"Name", "Description", "Scopes"}
+    assert set(ops["POST /v1/api-keys"]["body"]["fields"]) == {"Name", "Description", "Scopes", "AllowedIpRanges"}
     alerts = ops["GET /v1/alerts"]
     assert alerts["paged"] is True and alerts["response"]["data"] == "[AlertListItemModel]"
     assert {"ClientIds", "DeviceIds", "StatusIds", "TypeIds", "CreatedSince", "CreatedBefore", "SortOrder"} <= set(alerts["query_params"])
@@ -436,14 +455,14 @@ def test_live_spec_rejects_unknown_fields_on_every_object_schema(schemas):
     # added twenty two; 282 until the 2026-10-14 spec, which added CustomPropertyUpdate and CustomPropertyValue; 270 until the
     # 2026-10-12 spec, 264 before the payments schemas of 2026-10-08), plus the free-form DataContext property that 82 response schemas carry (77 until the 2026-10-17 spec). The other four schemas are enums.
     objects = {name: schema for name, schema in schemas.items() if schema["type"] == "object"}
-    assert len(objects) == 435  # 431 until the 2026-12-08 spec (four schemas added, no enum among them); 427 until the 2026-11-05 spec (four schemas added, no enum among them); 329 until the 2026-10-29 spec (98 schemas added, no enum among them); 306 until the 2026-10-22 spec (35 schemas added, 12 renamed away)
+    assert len(objects) == 439 + 2 - 1  # the 2026-12-20 spec added two schemas (CreateAlertResult and its envelope) and removed one (BooleanBaseResponse) from the 439 before it; no enum among them; 435 until the specs of 2026-12-12 and 2026-12-15 (four schemas added: SlaResolutionModel with contract 359395fc669e, the three comment edit schemas with 732a9fee8c84; no enum among them); 431 until the 2026-12-08 spec (four schemas added, no enum among them); 427 until the 2026-11-05 spec (four schemas added, no enum among them); 329 until the 2026-10-29 spec (98 schemas added, no enum among them); 306 until the 2026-10-22 spec (35 schemas added, 12 renamed away)
     assert [name for name, schema in objects.items() if schema.get("additional_properties") is not False] == []
     assert {"CustomPropertyUpdate", "CustomPropertyValue"} <= set(objects)  # both new schemas reject unknown fields too
     data_contexts = [
         (name, field) for name, schema in schemas.items() for field, entry in schema["fields"].items()
         if entry.get("additional_properties") is False
     ]
-    assert len(data_contexts) == 115  # 116 until the 2026-12-08 spec (the two per-agent list envelopes got the typed PaginationDataContext, ContactTagResultBaseResponse added); 115 until the 2026-11-05 spec (the SLA policy list envelope); 89 until the 2026-10-29 spec; 82 until the 2026-10-22 spec
+    assert len(data_contexts) == 116  # 115 until the 2026-12-15 spec added UpdateCommentResultBaseResponse; 116 until the 2026-12-08 spec (the two per-agent list envelopes got the typed PaginationDataContext, ContactTagResultBaseResponse added); 115 until the 2026-11-05 spec (the SLA policy list envelope); 89 until the 2026-10-29 spec; 82 until the 2026-10-22 spec
     assert {field for _, field in data_contexts} == {"DataContext"}
 
 
@@ -464,7 +483,11 @@ def test_index_records_every_default_constraint_and_additional_properties_of_the
     # until 2026-10-29: 44, 23, 3 and 418 (41, 23, 3 and 388 until 2026-10-22)
     # the 2026-12-08 spec added one default (ExcludeDefinitionUpdates false) and three additionalProperties (59 and 547 before)
     # the 2026-12-04 spec dropped the three minLength of UpdateContactCommand (24 before)
-    assert raw_counts == {"default": 60, "minLength": 21, "pattern": 7, "additionalProperties": 550}
+    # the specs of 2026-12-12 and 2026-12-15 added five additionalProperties (550 before): four new schemas (SlaResolutionModel
+    # with contract 359395fc669e, the three comment edit schemas with 732a9fee8c84) and the envelope's DataContext
+    # the 2026-12-20 spec dropped the minLength of CreateContactCommand.PrimaryEmail (21 before) and added one additionalProperties (555
+    # before: two schemas added, BooleanBaseResponse removed, and the DataContext of the new envelope)
+    assert raw_counts == {"default": 60, "minLength": 20, "pattern": 7, "additionalProperties": 556}
     schema_nodes = [index["schemas"]]
     param_nodes = [params for op in index["ops"].values() for params in (op["path_params"], op["query_params"])]
     assert count(param_nodes, "default") == raw_counts["default"]
@@ -887,16 +910,17 @@ def test_build_index_legacy_bare_and_paged_shapes():
 
 def test_unrepresentable_constructs_are_reported_not_dropped():
     spec = make_spec()
-    spec["paths"]["/v1/things"]["get"]["parameters"].append({"name": "X-Trace", "in": "header", "schema": {"type": "string"}})
+    spec["paths"]["/v1/things"]["get"]["parameters"].append({"name": "Session", "in": "cookie", "schema": {"type": "string"}})
     spec["components"]["schemas"]["Thing"]["properties"]["Either"] = {"oneOf": [{"type": "string"}, {"type": "integer"}]}
     post_content = spec["paths"]["/v1/things"]["post"]["requestBody"]["content"]
     post_content["application/json-patch+json"]["schema"] = {"$ref": "#/components/schemas/Missing"}
     spec["paths"]["/v1/things/{thingId}/file/"]["get"]["responses"]["200"] = {"$ref": "#/components/responses/Pdf"}
     index, warnings = spec_snapshot.build_index_with_warnings(spec, b"{}", "src")
-    assert "X-Trace" not in index["ops"]["GET /v1/things"]["query_params"]
+    assert "Session" not in index["ops"]["GET /v1/things"]["query_params"]
+    assert "header_params" not in index["ops"]["GET /v1/things"]
     assert index["ops"]["GET /v1/things/{thingId}/file/"]["response"] == {"kind": "other", "schema": None, "data": None}
     joined = "\n".join(warnings)
-    assert "header parameter X-Trace" in joined
+    assert "cookie parameter Session" in joined
     assert "oneOf" in joined
     assert "unresolved $ref #/components/schemas/Missing" in joined
     assert "response 200 is a $ref" in joined
@@ -2635,3 +2659,290 @@ def test_both_renderings_of_the_live_contract_hash_the_same():
     assert spec_snapshot.contract_sha256(with_styles) == spec_snapshot.contract_sha256(without)
     assert build(with_styles)["contract_sha256"] == build(without)["contract_sha256"]
     assert build(with_styles)["ops"] == build(without)["ops"]
+
+
+def test_the_three_attachment_schemas_take_an_optional_uuid_id_since_the_2026_12_10_spec(index):
+    # the upload answers {Id, Name, Url} and an entry may name the file by Id alone: the contract the attachment tools follow
+    for name in ("CommentAttachmentInput", "CommentAttachmentModel", "TimeEntryAttachmentModel"):
+        schema = index["schemas"][name]
+        assert set(schema["fields"]) == {"Id", "Name", "Url"}, name
+        assert schema["fields"]["Id"] == {"format": "uuid", "nullable": True, "type": "string"}, name
+        assert schema["required"] == [] and schema["additional_properties"] is False, name
+    assert "Attachments" not in index["schemas"]["UpdateTimeEntryCommand"]["fields"]
+
+
+def test_the_ticket_create_takes_a_number_and_answers_the_number_and_display_number_since_the_2026_12_11_spec(index):
+    # the body of POST /v1/tickets is CreateTicketCommand; the answer is CreateTicketResult {Id, Number, DisplayNumber}
+    assert index["schemas"]["CreateTicketCommand"]["fields"]["Number"] == {"format": "int64", "nullable": True, "type": "integer"}
+    assert index["ops"]["POST /v1/tickets"]["body"]["fields"]["Number"] == {"format": "int64", "nullable": True, "type": "integer"}
+    result = index["schemas"]["CreateTicketResult"]
+    assert set(result["fields"]) == {"Id", "Number", "DisplayNumber"} and result["required"] == []
+    assert result["fields"]["Number"] == {"format": "int64", "nullable": True, "type": "integer"}
+    assert result["fields"]["DisplayNumber"] == {"nullable": True, "type": "string"}
+
+
+# --------------------------------------------------------------------------
+# The specs of 2026-12-12 (contract 359395fc669e: DisplayNumber on the invoice bodies, the SLA resolution fields) and 2026-12-15
+# (contract 732a9fee8c84: the comment edit, SendEmail, the Idempotency-Key header, the client phone fields, AllowedIpRanges)
+# --------------------------------------------------------------------------
+
+
+def test_the_comment_edit_exists_since_the_2026_12_15_spec(index):
+    op = index["ops"]["PATCH /v1/tickets/{ticketId}/comments/{commentId}"]
+    assert op["body"]["schema"] == "UpdateCommentCommand" and set(op["body"]["fields"]) == {"Body", "Attachments"}
+    assert op["body"]["required"] == []
+    assert op["path_params"] == {"ticketId": {"type": "string", "format": "uuid"}, "commentId": {"type": "string", "format": "uuid"}}
+    assert op["response"] == {"kind": "envelope", "schema": "UpdateCommentResultBaseResponse", "data": "UpdateCommentResult"}
+    assert op["status_codes"] == ["200", "400", "401", "404", "409", "500"]
+    command = index["schemas"]["UpdateCommentCommand"]
+    assert command["fields"]["Body"] == {"nullable": True, "type": "string"}
+    assert command["fields"]["Attachments"] == {"type": "array", "nullable": True, "items": {"type": None, "ref": "CommentAttachmentModel"}}
+    assert command["additional_properties"] is False
+    result = index["schemas"]["UpdateCommentResult"]
+    assert set(result["fields"]) == {"Id"} and result["fields"]["Id"] == {"format": "uuid", "nullable": False, "type": "string"}
+
+
+def test_send_email_is_a_body_field_since_the_2026_12_15_spec(index):
+    ops = index["ops"]
+    send_email = {"nullable": True, "type": "boolean"}
+    for key, schema in (
+        ("PATCH /v1/tickets/{ticketId}", "UpdateTicketCommand"), ("POST /v1/tickets/{ticketId}/comments", "CreateCommentCommand"),
+    ):
+        assert ops[key]["body"]["schema"] == schema
+        assert ops[key]["body"]["fields"]["SendEmail"] == send_email, key
+        assert index["schemas"][schema]["fields"]["SendEmail"] == send_email, key
+
+
+def test_display_number_is_an_invoice_body_field_since_the_2026_12_12_spec(index):
+    # contract 359395fc669e, first seen 2026-12-12 (the index of 1.7.4 was built against the spec of 2026-12-11, before it)
+    ops = index["ops"]
+    display = {"nullable": True, "type": "string"}
+    for key, schema in (("POST /v1/invoices", "CreateInvoiceCommand"), ("PATCH /v1/invoices/{invoiceId}", "UpdateInvoiceCommand")):
+        assert ops[key]["body"]["schema"] == schema
+        assert ops[key]["body"]["fields"]["DisplayNumber"] == display, key
+        assert index["schemas"][schema]["fields"]["DisplayNumber"] == display, key
+
+
+def test_the_ticket_create_answers_409_and_502_since_the_2026_12_15_spec(index):
+    # 409 (code 070205, the same Idempotency-Key still running, or a Number already used) and 502 (the key store is down)
+    assert index["ops"]["POST /v1/tickets"]["status_codes"] == ["200", "400", "401", "409", "500", "502"]
+
+
+def test_the_sla_resolution_fields_since_the_2026_12_12_spec(index):
+    # contract 359395fc669e, first seen 2026-12-12
+    schemas = index["schemas"]
+    assert schemas["SlaModel"]["fields"]["ResolutionDetails"] == {"nullable": False, "ref": "SlaResolutionModel", "type": None}
+    resolution = schemas["SlaResolutionModel"]
+    assert set(resolution["fields"]) == {
+        "AtRiskOn", "DueOn", "HalfwayOn", "OnHoldBusinessMinutes", "PauseReason", "RemainingBusinessMinutes", "ResolvedOn",
+        "TargetBusinessMinutes", "WaitingOnClientBusinessMinutes",
+    }
+    assert resolution["additional_properties"] is False
+    assert schemas["SlaFirstResponseModel"]["fields"]["HalfwayOn"] == {"format": "date-time", "nullable": True, "type": "string"}
+    assert schemas["SlaPolicyTargetModel"]["fields"]["ResolutionTargetBusinessMinutes"] == {
+        "format": "int32", "nullable": True, "type": "integer"
+    }
+
+
+def test_the_client_phone_fields_and_the_api_key_ip_ranges_since_the_2026_12_15_spec(index):
+    # contract 732a9fee8c84
+    schemas = index["schemas"]
+    for name in ("ClientResponse", "ClientListItemResponse"):
+        for field in ("Phone", "PhoneCountryCode", "PhoneExt"):
+            assert schemas[name]["fields"][field] == {"nullable": True, "type": "string"}, (name, field)
+    # the three API key schemas carry the allowed ip ranges; creating or revoking a key stays forbidden (gorelo_client.FORBIDDEN_OPS)
+    for name, nullable in (("ApiKeyModel", False), ("CreateApiKeyCommand", True), ("CreateApiKeyResult", False)):
+        assert schemas[name]["fields"]["AllowedIpRanges"] == {"items": {"type": "string"}, "nullable": nullable, "type": "array"}, name
+
+
+def test_only_the_ticket_create_declares_a_header_parameter_the_idempotency_key(index):
+    headed = {key: op["header_params"] for key, op in index["ops"].items() if "header_params" in op}
+    assert headed == {"POST /v1/tickets": {"Idempotency-Key": {"type": "string", "required": False}}}
+    # the key is absent, not empty, on every other operation, so the rest of the index reads as before
+    assert all(op.get("header_params") for op in index["ops"].values() if "header_params" in op)
+
+
+# --------------------------------------------------------------------------
+# Header parameters in spec_snapshot and spec_diff
+# --------------------------------------------------------------------------
+
+
+def with_header(spec, *params, path="/v1/things", method="post"):
+    spec = copy.deepcopy(spec)
+    spec["paths"][path][method].setdefault("parameters", []).extend(params)
+    return spec
+
+
+KEY_PARAM = {"name": "Idempotency-Key", "in": "header", "description": "Optional.", "schema": {"type": "string"}}
+
+
+def test_a_header_parameter_is_recorded_like_a_query_param_and_warns_no_more():
+    spec = with_header(make_spec(), KEY_PARAM, {"name": "X-Count", "in": "header", "required": True, "schema": {"type": "integer", "format": "int32"}})
+    index, warnings = spec_snapshot.build_index_with_warnings(spec, b"{}", "src")
+    assert index["ops"]["POST /v1/things"]["header_params"] == {
+        "Idempotency-Key": {"type": "string", "required": False},
+        "X-Count": {"type": "integer", "format": "int32", "required": True},
+    }
+    assert index["ops"]["POST /v1/things"]["query_params"] == {}
+    assert not [w for w in warnings if "header" in w]
+
+
+def test_header_params_is_present_only_on_an_operation_that_declares_one():
+    plain = build(make_spec())
+    headed = build(with_header(make_spec(), KEY_PARAM))
+    assert all("header_params" not in op for op in plain["ops"].values())
+    assert {key for key, op in headed["ops"].items() if "header_params" in op} == {"POST /v1/things"}
+    for key, op in plain["ops"].items():
+        stripped = {k: v for k, v in headed["ops"][key].items() if k != "header_params"}
+        assert stripped == op, key
+
+
+def test_a_cookie_parameter_still_warns_and_is_not_recorded():
+    spec = with_header(make_spec(), {"name": "sid", "in": "cookie", "schema": {"type": "string"}})
+    index, warnings = spec_snapshot.build_index_with_warnings(spec, b"{}", "src")
+    assert "header_params" not in index["ops"]["POST /v1/things"]
+    assert any("cookie parameter sid is not represented" in w for w in warnings)
+
+
+def test_the_snapshot_notes_describe_header_params():
+    assert "header_params" in spec_snapshot.__doc__ and "Idempotency-Key" in spec_snapshot.__doc__
+    assert "(header or cookie parameters" not in spec_snapshot.__doc__
+
+
+def test_diff_reports_an_added_header_parameter():
+    result, text = diff_text(make_spec(), with_header(make_spec(), KEY_PARAM))
+    assert result.has_differences and [change.new_key for change in result.ops_changed] == ["POST /v1/things"]
+    assert "- header params added (1): `Idempotency-Key` (string)" in text
+    assert "required" not in text.split("header params added")[1].splitlines()[0]
+
+
+def test_diff_labels_a_required_header_parameter_as_required_when_it_is_added():
+    _, text = diff_text(make_spec(), with_header(make_spec(), {**KEY_PARAM, "required": True}))
+    assert "- header params added (1): `Idempotency-Key` (string, required)" in text
+
+
+def test_diff_reports_a_removed_changed_and_required_header_parameter():
+    old = with_header(make_spec(), KEY_PARAM)
+    _, text = diff_text(old, make_spec())
+    assert "- header params removed (1): `Idempotency-Key` (string)" in text
+    retyped = with_header(make_spec(), {**KEY_PARAM, "schema": {"type": "integer"}})
+    _, text = diff_text(old, retyped)
+    assert "- header params type changed: `Idempotency-Key`: string -> integer" in text
+    required = with_header(make_spec(), {**KEY_PARAM, "required": True})
+    _, text = diff_text(old, required)
+    assert "- header params now required (1): `Idempotency-Key`" in text
+
+
+def test_diff_matches_header_names_without_case_and_reports_a_case_only_rename():
+    old = with_header(make_spec(), KEY_PARAM)
+    new = with_header(make_spec(), {**KEY_PARAM, "name": "idempotency-key"})
+    result, text = diff_text(old, new)
+    assert "header params renamed by case only (1): `Idempotency-Key` -> `idempotency-key`" in text
+    assert "header params added" not in text and "header params removed" not in text
+
+
+def test_diff_lists_the_header_parameters_of_an_added_operation():
+    new = make_spec(with_extra_op=True)
+    new["paths"]["/v1/other"]["delete"].setdefault("parameters", []).append(KEY_PARAM)
+    result, text = diff_text(make_spec(), new)
+    assert result.ops_added == ["DELETE /v1/other"]
+    assert "- `DELETE /v1/other` header params: `Idempotency-Key` (string)" in text
+
+
+def test_diff_of_two_raw_specs_sees_a_header_parameter_through_the_cli(tmp_path):
+    old, new = tmp_path / "old.json", tmp_path / "new.json"
+    old.write_text(json.dumps(make_spec()), encoding="utf-8")
+    new.write_text(json.dumps(with_header(make_spec(), KEY_PARAM)), encoding="utf-8")
+    result = _run_diff(old, new)
+    assert result.returncode == 1, result.stderr
+    assert "- header params added (1): `Idempotency-Key` (string)" in result.stdout
+
+
+NOTE_NEW_ONLY = (
+    "Note: only the NEW input records request header parameters. If the first input (OLD) is an index written before 1.7.5 it "
+    "records none, so they read as added: regenerate it from its raw snapshot, or compare the raw spec against the raw spec."
+)
+NOTE_OLD_ONLY = (
+    "Note: only the OLD input records request header parameters. If the second input (NEW) is an index written before 1.7.5 it "
+    "records none, so they read as removed: regenerate it from its raw snapshot, or compare the raw spec against the raw spec."
+)
+
+
+def test_an_index_without_header_params_reads_every_declared_header_as_added():
+    # an index written before 1.7.5 records none: the diff says "added", which is what the tool notes tell the reader
+    old = build(with_header(make_spec(), KEY_PARAM))
+    for op in old["ops"].values():
+        op.pop("header_params", None)
+    new = build(with_header(make_spec(), KEY_PARAM))
+    result = spec_diff.diff_indexes(old, new)
+    assert [change.new_key for change in result.ops_changed] == ["POST /v1/things"]
+    assert "regenerate" in spec_diff.__doc__ and "1.7.5" in spec_diff.__doc__
+    # and the report itself says so (the second fix round of 1.7.5 added the note that the comment in spec_diff.diff_op promised)
+    text = spec_diff.render_markdown(result, old, new, "OLD.json", "NEW.json")
+    assert NOTE_NEW_ONLY in text
+
+
+def test_the_report_carries_the_header_parameter_note_when_only_the_new_input_records_any():
+    result, text = diff_text(make_spec(), with_header(make_spec(), KEY_PARAM))
+    assert text.count(NOTE_NEW_ONLY) == 1 and "only the OLD input" not in text
+    assert text.index(NOTE_NEW_ONLY) < text.index("## Summary")  # a note for the reader, before the numbers
+    # the note names no change itself: the only "header params added" is the line of the operation, so a reader or a test that
+    # looks for that line is not misled by the note
+    assert text.count("header params added") == 1 and "- header params added (1): `Idempotency-Key` (string)" in text
+    assert result.has_differences  # the note does not hide or change anything else
+
+
+def test_the_report_carries_the_mirrored_note_when_only_the_old_input_records_any():
+    result, text = diff_text(with_header(make_spec(), KEY_PARAM), make_spec())
+    assert text.count(NOTE_OLD_ONLY) == 1 and "only the NEW input" not in text
+    assert text.index(NOTE_OLD_ONLY) < text.index("## Summary")
+    assert text.count("header params removed") == 1 and "- header params removed (1): `Idempotency-Key` (string)" in text
+
+
+@pytest.mark.parametrize(
+    "old_spec, new_spec",
+    [
+        pytest.param(make_spec, make_spec, id="neither records any, identical"),
+        pytest.param(lambda: make_spec(create_required=("Name", "Note")), make_spec, id="neither records any, other changes"),
+        pytest.param(lambda: with_header(make_spec(), KEY_PARAM), lambda: with_header(make_spec(), {**KEY_PARAM, "required": True}), id="both record one"),
+        pytest.param(
+            lambda: with_header(make_spec(), KEY_PARAM),
+            lambda: with_header(make_spec(), {**KEY_PARAM, "name": "idempotency-key"}),
+            id="both record one, renamed by case",
+        ),
+    ],
+)
+def test_the_report_has_no_header_parameter_note_when_both_or_neither_input_records_any(old_spec, new_spec):
+    _, text = diff_text(old_spec(), new_spec())
+    assert "Note: only the" not in text and "request header parameters. If the" not in text
+
+
+def test_the_header_parameter_note_changes_no_exit_status(tmp_path):
+    """An index written before 1.7.5 against a spec that declares a header parameter: differences, exit 1, with the note. Two
+    identical inputs: exit 0 and no note. The note is text only."""
+    old = build(with_header(make_spec(), KEY_PARAM))
+    for op in old["ops"].values():
+        op.pop("header_params", None)  # what an index written before 1.7.5 holds
+    new = build(with_header(make_spec(), KEY_PARAM))
+    old_path, new_path = tmp_path / "old.json", tmp_path / "new.json"
+    old_path.write_text(json.dumps(old), encoding="utf-8")
+    new_path.write_text(json.dumps(new), encoding="utf-8")
+    result = _run_diff(old_path, new_path)
+    assert result.returncode == 1, result.stderr
+    assert NOTE_NEW_ONLY in result.stdout and "- header params added (1): `Idempotency-Key` (string)" in result.stdout
+    same = _run_diff(new_path, new_path)
+    assert same.returncode == 0, same.stderr
+    assert "No differences" in same.stdout and "Note: only the" not in same.stdout
+
+
+def test_the_real_index_has_the_header_parameter_the_spec_publishes(index):
+    raw = json.loads(LATEST_SPEC.read_text(encoding="utf-8")) if LATEST_SPEC.exists() else None
+    if raw is None:
+        pytest.skip("backups/swagger-latest.json is missing")
+    declared = {
+        f"{method.upper()} {path}": [p["name"] for p in op.get("parameters", []) if p.get("in") == "header"]
+        for path, item in raw["paths"].items() for method, op in item.items() if isinstance(op, dict)
+    }
+    declared = {key: names for key, names in declared.items() if names}
+    assert declared == {"POST /v1/tickets": ["Idempotency-Key"]}
+    assert {key: list(op["header_params"]) for key, op in index["ops"].items() if "header_params" in op} == declared

@@ -14,7 +14,7 @@ Conventions:
 
 | You need | Notes |
 |---|---|
-| A Gorelo API key | Create it in Gorelo (Settings, API keys). Give it read and write scopes for the areas you want Claude to use: clients (the write scope on clients is expected to cover setting and clearing a client's custom fields too, because they are part of the same update; this has not been tested against a live account yet), contacts, tickets, assets (the `Assets` scope also covers custom assets, including creating and updating them), time, billing (invoices, items, taxes, contracts), alerts and uptime. Only add the `Project`, `Forms` and `Documents` scopes if you will switch those toolsets on (step 8). Your Gorelo account is hosted in one region, US or Australia; step 3 says which address to use for each. Start with fewer scopes: you can add more later. The key is shown once, so copy it somewhere safe. |
+| A Gorelo API key | Create it in Gorelo (Settings, API keys). Give it read and write scopes for the areas you want Claude to use: clients (the write scope on clients is expected to cover setting and clearing a client's custom fields too, because they are part of the same update; this has not been tested against a live account yet), contacts, tickets, assets (the `Assets` scope also covers custom assets, including creating and updating them, the scripts and the uptime checks), time (a time entry needs the `Billing` or the `Tickets` scope, either one), billing (invoices, items, taxes, contracts) and alerts. The lists of technicians, groups and roles need the `Organization` read scope (a key issued before that name shows it as `ServiceProvider`, and it keeps working). Gorelo's API description prints the scope each operation needs, as `Area:read`, `Area:write` or `Area:delete`. Only add the `Project`, `Forms` and `Documents` scopes if you will switch those toolsets on (step 8). Your Gorelo account is hosted in one region, US or Australia; step 3 says which address to use for each. Start with fewer scopes: you can add more later. The key is shown once, so copy it somewhere safe. |
 | A Debian 13 server | A VM, an LXC container or a cloud VPS. 1 CPU, 1 GB of RAM and 5 GB of disk are plenty. Root access and outbound internet. |
 | A domain on Cloudflare | The domain's DNS must be managed by Cloudflare (a free account is fine). You will create a tunnel and a hostname such as `mcp.example.com`. |
 | A claude.ai plan with custom connectors | Check Settings, Connectors in claude.ai. On team and enterprise plans an owner may need to allow custom connectors. |
@@ -124,7 +124,7 @@ You should see a version number such as `uv 0.x.y`. If `curl` fails, check that 
 ### 2.3 Get the code
 
 ```bash
-git clone https://github.com/Coach40Oz/GoreloMCP.git /opt/gorelo-mcp/app
+git clone https://github.com/Coach40oz/GoreloMCP.git /opt/gorelo-mcp/app
 ```
 
 You should see `Cloning into '/opt/gorelo-mcp/app'...` and no error.
@@ -174,7 +174,7 @@ Why root builds it: the service user cannot write to the code folder, so nothing
 The tests use no network and need no Gorelo account. They are for developers and are not needed to run the server. If you want to run them, do it in a separate clone, never in `/opt/gorelo-mcp/app`:
 
 ```bash
-git clone https://github.com/Coach40Oz/GoreloMCP.git ~/gorelo-mcp-test
+git clone https://github.com/Coach40oz/GoreloMCP.git ~/gorelo-mcp-test
 TAG=$(git -C /opt/gorelo-mcp/app describe --tags)   # the tag you installed in step 2.3
 git -C ~/gorelo-mcp-test checkout "$TAG"
 ```
@@ -265,7 +265,7 @@ You should see `Active: active (running)`.
 journalctl -u gorelo-mcp.service --since "5 minutes ago" --no-pager
 ```
 
-You should see a line like `gorelo-mcp ready: version=1.7.0 toolsets=billing,core,tickets,time,uptime destructive=False tools=100` (the version is the one you installed; versions older than 1.7.0 print the line without `version=`) and a line containing `oauth state loaded`. Two more lines come before the ready line: `gorelo-mcp settings: api_host=api.usw.gorelo.io extra_redirect_domains=none` (the Gorelo host this server calls, and the extra sign-in domains you added, if any) and `gorelo-mcp gated tools: none` (the gated tools that are switched on: delete, void, approved-invoice, contract-write, sharing and related-item tools; none by default). If the start line's `api_host` is not the host of your region, fix `GORELO_BASE_URL` (step 3.3). If you see `refusing to start`, the line names every setting that is wrong: fix `.env` and run `systemctl restart gorelo-mcp.service`.
+You should see a line like `gorelo-mcp ready: version=1.7.5.1 toolsets=billing,core,tickets,time,uptime destructive=False tools=103` (the version is the one you installed; versions older than 1.7.0 print the line without `version=`) and a line containing `oauth state loaded`. Two more lines come before the ready line: `gorelo-mcp settings: api_host=api.usw.gorelo.io extra_redirect_domains=none` (the Gorelo host this server calls, and the extra sign-in domains you added, if any) and `gorelo-mcp gated tools: none` (the gated tools that are switched on: delete, void, approved-invoice, contract-write, sharing and related-item tools; none by default). If the start line's `api_host` is not the host of your region, fix `GORELO_BASE_URL` (step 3.3). If you see `refusing to start`, the line names every setting that is wrong: fix `.env` and run `systemctl restart gorelo-mcp.service`.
 
 ### 4.4 Check the local endpoint
 
@@ -560,6 +560,8 @@ git checkout "$NEW"
 UV_PYTHON=/usr/bin/python3.13 UV_PYTHON_DOWNLOADS=never /root/.local/bin/uv sync --frozen
 git diff --stat HEAD@{1} HEAD -- deploy/
 ```
+
+Do not leave out the `uv sync --frozen` line: a new version often needs other packages than the old one, and without it the old ones stay. From 1.7.5 the service then refuses to start with a message that names the package and says to run `uv sync --frozen`; older versions crash with an `ImportError` instead.
 
 If the `git diff --stat` line lists files under `deploy/`, the new version changed the service files: install them again as in step 4.1 (and 7.3 if you use the watcher) and run `systemctl daemon-reload` now, before you start the service.
 

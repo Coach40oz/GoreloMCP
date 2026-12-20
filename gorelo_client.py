@@ -65,9 +65,22 @@ Contract (the observed API behavior behind every rule is in docs/API-OBSERVED-BE
   record ids, status, latency, attempts (every retry counts), query parameter NAMES and body field NAMES (only
   names of fields the spec defines, as returned by spec.validate_body). One WARNING line per 429 retry and per
   retry of a read, with the tool, the operation and the failure, never a value. Never field or query values,
-  never secrets. The httpx logger is raised to WARNING because it logs full URLs, and URLs carry query values.
+  never secrets. A call that sends the Idempotency-Key header (post_idempotent) ends its INFO line with
+  `headers=Idempotency-Key`; every other line is unchanged, and the key itself is in no log record and no error text.
+  The httpx logger is raised to WARNING because it logs full URLs, and URLs carry query values.
 
-Helpers (get_one, get_list, get_page, get_all, post, patch, delete, post_multipart, get_binary)
+* The one request header besides X-API-Key, Accept and the content type is Idempotency-Key, and only post_idempotent
+  sends it (since 1.7.5, contract 732a9fee8c84): an operation that declares a header parameter of that name in the spec
+  index (header_params; today only POST /v1/tickets) with a key of 1 to 255 visible ASCII characters (0x21 to 0x7E), else
+  SpecViolation before any HTTP call. It goes through the same request path as every call. Its retry rules are the ones
+  of every write: a 429 is retried with the SAME key, a timeout, a lost connection, a 5xx or a 3xx is not retried and is
+  write_unconfirmed, and a 409 (published text, not measured: code 070205, the first request still running) or a 400
+  (measured 2026-12-15: the same key with another body) is a plain refusal that is never waited for or retried here. The
+  result is IdempotentResult(data, replayed): replayed is True exactly when the response header Idempotent-Replayed is
+  `true` (any letter case; measured 2026-12-15 on a repeat of the same key and body). There is no general headers
+  argument on any helper.
+
+Helpers (get_one, get_list, get_page, get_all, post, post_idempotent, patch, delete, post_multipart, get_binary)
 all take the calling tool's name as `tool=`; it only labels logs.
 """
 
@@ -191,6 +204,12 @@ DEFAULT_RETRY_AFTER = 1.0
 # retry those get is the one of a 429, which Gorelo did not process: it is retried for every method).
 GATEWAY_RETRY_WAIT = 2.0
 GATEWAY_RETRY_STATUSES = frozenset({502, 503, 504})
+# The one request header a caller can ask for, and only through GoreloClient.post_idempotent: the operation must
+# declare it in the spec index (header_params). Today that is POST /v1/tickets (contract 732a9fee8c84).
+IDEMPOTENCY_HEADER = "Idempotency-Key"
+REPLAY_HEADER = "Idempotent-Replayed"
+IDEMPOTENCY_KEY_MAX = 255
+_IDEMPOTENCY_KEY = re.compile(r"[\x21-\x7e]{1,255}")  # visible ASCII only: no space, no control character, no CR or LF
 _NOT_STARTED = "GoreloClient is not started (or already closed): use 'async with GoreloClient(...) as client'"
 
 _ERROR_KINDS = ("http", "envelope", "shape", "timeout", "transport", "rate_limit", "forbidden", "spec", "firewall")
@@ -329,6 +348,21 @@ class BinaryResult:
     content: bytes
     filename: str | None
     content_type: str | None
+
+
+@dataclass(frozen=True)
+class IdempotentResult:
+    """The answer of GoreloClient.post_idempotent.
+
+    data: the Data of the envelope, exactly what post() returns.
+    replayed: True exactly when the response carried the header Idempotent-Replayed with the value true (any letter
+        case). Measured 2026-12-15: Gorelo sends it, with the first ticket's Id, Number and DisplayNumber, when the same
+        key and body come back (one second later in that run); the published text says the first response is returned
+        for 24 hours (the 24 hours were not measured). False when the header is absent or has any other value.
+    """
+
+    data: Any
+    replayed: bool
 
 
 @dataclass
@@ -801,6 +835,33 @@ class GoreloClient:
         GATEWAY_RETRY_WAIT seconds, when the answer is one of GATEWAY_RETRY_STATUSES or the connection is never
         established. Nothing else is retried.
         """
+        parsed, _raw = await self._request(
+            op_key, path_params=path_params, query=query, json_body=json_body, files=files, form=form, tool=tool,
+            binary=binary, max_bytes=max_bytes, expected_content_types=expected_content_types,
+        )
+        return parsed
+
+    async def _request(
+        self,
+        op_key: str,
+        *,
+        path_params: Mapping[str, Any] | None = None,
+        query: Mapping[str, Any] | None = None,
+        json_body: Any = None,
+        files: Mapping[str, Any] | None = None,
+        form: Mapping[str, Any] | None = None,
+        tool: str,
+        binary: bool = False,
+        max_bytes: int | None = None,
+        expected_content_types: Sequence[str] = DEFAULT_EXPECTED_CONTENT_TYPES,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> tuple[Any, _Raw]:
+        """The body of request(): the interpreted answer and the raw response it came from.
+
+        `extra_headers` is private: only post_idempotent passes one (already checked), the same dict on every attempt,
+        so a 429 retry sends the same key. Its values never reach a log line or an error text; the journal line names
+        the header only.
+        """
         _require_tool(tool)
         self._check_allowed(op_key, tool)
         op = self._lookup(op_key)
@@ -827,7 +888,8 @@ class GoreloClient:
                 attempts += 1
                 try:
                     raw = await self._send_once(
-                        op, path, query_params, body_kwargs, binary=binary, max_bytes=limit, expected=expected
+                        op, path, query_params, body_kwargs, binary=binary, max_bytes=limit, expected=expected,
+                        extra_headers=extra_headers,
                     )
                 except _NeverConnected as refused:
                     if repeatable and not gateway_retried:
@@ -862,14 +924,14 @@ class GoreloClient:
                     await self._sleep(GATEWAY_RETRY_WAIT)
                     continue
                 break
-            return self._interpret(op, raw, sent=frozenset(body_names) | frozenset(query_params))
+            return self._interpret(op, raw, sent=frozenset(body_names) | frozenset(query_params)), raw
         except GoreloAPIError as exc:
             if status == "none" and exc.kind in ("timeout", "transport"):
                 status = exc.kind
             raise
         finally:
             logger.info(
-                "tool=%s op=%s path=%s status=%s latency_ms=%d attempts=%d query=%s body=%s",
+                "tool=%s op=%s path=%s status=%s latency_ms=%d attempts=%d query=%s body=%s%s",
                 tool,
                 op.key,
                 path,
@@ -878,6 +940,7 @@ class GoreloClient:
                 attempts,
                 ",".join(sorted(query_params)) or "none",
                 ",".join(sorted(body_names)) or "none",
+                f" headers={','.join(sorted(extra_headers))}" if extra_headers else "",  # names only, never a value
             )
 
     # -- helpers: reads ----------------------------------------------------
@@ -1059,6 +1122,58 @@ class GoreloClient:
         self._op_for(op_key, tool, methods=("POST",), binary=False)
         envelope = await self.request(op_key, path_params=path_params, json_body=json_body, tool=tool)
         return envelope.get("Data")
+
+    async def post_idempotent(
+        self,
+        op_key: str,
+        *,
+        path_params: Mapping[str, Any] | None = None,
+        json_body: Any = None,
+        idempotency_key: str,
+        tool: str,
+    ) -> IdempotentResult:
+        """POST a JSON body with the request header Idempotency-Key and return IdempotentResult(data, replayed).
+
+        Measured 2026-12-15 on POST /v1/tickets (contract 732a9fee8c84): the same key with the same body returns the
+        first response (same Id, Number and DisplayNumber) with the response header Idempotent-Replayed: true and no
+        second record; the same key with another body is a 400 on Idempotency-Key, code 070101, "This Idempotency-Key was
+        already used with a different request body. Use a new key for a different request."; a create the client
+        cancelled 1.5 s after sending was applied (one case) and one that answered HTTP 500 left no ticket (one case).
+        Published text only, not measured: the key is remembered for 24 hours; the same key while the first request
+        still runs is a 409 (code 070205, with Retry-After); a key store that is down is a 502 and nothing is created;
+        a failed request is not remembered.
+
+        Refused with SpecViolation before any HTTP call when the operation declares no header parameter named
+        Idempotency-Key in the spec index (today only POST /v1/tickets), and when the key is not a str of 1 to 255
+        visible ASCII characters (0x21 to 0x7E: no space, no control character, no CR or LF, so no header injection).
+        The messages never contain the key. Everything else is request(): the declared-ops and forbidden checks, the
+        token bucket, the in-flight slot, the 429 retry (with the SAME key) and the journal line (which names the header,
+        never its value). The retry rules do not change: a timeout, a lost connection, a 5xx or a 3xx is not retried and
+        is write_unconfirmed; a 409 and a 400 are plain refusals. This client never waits for or retries a 409.
+        """
+        op = self._op_for(op_key, tool, methods=("POST",), binary=False)
+        if IDEMPOTENCY_HEADER.lower() not in {name.lower() for name in op.header_params}:
+            raise SpecViolation(
+                op.key, IDEMPOTENCY_HEADER,
+                f"{op.key} does not declare an {IDEMPOTENCY_HEADER} header in the spec index; "
+                "send it with post() and no key, or use an operation that declares it",
+            )
+        if not isinstance(idempotency_key, str) or not _IDEMPOTENCY_KEY.fullmatch(idempotency_key):
+            what = (
+                f"a text of {len(idempotency_key)} character(s)" if isinstance(idempotency_key, str)
+                else _describe(idempotency_key)
+            )
+            raise SpecViolation(
+                op.key, IDEMPOTENCY_HEADER,
+                f"{op.key}: idempotency_key must be 1 to {IDEMPOTENCY_KEY_MAX} visible ASCII characters "
+                f"(no space, control character or non-ASCII character), got {what}",
+            )
+        envelope, raw = await self._request(
+            op_key, path_params=path_params, json_body=json_body, tool=tool,
+            extra_headers={IDEMPOTENCY_HEADER: idempotency_key},
+        )
+        replayed = raw.headers.get(REPLAY_HEADER, "").lower() == "true"
+        return IdempotentResult(data=envelope.get("Data"), replayed=replayed)
 
     async def patch(
         self,
@@ -1378,10 +1493,13 @@ class GoreloClient:
         binary: bool,
         max_bytes: int,
         expected: frozenset[str] = frozenset(DEFAULT_EXPECTED_CONTENT_TYPES),
+        extra_headers: Mapping[str, str] | None = None,
     ) -> _Raw:
         if self._http is None or self._http.is_closed:
             raise RuntimeError(_NOT_STARTED)
-        headers = {"Accept": ", ".join([*sorted(expected), "application/json"])} if binary else None
+        headers = {"Accept": ", ".join([*sorted(expected), "application/json"])} if binary else {}
+        headers.update(extra_headers or {})
+        headers = headers or None
         async with self._semaphore:
             # A token was taken before this slot: if a 429 came in the meantime, the back-off still holds this request,
             # and a request that waited for the slot leaves no faster than the burst and the rate allow.

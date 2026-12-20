@@ -10,8 +10,8 @@ How to read it. Each entry gives the date it was seen (UTC dates; the hour is mo
 recorded), what the published spec said at that time, what production did, and what this server
 does about it. Everything here was observed with live calls, except entries 5, 7, 17, 18, 20, 28 and 36,
 which rest on the published description, its changelog or its text and say so, and the parts of entries
-23 to 26, 32 and 34 that say they rest on the published text or were not measured. Every write was made against a test client, and the
-reads of 2026-10-17 and 2026-10-24 were read-only requests. Production can change at any time, so
+23 to 26, 32, 34, 38 and 40 that say they rest on the published text or were not measured. Every write was made against a test client (entry 38:
+the one ticket of a client of the operator's own; entry 40: the operator's own document edits), and the reads of 2026-10-17, 2026-10-24 and 2026-12-15 (entry 39) were read-only requests. Production can change at any time, so
 treat this as a log, not a promise. The reasoning behind the design is in `docs/why/`, and the tools that result are in `docs/tool-catalog.md`.
 
 A caution that applies to all of it: an unchanged spec hash says nothing about live behavior.
@@ -489,7 +489,56 @@ Superseded in part on 2026-12-04: the update became partial (entry 37).
   for its region code; it checks the answer against the read it made before the write. The old full-body approach (entries 6 and
   32) would leave a cleared field as it was.
 
-## 38. A web firewall blocks text shaped like an HTML event handler (2026-12-17)
+## 38. Idempotent ticket creates, the SendEmail switches and editing a private note (2026-12-15)
+
+- Seen: 2026-12-15 at about 03:42 UTC, with live calls on one ticket that was created and then changed on a client of the
+  operator's own (16 requests, one request every 2.5 seconds).
+- Spec said: since the contract of 2026-12-15 (`732a9fee8c84`) `POST /v1/tickets` takes the request header `Idempotency-Key`
+  (a repeat with the same key and body returns the first answer, within 24 hours; the same key with another body is refused; a
+  409 while the first request still runs; a 502 when the key store is down), `PATCH /v1/tickets/{ticketId}` and
+  `POST /v1/tickets/{ticketId}/comments` take `SendEmail` (false keeps the email of that change or comment from going out),
+  and the new `PATCH /v1/tickets/{ticketId}/comments/{commentId}` edits a private note.
+- Production did (measured 2026-12-15, one case of each):
+  - A create with an `Idempotency-Key` answered 200 with `{Id, Number, DisplayNumber}` and no `Idempotent-Replayed` header. The same
+    key with the same body one second later answered 200 with the same `Id`, `Number` and `DisplayNumber` and the response header
+    `Idempotent-Replayed: true`, and the client's ticket list showed one ticket, not two. The same key with another `Title` was a 400
+    (code `070101`, property `Idempotency-Key`: "This Idempotency-Key was already used with a different request body. Use a new key
+    for a different request.") and created nothing.
+  - A ticket update of `SendEmail` false alone was a 400 ("The request must contain at least one field to update."). With a
+    `StatusId` it answered 200 and the status changed; whether an email was held back cannot be seen through the API. A ticket
+    that has left New cannot go back to it (a 400, code `070101`, property `StatusId`: "A ticket that has left New cannot be moved
+    back to New.").
+  - A private comment posted with `SendEmail` false answered 200 with `{Id}`, and the read shows `EmailInfo` null. A public comment
+    posted with `SendEmail` false answered 200, and the read shows `EmailInfo` as an object with a null `Status` (what a public
+    comment that was emailed shows there was not read).
+  - Editing a private note with a new `Body` answered 200 with `{Id}` only; the read shows the new body, `UpdatedOn` set (it was
+    null) and `EmailInfo` still null. Editing the public comment was a 409 (code `070206`: "Comment <id> is not a private note
+    and cannot be edited. Only private comments can be edited.") and the comment stayed as it was.
+  - On a ticket without an SLA policy the two new SLA fields, `Sla.FirstResponse.HalfwayOn` and `Sla.ResolutionDetails`, were null.
+- Not measured, published text only: the 409 with code `070205` and `Retry-After` while the first request with a key still runs;
+  the 502 `UpstreamUnavailable`; the 24 hours a key is kept; that a failed request is not remembered; whether `SendEmail` false really
+  held back any email (only the operator's mailbox shows that); `SendEmail` on a side conversation or approval comment; attachments
+  and a blank body on a comment edit; every rule of the invoice `DisplayNumber`; the rules of the item `Number`, `Sku` and
+  `Manufacturer`; clearing a contract `Reference`.
+- This server (1.7.5): `create_ticket` always sends an `Idempotency-Key` (a fresh UUID, or the caller's `idempotency_key`) and tells
+  the caller when Gorelo replayed the first answer. `update_ticket` sends `send_email` only together with a status and
+  `create_ticket_comment` sends it only as false for a comment that can be emailed, so the switch only ever holds an email back.
+  `update_ticket_comment` edits a private note and says so when Gorelo refuses a comment that is not one.
+
+## 39. Two earlier ticket creates that got no answer (checked 2026-12-15)
+
+- Seen: 2026-12-15, with read-only requests that listed the account's tickets by creation time and compared them with the service
+  journal, which records the names of the fields of a request and never their values. Of 228 ticket creates that the journal shows
+  since 2026-10-08, one answered HTTP 500 (code `070501`, after about 6 seconds) and one was cancelled by the MCP client 1.5
+  seconds after it was sent.
+- Production did: the create that answered 500 left no ticket (none was created within 15 seconds of it). The create that the
+  client cancelled DID create its ticket (exactly one ticket was created in the window around it), while the caller saw only the
+  MCP library's "Request cancelled", never a message of this server. One case each, never a rule.
+- This server (1.7.5): a ticket create that got no answer, or was cancelled, may have been applied. The error of `create_ticket` says
+  that the ticket may or may not exist, tells the model to look for it with `search_tickets` first and, if it is not there or it
+  cannot tell, to repeat the call with the same arguments and the same `idempotency_key`.
+
+## 40. A web firewall blocks text shaped like an HTML event handler (2026-12-17)
 
 - Seen: the owner's document updates on 2026-12-17, and a bisection of the blocked body the same day.
 - Spec said: nothing about a firewall or about text that cannot be saved.

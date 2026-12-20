@@ -32,6 +32,9 @@ every path segment is checked (no empty, dot, percent-encoded or odd segment), t
 to an operation of spec/spec_index.json. A path that matches no operation is unknown and is blocked. JSON
 bodies must be one object without duplicate keys (case-insensitive, because the server binds names
 case-insensitively) and only fields the spec defines. Multipart bodies are parsed into fields and files.
+Request headers are read only for the Host check, the three method override headers (refused) and the Content-Type of
+a multipart body; no header is allowlisted, so the Idempotency-Key header of POST /tickets (a header, not a body field:
+published text of contract 732a9fee8c84) needs no rule and changes no verdict.
 Anything the guard cannot parse or inspect is blocked.
 
 Allowlist (write mode). "Run-created" means the id is in the manifest of this run:
@@ -57,15 +60,36 @@ Allowlist (write mode). "Run-created" means the id is in the manifest of this ru
                                   field); ClientId, if present, is the test client
     POST /tickets                 ClientId in {test client, second client}; ContactId and CcContactIds only the operator
                                   contact or run-created contacts; SendTicketCreatedEmail true only when ContactId
-                                  is the operator contact (and the CCs are only the operator contact)
-    PATCH /tickets/{ticketId}     run-created ticket; ClientId, if present, in {test client, second client}; contacts as above
+                                  is the operator contact (and the CCs are only the operator contact); SourceId, if
+                                  present, a JSON integer (not a boolean, not text), and with SourceId 2 (Email) or 4
+                                  (Chat) the same audience rule WHATEVER SendTicketCreatedEmail says, because Gorelo
+                                  sends the ticket created email for those two sources even when the flag is false
+                                  (published text of contract 732a9fee8c84, not measured): ContactId absent or the
+                                  operator contact (a run-created contact is not enough) and every CC the operator
+                                  contact; a ticket with no contact and no CC emails nobody and stays allowed. The
+                                  Idempotency-Key header is no body field and has no rule (no header is allowlisted)
+    PATCH /tickets/{ticketId}     run-created ticket; ClientId, if present, in {test client, second client}; contacts as above;
+                                  SendEmail, if present, a JSON boolean, and it relaxes nothing (the guard never trusts a
+                                  flag to hold the status email back)
     POST /tickets/{ticketId}/comments   run-created ticket; ConversationTypeId 1 (public) only when the ticket's contact
                                   and CCs are absent or the operator contact (from the manifest details contact_id and
                                   cc_contact_ids, or ContactId and CcContactIds, plus any contact a PATCH through
                                   this guard set); 2 (private) allowed; 3 (side conversation) and 4 (approval) only
                                   with a ConversationId that names a side conversation (3) or an approval (4) THIS
                                   RUN created whose manifest details ticket_id is the ticket of the path; types 1
-                                  and 2 carry no ConversationId
+                                  and 2 carry no ConversationId; SendEmail, if present, a JSON boolean, and it relaxes
+                                  nothing: the guard never trusts a flag to hold an email back, so a public comment
+                                  needs the operator audience whatever SendEmail says, and a side conversation or
+                                  approval comment keeps its ConversationId rule
+    PATCH /tickets/{ticketId}/comments/{commentId}   run-created ticket and a comment THIS RUN created, recorded under
+                                  that ticket (manifest kind comment, details ticket_id: a comment recorded under
+                                  another ticket is refused); the body names something to change; Body, if present, text
+                                  without a data: image; Attachments absent, null or an empty list (no file is attached
+                                  to an edited comment); no other field. No area opens it. Gorelo edits only a private
+                                  note: for a public comment it answered 409, code 070206, and changed nothing (measured
+                                  2026-12-15), and the published text says the same of a side conversation or approval
+                                  comment; the guard leaves that to Gorelo and does not read the recorded privacy; the
+                                  published text says nobody is notified of an edit
     POST /tickets/{ticketId}/conversations/side-conversation   run-created ticket; Email and CcEmails allowed addresses
     POST /tickets/{ticketId}/conversations/approval            run-created ticket; ContactIds operator or run-created
     POST /attachments             multipart; itemType Ticket, Task or Project and itemId a run-created record of it; itemType
@@ -77,6 +101,10 @@ Allowlist (write mode). "Run-created" means the id is in the manifest of this ru
                                   is not allowed (a check probes its target every minute); Target holds only the exact keys Url
                                   and Port (a key that differs from them only by case, "ip" or "URL", is refused too)
     PATCH /items, /uptime, /projects   ClientId, if present, is the test client
+    POST /items, PATCH /items/{itemId}   Manufacturer absent or null, never any text: Gorelo adds a manufacturer name that is
+                                  not in the account's Manufacturers list to that list and the API has no operation to remove
+                                  one, so a test run would leave a name in the owner's account for good (published text of
+                                  contract 359395fc669e, not measured); the harness has never sent the field; Sku stays free
     /projects/{projectId}/...     run-created project, and the run-created section, task or comment of the path;
                                   project comments only Private (no ConversationId); task comments Private, or a
                                   side conversation or approval with a ConversationId that this run created whose
@@ -105,7 +133,12 @@ Allowlist (write mode). "Run-created" means the id is in the manifest of this ru
                                   (a Draft: any other value, 5 (Approved, which pushes the invoice to the accounting
                                   system), "1", 1.0, true or no StatusId at all is refused); RecipientEmails absent,
                                   null or empty (the harness never emails an invoice, not even to the operator);
-                                  LineItems a non-empty list of objects, each ItemId a UUID string. Only with
+                                  LineItems a non-empty list of objects, each ItemId a UUID string; DisplayNumber, if
+                                  present, text that starts with the run id and nothing else (null, an empty string, a
+                                  non-string and other text are refused): a display number must be unused among ALL
+                                  invoices of the account, Void and Deleted ones included, so a number a test takes
+                                  stays taken for good (published text of the current spec, not measured; the field itself
+                                  arrived with contract 359395fc669e); this holds for the approved invoice too. Only with
                                   allow_approved_invoice=True is StatusId exactly the JSON integer 5 allowed too, under
                                   the rules of "The approved invoice" below; without the option every refusal above
                                   stays exactly as it is
@@ -136,8 +169,10 @@ Allowlist (write mode). "Run-created" means the id is in the manifest of this ru
     DELETE /clients/{clientId}/domains/{domainId}   the path client is the test client and the domain run-created
     POST /product-charges, PATCH, DELETE /product-charges/{productChargeId}   only with product_charges (DELETE: a run-created charge);
                                   TicketId a run-created ticket of the test client, no TaskId, BillableStatusId exactly 2 (No charge)
-    PATCH /invoices/{invoiceId}   a run-created Draft (status_id 1) and only with invoice_update: InvoiceDate, DueDate, Reference, LineItems; the
-                                  body {StatusId: 5} (approve_invoice) only with allow_approved_invoice ("The approved invoice")
+    PATCH /invoices/{invoiceId}   a run-created Draft (status_id 1) and only with invoice_update: InvoiceDate, DueDate, Reference, DisplayNumber
+                                  (text that starts with the run id, never null or blank: a display number stays taken for good) and
+                                  LineItems; the body {StatusId: 5} (approve_invoice) only with allow_approved_invoice ("The approved
+                                  invoice")
     POST /contracts, PATCH /contracts/{contractId}   only with contracts; the test client, Name starts with the run id, never a Block Hours
                                   line, never AutoApproveAndSend true; a cleanup may archive a run-created contract ({StatusId: 3})
     PATCH /projects/{projectId}/comments/{commentId}, PATCH /projects/{projectId}/tasks/{taskId}/comments/{commentId},
@@ -333,6 +368,10 @@ def api_hosts(base_url: str) -> frozenset[str]:
 
 
 CONVERSATION_PUBLIC, CONVERSATION_PRIVATE, CONVERSATION_SIDE, CONVERSATION_APPROVAL = 1, 2, 3, 4
+# The TicketSource ids for which Gorelo sends the "ticket created" email to the ticket's contact even when SendTicketCreatedEmail is
+# false (when the account sends new-ticket emails): 2 Email and 4 Chat. Published text of contract 732a9fee8c84 (2026-12-15), not
+# measured: the guard treats them like SendTicketCreatedEmail true (POST /tickets).
+EMAILING_TICKET_SOURCES: dict[int, str] = {2: "Email", 4: "Chat"}
 INVOICE_DRAFT, INVOICE_APPROVED = 1, 5  # Invoice StatusId: the harness creates (and deletes) Drafts; with
 # allow_approved_invoice it also creates one Approved invoice and voids it (see "The approved invoice" above)
 APPROVED_INVOICE_LIMIT = 1.0  # the most the one Approved invoice's line may bill before tax: the $1 the harness allows (the
@@ -487,6 +526,7 @@ _PATH_KINDS: dict[str, tuple[tuple[str, str], ...]] = {
     "PATCH /v1/tickets/{ticketId}": _TICKET,
     "DELETE /v1/tickets/{ticketId}": _TICKET,
     "POST /v1/tickets/{ticketId}/comments": _TICKET,
+    "PATCH /v1/tickets/{ticketId}/comments/{commentId}": (*_TICKET, ("comment", "commentId")),
     "DELETE /v1/tickets/{ticketId}/comments/{commentId}": (*_TICKET, ("comment", "commentId")),
     "POST /v1/tickets/{ticketId}/conversations/side-conversation": _TICKET,
     "POST /v1/tickets/{ticketId}/conversations/approval": _TICKET,
@@ -1563,7 +1603,9 @@ class LiveGuard:
     @_rule(
         "POST /v1/tickets",
         "ClientId in the allowed clients; contacts only operator or run-created; "
-        "SendTicketCreatedEmail only with the operator contact",
+        "SendTicketCreatedEmail only with the operator contact; SourceId, if present, a JSON integer, and with SourceId 2 (Email) "
+        "or 4 (Chat) the contact is absent or the operator contact and every CC is the operator contact, whatever "
+        "SendTicketCreatedEmail says (Gorelo sends the ticket created email for those sources even when the flag is false)",
     )
     def _post_ticket(self, req: _Req) -> None:
         assert req.body is not None
@@ -1582,9 +1624,49 @@ class LiveGuard:
                 )
             if any(cc != self.operator_contact for cc in self._int_list(req, "CcContactIds")):
                 raise req.block("SendTicketCreatedEmail=true would email the CC contacts; only the operator may be emailed")
+        self._check_source_audience(req, contact)
 
-    @_rule("PATCH /v1/tickets/{ticketId}", "ClientId, if present, in the allowed clients; contacts as for POST /tickets")
+    def _check_source_audience(self, req: _Req, contact: int | None) -> None:
+        """SourceId of a ticket create: a JSON integer when the key is present (null, a boolean, text and a decimal number are
+        refused, because a server that coerces them could read 2 or 4 out of them), and, for the sources that email the ticket's
+        contact by default (EMAILING_TICKET_SOURCES), the audience rule of SendTicketCreatedEmail true whatever the flag says.
+
+        Gorelo's published text of SendTicketCreatedEmail: false, the default, still sends the ticket created email for a SourceId of
+        2 (Email) or 4 (Chat) when the account sends new-ticket emails. The guard never trusts a flag to hold an email back, so with
+        those sources the contact must be absent or the operator contact (a contact this run created is not enough) and every CC the
+        operator contact. A ticket with no contact and no CC emails nobody and stays allowed."""
+        assert req.body is not None
+        if "SourceId" not in req.body:
+            return
+        source = self._json_int(req, "SourceId", req.body["SourceId"])
+        name = EMAILING_TICKET_SOURCES.get(source)
+        if name is None:
+            return
+        why = f"SourceId {source} ({name}) makes Gorelo send the ticket created email even when SendTicketCreatedEmail is false"
+        if contact is not None and contact != self.operator_contact:
+            raise req.block(
+                f"{why}, so ContactId may be only the operator contact {self.operator_contact} (a contact this run created is not "
+                "enough) or absent"
+            )
+        if any(cc != self.operator_contact for cc in self._int_list(req, "CcContactIds")):
+            raise req.block(f"{why}, and it would email the CC contacts; only the operator contact may be a CC")
+
+    @staticmethod
+    def _check_send_email(req: _Req) -> None:
+        """SendEmail (POST /tickets/{ticketId}/comments and PATCH /tickets/{ticketId}): a JSON boolean when the key is present, else
+        refused (null, 1, 0 and "false" included, which a server that coerces could read as true or false). It relaxes NOTHING: the
+        guard never trusts a flag to hold an email back, so every other rule of the two operations holds whatever it says."""
+        assert req.body is not None
+        if "SendEmail" in req.body and not isinstance(req.body["SendEmail"], bool):
+            raise req.block(f"SendEmail must be true or false (a JSON boolean), not {_json_kind(req.body['SendEmail'])}")
+
+    @_rule(
+        "PATCH /v1/tickets/{ticketId}",
+        "ClientId, if present, in the allowed clients; contacts as for POST /tickets; SendEmail, if present, a JSON boolean, "
+        "and it relaxes nothing (the guard never trusts a flag to hold the status email back)",
+    )
     def _patch_ticket(self, req: _Req) -> None:
+        self._check_send_email(req)
         client = self._scalar_int(req, "ClientId")
         if client is not None:
             self._require_client(req, client)
@@ -1601,9 +1683,12 @@ class LiveGuard:
         "POST /v1/tickets/{ticketId}/comments",
         "ConversationTypeId 1 (public) only when the ticket's contact and CCs are absent or the operator contact; "
         "2 (private); 3 (side conversation) and 4 (approval) only with a ConversationId of a side conversation or "
-        "approval this run created on that ticket; 1 and 2 carry no ConversationId",
+        "approval this run created on that ticket; 1 and 2 carry no ConversationId; SendEmail, if present, a JSON boolean, and it "
+        "relaxes nothing: the guard never trusts a flag to hold an email back, so a public comment needs the operator audience "
+        "whatever SendEmail says",
     )
     def _post_ticket_comment(self, req: _Req) -> None:
+        self._check_send_email(req)
         kind = self._comment_type(req)
         if kind == CONVERSATION_PUBLIC:
             self._require_operator_audience(req)
@@ -2008,23 +2093,69 @@ class LiveGuard:
         if not _UUID.fullmatch(req.params["versionId"]):
             raise req.block("versionId must be a UUID")
 
-    @_rule("POST /v1/items", "ClientId is the test client")
+    @staticmethod
+    def _require_no_manufacturer(req: _Req) -> None:
+        """Manufacturer of an item (POST and PATCH): absent or null, nothing else, not even an empty string.
+
+        Published text of contract 359395fc669e (2026-12-12), not measured: a manufacturer name that is not in the account's
+        Manufacturers list is ADDED to that list, and the API has no operation to remove one (the spec has no manufacturer
+        operation at all), so a test run would leave a name in the owner's account for good. The harness has never sent the field;
+        this only makes sure it never will. An empty string is refused too: on a PATCH the published text says it only clears the
+        item's link, but the harness never sets a manufacturer, so it has none to clear (update_item clear_fields manufacturer
+        sends that empty string)."""
+        assert req.body is not None
+        if req.body.get("Manufacturer") is not None:
+            raise req.block(
+                "Manufacturer must be absent or null: the live harness never sends one, because a manufacturer name that is not in "
+                "the account's Manufacturers list is added to that list (published text, not measured) and the API has no operation "
+                "to remove one, so a name would stay in the owner's account for good"
+            )
+
+    @_rule(
+        "POST /v1/items",
+        "ClientId is the test client; Manufacturer absent or null (a name that is not in the account's Manufacturers list is "
+        "added to it for good)",
+    )
     def _post_item(self, req: _Req) -> None:
         self._require_test_client(req, self._scalar_int(req, "ClientId"), required=True)
+        self._require_no_manufacturer(req)
 
-    @_rule("PATCH /v1/items/{itemId}", "ClientId, if present, is the test client")
+    @_rule(
+        "PATCH /v1/items/{itemId}",
+        "ClientId, if present, is the test client; Manufacturer absent or null (a name that is not in the account's Manufacturers "
+        "list is added to it for good)",
+    )
     def _patch_item(self, req: _Req) -> None:
         self._require_test_client(req, self._scalar_int(req, "ClientId"), required=False)
+        self._require_no_manufacturer(req)
+
+    def _require_display_number(self, req: _Req, value: Any) -> None:
+        """DisplayNumber of an invoice (POST and PATCH): text that starts with the run id, nothing else.
+
+        Published text of the current spec, not measured (DisplayNumber arrived on the invoice bodies with contract 359395fc669e,
+        2026-12-12): a custom invoice number must be unused among ALL invoices of the account, Void and Deleted included, so a
+        number a test takes stays taken for good. Only a number that starts with the run id may be taken. Null, an empty
+        string, a non-string and any other text are refused (the tools never send them)."""
+        assert self.manifest is not None
+        if not isinstance(value, str) or not value.startswith(self.manifest.run_id):
+            raise req.block(
+                f"DisplayNumber must be text that starts with the run id {self.manifest.run_id}: a display number stays taken for "
+                "good (no other invoice of the account may use it, Void and Deleted invoices included), so a test may take only "
+                "a number that starts with its own run id"
+            )
 
     @_rule(
         "POST /v1/invoices",
         "ClientId is the test client; StatusId is exactly 1 (a Draft: 5, Approved, pushes the invoice to the accounting system); "
-        "RecipientEmails absent, null or empty; LineItems a non-empty list of objects, each ItemId a UUID string",
+        "RecipientEmails absent, null or empty; LineItems a non-empty list of objects, each ItemId a UUID string; DisplayNumber, "
+        "if present, text that starts with the run id (a display number stays taken for good)",
     )
     def _post_invoice(self, req: _Req) -> None:
         assert req.body is not None
         body = req.body
         self._require_test_client(req, self._scalar_int(req, "ClientId"), required=True)
+        if "DisplayNumber" in body:  # before the status branches: the one Approved invoice takes a number the same way
+            self._require_display_number(req, body["DisplayNumber"])
         status = body.get("StatusId")
         if status is None:  # absent or null: Gorelo would pick the status, which could be anything
             raise req.block(
@@ -2504,7 +2635,8 @@ class LiveGuard:
     @_rule(
         "PATCH /v1/invoices/{invoiceId}",
         "a run-created invoice recorded as a Draft; only with the invoice_update area; keys InvoiceDate, DueDate, Reference "
-        "(null or starts with the run id) and LineItems (entries with a line Id, or new ones with an ItemId); no StatusId, no "
+        "(null or starts with the run id), DisplayNumber (text that starts with the run id; a display number stays taken for "
+        "good) and LineItems (entries with a line Id, or new ones with an ItemId); no StatusId, no "
         "template or branding keys; a cleanup sends none",
     )
     def _patch_invoice(self, req: _Req) -> None:
@@ -2520,11 +2652,11 @@ class LiveGuard:
             raise req.block(f"{problem}; the live harness changes only a Draft it created")
         if not body:
             raise req.block("the body names nothing to change")
-        extra = sorted(set(body) - {"InvoiceDate", "DueDate", "Reference", "LineItems"})
+        extra = sorted(set(body) - {"InvoiceDate", "DueDate", "Reference", "DisplayNumber", "LineItems"})
         if extra:
             raise req.block(
-                f"{_name(extra[0])} may not be changed: the live harness updates InvoiceDate, DueDate, Reference and LineItems only "
-                "(no template, branding or status)"
+                f"{_name(extra[0])} may not be changed: the live harness updates InvoiceDate, DueDate, Reference, DisplayNumber and "
+                "LineItems only (no template, branding or status)"
             )
         for field in ("InvoiceDate", "DueDate"):
             if field in body and not isinstance(body[field], str):
@@ -2532,6 +2664,8 @@ class LiveGuard:
         reference = body.get("Reference")
         if "Reference" in body and reference is not None:
             self._require_run_title(req, "Reference", reference)
+        if "DisplayNumber" in body:
+            self._require_display_number(req, body["DisplayNumber"])
         if "LineItems" in body:
             self._check_invoice_lines(req, body["LineItems"])
 
@@ -2724,6 +2858,32 @@ class LiveGuard:
     )
     def _patch_task_comment(self, req: _Req) -> None:
         self._check_comment_edit(req, task=True)
+
+    @_rule(
+        "PATCH /v1/tickets/{ticketId}/comments/{commentId}",
+        "the comment is a run-created TICKET comment recorded under that ticket (manifest details ticket_id); the body names "
+        "something to change; Body, if present, is text without a data: image; Attachments absent, null or an empty list; no other "
+        "field; no area opens it (Gorelo edits only a private note and answers 409 for any other comment, which the guard leaves "
+        "to Gorelo)",
+    )
+    def _patch_ticket_comment(self, req: _Req) -> None:
+        """The edit of a ticket comment (contract 732a9fee8c84), modelled on the two project comment edits (_check_comment_edit).
+
+        _PATH_KINDS already required a run-created ticket and a run-created comment. The manifest details ticket_id of that comment
+        must name the ticket of the path, so a comment recorded under another ticket is refused. The guard does not read the
+        recorded privacy: Gorelo edits only a private note. For a public comment it answered 409, code 070206, and changed
+        nothing (measured 2026-12-15); the published text says the same of a side conversation or approval comment. The spec's
+        UpdateCommentCommand has no field but Body and Attachments, so any other key is already refused as a field the spec does
+        not define for this operation."""
+        assert req.body is not None
+        body = req.body
+        self._check_recorded_parent(req, "comment", req.params["commentId"], "ticket_id", "ticketId")
+        if not body:
+            raise req.block("the body names nothing to change")
+        if "Body" in body:
+            self._require_no_data_image(req, "Body", body["Body"])
+        if body.get("Attachments") not in (None, []):
+            raise req.block("Attachments must be absent, null or an empty list: the live harness attaches no file to an edited comment")
 
     @_rule(
         "PATCH /v1/tickets/{ticketId}/approvals/{approvalId}",

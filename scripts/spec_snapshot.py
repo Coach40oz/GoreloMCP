@@ -39,6 +39,15 @@ Index format notes:
 * path_params entries are {"type", "format"?}; query_params entries are
   {"type", "format"?, "required"}. "ref", "items" and "enum" appear on a param
   only if its schema has them (the current spec never does).
+* "header_params" (since 1.7.5, contract 732a9fee8c84) holds the request HEADER
+  parameters of an op, {name as published: the same entry a query param has,
+  with "required"}. The key is present ONLY when the op declares at least one
+  header parameter (like "deprecated" and "security"), so every other op reads
+  as before and absent means none. Today that is one parameter, Idempotency-Key
+  on POST /v1/tickets. Header names are case-insensitive on the wire; the index
+  keeps the spelling the spec uses. An index written before 1.7.5 has no such
+  key on any op, whatever the spec declared, so scripts/spec_diff.py reading
+  one against a newer index reports every header parameter as added.
 * "paged" is true if and only if the op has a Cursor query param. The match is
   case-insensitive (Gorelo treats query names case-insensitively, and the July
   spec spelled it "cursor"); every current op spells it "Cursor".
@@ -113,7 +122,7 @@ Index format notes:
   unless that is true.
   scripts/spec_diff.py compares every attribute listed in these notes.
 
-Constructs the format cannot represent in full (header or cookie parameters, a
+Constructs the format cannot represent in full (cookie parameters, a
 oneOf, anyOf or multi-part allOf whose alternatives are recorded but not merged,
 an unresolvable $ref, a request body that is not an object) are not silently
 dropped: build_index_with_warnings returns them and the CLI prints them to
@@ -746,17 +755,21 @@ def _operation_entry(
     where = f"{method.upper()} {path}"
     path_params: dict[str, Any] = {}
     query_params: dict[str, Any] = {}
+    header_params: dict[str, Any] = {}
     paged = False
     rule: str | None = None
     for param in _collect_params(path_item, op, ctx, where):
         location = param["in"]
-        if location not in ("path", "query"):
+        if location not in ("path", "query", "header"):
             ctx.warn(f"{where}: {location} parameter {param['name']} is not represented in the index")
             continue
         entry = _param_entry(param.get("schema"), ctx, where)
         entry.update(_facets(param, _PARAM_VALUE_FACETS, _PARAM_FLAG_FACETS))
         if location == "path":
             path_params[param["name"]] = entry
+        elif location == "header":
+            entry["required"] = bool(param.get("required", False))
+            header_params[param["name"]] = entry
         else:
             entry["required"] = bool(param.get("required", False))
             query_params[param["name"]] = entry
@@ -778,6 +791,8 @@ def _operation_entry(
         "response": _response_entry(op, ctx, where),
         "status_codes": _status_codes(op),
     }
+    if header_params:
+        op_entry["header_params"] = header_params
     if op.get("deprecated") is True:
         op_entry["deprecated"] = True
     if "security" in op:

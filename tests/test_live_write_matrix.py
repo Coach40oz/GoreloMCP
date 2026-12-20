@@ -286,6 +286,8 @@ class FakeGorelo:
         self.task_comments: dict[str, dict] = {}
         self.attachments: list[dict] = []
         self.invoices: dict[str, dict] = {}
+        self.used_numbers: set[str] = set()  # every invoice number ever stored, folded: a custom number must be unused among ALL invoices
+        self.idempotent: dict[str, tuple[str, dict]] = {}  # Idempotency-Key -> (the body it was first used with, the first answer)
         self.documents: dict[str, dict] = {}
         self.exports: list[str] = []  # the invoice of every PDF export event
         self.emailed: list = []  # every RecipientEmails entry a create body carried (the matrix sends none)
@@ -425,6 +427,7 @@ class FakeGorelo:
         r("GET", "/v1/tickets/{ticketId}/comments", self.list_comments)
         r("POST", "/v1/tickets/{ticketId}/comments", self.post_comment)
         r("GET", "/v1/tickets/{ticketId}/comments/{commentId}", self.get_comment)
+        r("PATCH", "/v1/tickets/{ticketId}/comments/{commentId}", self.patch_comment)
         r("DELETE", "/v1/tickets/{ticketId}/comments/{commentId}", self.delete_comment)
         r("POST", "/v1/attachments", self.post_attachment)
         r("GET", "/v1/documents", self.doc_scoped(self.list_documents))
@@ -448,13 +451,14 @@ class FakeGorelo:
         r("DELETE", "/v1/time-entries/{timeEntryId}", self.delete_entry)
         r("GET", "/v1/taxes", lambda q: envelope([dict(row) if isinstance(row, dict) else row for row in self.taxes]))
         r("GET", "/v1/items", self.list_items)
-        r("POST", "/v1/items", lambda q: self.post_thing(q, self.items, "Item"))
+        r("POST", "/v1/items", self.post_item)
         r("GET", "/v1/items/{itemId}", lambda q: self.get_thing(q, self.items, "item"))
         r("PATCH", "/v1/items/{itemId}", lambda q: self.patch_thing(q, self.items, "item"))
         r("DELETE", "/v1/items/{itemId}", lambda q: self.delete_thing(q, self.items, "item"))
         r("GET", "/v1/invoices", self.list_invoices)
         r("POST", "/v1/invoices", self.post_invoice)
         r("GET", "/v1/invoices/{invoiceId}", self.get_invoice)
+        r("PATCH", "/v1/invoices/{invoiceId}", self.patch_invoice)
         r("GET", "/v1/invoices/{invoiceId}/pdf", self.get_invoice_pdf)
         r("DELETE", "/v1/invoices/{invoiceId}", self.delete_invoice)
         r("POST", "/v1/uptime", self.post_uptime)
@@ -587,10 +591,31 @@ class FakeGorelo:
         self.ticket_hooks.append(hook)
 
     def post_ticket(self, q):
+        """POST /v1/tickets. With an Idempotency-Key header (the tool always sends one: a fresh uuid4, or the caller's key) the same key
+        and the same body answer the FIRST answer again with the response header Idempotent-Replayed: true and create nothing; the same
+        key with another body is a 400, code 070101, PropertyName Idempotency-Key (both measured 2026-12-15, contract 732a9fee8c84). A
+        request with no header behaves as before."""
+        key = q.headers.get("Idempotency-Key")
+        fingerprint = json.dumps(q.json, sort_keys=True)
+        if key is not None and key in self.idempotent:
+            first_body, first_answer = self.idempotent[key]
+            if first_body != fingerprint:
+                return error_envelope(
+                    400,
+                    [(
+                        "070101",
+                        "This Idempotency-Key was already used with a different request body. Use a new key for a different request.",
+                        "Idempotency-Key",
+                    )],
+                )
+            return httpx.Response(200, json=first_answer, headers={"Idempotent-Replayed": "true"})
         ticket = self.add_ticket(q.json)
         for hook in self.ticket_hooks:
             hook(ticket)
-        return envelope({"Id": ticket["Id"]})
+        answer = envelope({"Id": ticket["Id"]})
+        if key is not None:
+            self.idempotent[key] = (fingerprint, answer)
+        return answer
 
     def get_ticket(self, q):
         ticket = self.live_ticket(q)
@@ -601,8 +626,14 @@ class FakeGorelo:
         if ticket is None:
             return self.missing("ticket")
         body = q.json
-        if not body:
+        # SendEmail is read only when the status changes: it is no update on its own (a PATCH with SendEmail and nothing else is a 400,
+        # measured 2026-12-15) and it is not stored
+        if not {key: value for key, value in (body or {}).items() if key != "SendEmail"}:
             return error_envelope(400, [("070101", "The request must contain at least one field to update.")])
+        # measured 2026-12-15: a ticket that has left New cannot be moved back to it (400, code 070101, PropertyName StatusId)
+        asked = body.get("StatusId")
+        if asked is not None and self.status_names.get(asked) == "New" and ticket["Status"]["Id"] != asked:
+            return error_envelope(400, [("070101", "A ticket that has left New cannot be moved back to New.", "StatusId")])
         # live, 2026-10-02: one technician cannot be lead (or assisting) and watcher of a ticket at once
         lead = body["LeadAssigneeId"] if body.get("LeadAssigneeId") is not None else ticket["LeadAssigneeId"]
         assisting = body["AssistingAssigneeIds"] if body.get("AssistingAssigneeIds") is not None else ticket["AssistingAssigneeIds"]
@@ -610,7 +641,7 @@ class FakeGorelo:
         if {lead, *assisting} & set(watchers):
             return error_envelope(400, [("070101", "Technician already exists", "WatcherIds")])
         for key, value in body.items():
-            if value is None:
+            if value is None or key == "SendEmail":
                 continue
             if key == "StatusId":
                 ticket["Status"] = {"Id": value, "Name": self.status_names.get(value)}
@@ -663,10 +694,42 @@ class FakeGorelo:
             "ConversationType": {"Id": kind, "Name": names[kind]},
             "ConversationId": q.json.get("ConversationId"),
             "Attachments": [{"Name": a["Name"], "Url": a["Url"]} for a in q.json.get("Attachments", [])],
-            "EmailInfo": {"Status": {"Id": 1, "Name": "Sent"}, "ErrorDetail": None} if kind != 2 else {"Status": {"Id": 0, "Name": "None"}, "ErrorDetail": None},
+            "EmailInfo": self.email_info(kind, q.json.get("SendEmail")),
             "CreatedOn": now_text(),
+            "UpdatedOn": None,  # null until the first edit (measured 2026-12-15)
         }
         return envelope({"Id": ident})
+
+    @staticmethod
+    def email_info(kind: int, send_email) -> dict | None:
+        """The EmailInfo of a stored comment. Measured 2026-12-15: a private note reads None (null), and a public comment posted with
+        SendEmail false reads an object with a null status ({Status: null, ErrorDetail: null}). What a public comment that IS emailed
+        reads was not measured: the Sent value below is this fake's own assumption."""
+        if kind == 2:
+            return None
+        if send_email is False:
+            return {"Status": None, "ErrorDetail": None}
+        return {"Status": {"Id": 1, "Name": "Sent"}, "ErrorDetail": None}  # the fake's own assumption, not measured
+
+    def patch_comment(self, q):
+        """PATCH /v1/tickets/{ticketId}/comments/{commentId}: only a private note can be edited, and the answer is {Id} alone (measured
+        2026-12-15). Measured 2026-12-15 for a PUBLIC comment only: HTTP 409, code 070206, the comment stays as it was. A side-conversation
+        or approval comment is a 409 by the published text; its code is not published and was not measured, so this fake gives it the same
+        answer as its own simplification. The edit stamps UpdatedOn."""
+        comment = self.comments.get(self.part(q, 3), {}).get(self.part(q, 5))
+        if comment is None:
+            return self.missing("comment")
+        if comment["ConversationType"]["Id"] != 2:
+            return error_envelope(
+                409,
+                [("070206", f"Comment {comment['Id']} is not a private note and cannot be edited. Only private comments can be edited.")],
+            )
+        body = q.json or {}
+        if "Body" in body:
+            comment["BodyHtml"] = body["Body"]
+            comment["BodyText"] = body["Body"]
+        comment["UpdatedOn"] = now_text()
+        return envelope({"Id": comment["Id"]})
 
     def get_comment(self, q):
         comment = self.comments.get(self.part(q, 3), {}).get(self.part(q, 5))
@@ -829,13 +892,20 @@ class FakeGorelo:
                 }
             )
         status = body.get("StatusId", 1)
-        number = next(self._invoice_numbers)
+        custom = body.get("DisplayNumber")
+        if custom is not None and custom.casefold() in self.used_numbers:
+            return self.number_taken()
+        # a custom number moves no automatic one (published text of the current spec; DisplayNumber arrived with contract
+        # 359395fc669e): only an invoice without one takes the next Number
+        number = None if custom is not None else next(self._invoice_numbers)
+        shown = custom if custom is not None else f"INV-{number}"
+        self.used_numbers.add(shown.casefold())
         ident = invoice_guid(next(self._invoice_ids))
         total = sum(row["Amount"] for row in stored)
         if status == 5 and total == 0:  # the spec: an Approved invoice whose total is exactly 0 is created as Paid
             status = 3
         self.invoices[ident] = {
-            "Id": ident, "ClientId": body["ClientId"], "Number": number, "DisplayNumber": f"INV-{number}",
+            "Id": ident, "ClientId": body["ClientId"], "Number": number, "DisplayNumber": shown,
             "Reference": body.get("Reference"),
             "Status": {"Id": status, "Name": {1: "Draft", 3: "Paid", 4: "Void", 5: "Approved"}.get(status, "Other")},
             # live, 2026-10-02: the dates come back as plain calendar dates
@@ -849,6 +919,43 @@ class FakeGorelo:
         for hook in self.invoice_hooks:
             hook(self.invoices[ident])
         return envelope({"Id": ident})
+
+    @staticmethod
+    def number_taken() -> dict:
+        """A custom invoice number that any invoice of the account used before, deleted ones too, is refused (published text of
+        the current spec; DisplayNumber arrived with contract 359395fc669e). The status and the code are this fake's own: nothing
+        published or measured says what Gorelo answers."""
+        return error_envelope(409, [("070901", "This invoice number is already used by another invoice.", "DisplayNumber")])
+
+    def rename_invoice(self, invoice: dict, value) -> dict | None:
+        """A new DisplayNumber for a Draft: refused (an error answer) when another invoice ever used it, else stored as given. The
+        invoice then has no Number, as the update_invoice text says; the old number stays taken for good."""
+        if value.casefold() in self.used_numbers and value.casefold() != invoice["DisplayNumber"].casefold():
+            return self.number_taken()
+        invoice["DisplayNumber"] = value
+        invoice["Number"] = None
+        self.used_numbers.add(value.casefold())
+        return None
+
+    def patch_invoice(self, q):
+        """PATCH /v1/invoices/{invoiceId} on a Draft or Submitted invoice: the header fields of the invoices area (DisplayNumber, the
+        dates, Reference). Fake150 replaces it with one that also serves the lines and the approval."""
+        invoice = self.live_invoice(q)
+        if invoice is None:
+            return self.missing("invoice")
+        body = q.json or {}
+        if invoice["Status"]["Id"] not in (1, 2):
+            return error_envelope(409, [("070901", "Only a Draft or Submitted invoice can change.")])
+        if body.get("DisplayNumber") is not None:
+            refused = self.rename_invoice(invoice, body["DisplayNumber"])
+            if refused is not None:
+                return refused
+        for key in ("InvoiceDate", "DueDate"):
+            if body.get(key) is not None:
+                invoice[key] = body[key][:10]
+        if "Reference" in body:
+            invoice["Reference"] = body["Reference"]
+        return envelope(self.served(invoice))
 
     def live_invoice(self, request):
         ident = self.part(request, 3)
@@ -888,7 +995,7 @@ class FakeGorelo:
             rows = [
                 row for row in rows
                 if folded in (row["Reference"] or "").casefold() or folded in row["DisplayNumber"].casefold()
-                or folded in str(row["Number"])
+                or folded in str(row["Number"] or "")
             ]
         return self.paged([{k: v for k, v in self.served(row).items() if k not in ("LineItems", "Attachments")} for row in rows], q)
 
@@ -923,6 +1030,23 @@ class FakeGorelo:
         return error_envelope(409, [("070901", "Only a Draft can be deleted and only an Approved invoice can be voided.")])
 
     # items, uptime, projects
+
+    def post_item(self, q):
+        """POST /v1/items: the Sku is stored as given, a new item has no Number (published, contract 359395fc669e: the old Number is
+        no longer writable), the TypeId says product (1) or bundle (2) and a bundle keeps its SubItems. Gorelo may refuse to delete an
+        item that is a sub-item of a live bundle, but nothing published or measured says with what status or code, so this fake does
+        NOT model it (no invented status): the matrix deletes the bundle first and the cleanup deletes in reverse creation order, and
+        the tests pin that by the order of the DELETE requests."""
+        answer = self.post_thing(q, self.items, "Item")
+        item, body = self.items[answer["Data"]["Id"]], q.json
+        item["Sku"], item["Number"] = body.get("Sku"), None
+        item["Type"] = {"Id": body.get("TypeId"), "Name": {1: "Product", 2: "Bundle"}.get(body.get("TypeId"), "Product")}
+        item["SubItems"] = [
+            {"ItemId": row["ItemId"], "Name": (self.items.get(row["ItemId"]) or {}).get("Name"), "Quantity": row["Quantity"],
+             "UnitCost": None, "UnitPrice": None}
+            for row in body.get("SubItems") or []
+        ]
+        return answer
 
     def post_thing(self, q, store: dict, kind: str):
         ident = self.guid()
@@ -1399,11 +1523,20 @@ GOLDEN = {
         "PATCH /v1/tickets/{ticketId}",
         "GET /v1/tickets/{ticketId}",
         "GET /v1/tickets",
+        "POST /v1/tickets",  # the retry ticket (idempotency_key)
+        "GET /v1/tickets/{ticketId}",
+        "POST /v1/tickets",  # the same call again: Gorelo answers the first ticket, nothing is created
+        "GET /v1/tickets/{ticketId}",
+        "GET /v1/tickets",  # search_tickets by the label: exactly one
+        "POST /v1/tickets",  # the same key with another title: a 400
+        "GET /v1/tickets",  # search_tickets again: still one
     ],
     "comments": [
         "POST /v1/tickets/{ticketId}/comments",
         "GET /v1/tickets/{ticketId}/comments/{commentId}",
         "GET /v1/tickets/{ticketId}/comments",
+        "GET /v1/tickets/{ticketId}/comments/{commentId}",
+        "PATCH /v1/tickets/{ticketId}/comments/{commentId}",  # update_ticket_comment
         "GET /v1/tickets/{ticketId}/comments/{commentId}",
         "DELETE /v1/tickets/{ticketId}/comments/{commentId}",
         "POST /v1/attachments",
@@ -1415,7 +1548,12 @@ GOLDEN = {
         "GET /v1/tickets/{ticketId}",
         "POST /v1/tickets/{ticketId}/comments",
         "GET /v1/tickets/{ticketId}/comments/{commentId}",
+        "PATCH /v1/tickets/{ticketId}/comments/{commentId}",  # the edit of the PUBLIC comment: a 409, no read-back
+        "POST /v1/tickets/{ticketId}/comments",  # the second public comment, send_email=false
+        "GET /v1/tickets/{ticketId}/comments/{commentId}",
         "PATCH /v1/tickets/{ticketId}",
+        "GET /v1/tickets/{ticketId}",
+        "PATCH /v1/tickets/{ticketId}",  # the plain ticket: status_id with send_email=false
         "GET /v1/tickets/{ticketId}",
         "POST /v1/tickets/{ticketId}/conversations/side-conversation",
         "POST /v1/tickets/{ticketId}/comments",
@@ -1437,7 +1575,12 @@ GOLDEN = {
         "GET /v1/items/{itemId}",
         "PATCH /v1/items/{itemId}",
         "GET /v1/items/{itemId}",
-        "DELETE /v1/items/{itemId}",
+        "PATCH /v1/items/{itemId}",  # the sku
+        "GET /v1/items/{itemId}",
+        "POST /v1/items",  # the bundle
+        "GET /v1/items/{itemId}",
+        "DELETE /v1/items/{itemId}",  # the bundle first
+        "DELETE /v1/items/{itemId}",  # then the product
     ],
     "invoices": [
         "GET /v1/items",
@@ -1450,6 +1593,14 @@ GOLDEN = {
         "GET /v1/invoices",
         "DELETE /v1/invoices/{invoiceId}",
         "GET /v1/invoices",
+        "POST /v1/invoices",  # the second Draft: display_number <run id>-A
+        "GET /v1/invoices/{invoiceId}",
+        "GET /v1/invoices",  # list_invoices by that display number
+        "GET /v1/invoices/{invoiceId}",  # update_invoice reads the Draft first
+        "PATCH /v1/invoices/{invoiceId}",  # display_number <run id>-B
+        "GET /v1/invoices/{invoiceId}",
+        "GET /v1/invoices/{invoiceId}",  # delete_invoice by invoice_id reads the invoice first
+        "DELETE /v1/invoices/{invoiceId}",
     ],
     "uptime": [
         "GET /v1/clients/{clientId}/locations",
@@ -1479,6 +1630,7 @@ GOLDEN = {
         "DELETE /v1/projects/{projectId}",
         "DELETE /v1/tickets/{ticketId}",
         "DELETE /v1/tickets/{ticketId}/comments/{commentId}",
+        "DELETE /v1/tickets/{ticketId}",  # the retry ticket
         "DELETE /v1/tickets/{ticketId}",
         "DELETE /v1/tickets/{ticketId}",
         "DELETE /v1/contacts/{contactId}",
@@ -1630,8 +1782,9 @@ async def test_a_full_run_passes_and_leaves_nothing_behind(run, lines):
     assert fake.leftovers() == []
     assert report.refused == 0 and report.cleanup.ok and report.scopes_missing == []
     assert report.summary["leftovers"] == 0 and report.summary["unresolved_intents"] == 0
-    # 21 records: everything is cleaned but the uploaded file, which the API cannot delete (known undeletable)
-    assert report.summary["created"] == 21 and report.summary["cleaned"] == 20 and report.summary["undeletable"] == 1
+    # 25 records (the 1.7.5 steps made four: the retry ticket, the second public comment, the bundle and the second Draft): everything
+    # is cleaned but the uploaded file, which the API cannot delete (known undeletable)
+    assert report.summary["created"] == 25 and report.summary["cleaned"] == 24 and report.summary["undeletable"] == 1
     assert not fake.mock.unmatched
 
 
@@ -1716,7 +1869,9 @@ async def test_every_create_is_announced_first_and_recorded_after(run, monkeypat
             if kind:
                 creates += 1
                 assert open_intents[kind] > 0, f"{event[2]} was sent without an open intent of kind {kind}"
-    assert creates == 21 and all(count == 0 for count in open_intents.values())
+    # 25 records and two POSTs that made none (the repeat of the retry ticket and its refused twin: each had its intent, and the
+    # intent was settled as failed, never left open)
+    assert creates == 27 and all(count == 0 for count in open_intents.values())
 
 
 async def test_everything_it_creates_is_named_with_the_run_id_and_only_allowed_addresses_are_used(run):
@@ -1808,9 +1963,12 @@ async def test_the_matrix_may_only_call_its_own_tools():
     assert "list_project_types" in write_matrix.MATRIX_TOOLS  # create_project needs a project type
     assert write_matrix.ITEM_TOOLS == {"create_item", "update_item", "delete_item"}
     assert write_matrix.INVOICE_TOOLS == {
-        "list_items", "list_invoices", "get_invoice", "create_invoice", "export_invoice_pdf", "delete_invoice",
-    }
+        "list_items", "list_invoices", "get_invoice", "create_invoice", "update_invoice", "export_invoice_pdf", "delete_invoice",
+    }  # update_invoice renames the second Draft of the invoices area (1.7.5)
     assert write_matrix.INVOICE_TOOLS <= write_matrix.MATRIX_TOOLS
+    assert "update_ticket_comment" in write_matrix.MATRIX_TOOLS  # the private comment edit (comments) and the refused public one (email)
+    assert "update_ticket_comment" not in write_matrix.ITEM_TOOLS | write_matrix.INVOICE_TOOLS  # always on, like the other comment tools
+    assert write_matrix.INVOICES_GUARD_AREAS == ("invoice_update",)  # the one guard area a plain --with-invoices run opens
     assert write_matrix.tools_for(True, True) == write_matrix.MATRIX_TOOLS
     assert write_matrix.tools_for(False) == write_matrix.MATRIX_TOOLS - write_matrix.ITEM_TOOLS - write_matrix.INVOICE_TOOLS
     assert write_matrix.tools_for(True) == write_matrix.MATRIX_TOOLS - write_matrix.INVOICE_TOOLS  # items alone
@@ -2094,8 +2252,9 @@ async def test_the_summary_names_every_area_the_notes_the_counts_and_the_scopes(
     assert re.search(rf"^invoices\s+skipped\s+0\s+{re.escape(write_matrix.INVOICES_SKIP_REASON)}$", text, re.MULTILINE)
     assert "area projects: skipped, 2 requests (scope missing: Project)" in lines  # progress, while the run goes on
     assert lines.index("area clients: pass, 4 requests") < lines.index("area contacts: pass, 4 requests")
-    # 15 records (no items, no project): all cleaned but the uploaded file, which is known undeletable and not a leftover
-    assert "records: 15 created, 14 cleaned, 0 left over, 1 known undeletable, 0 announced without an id" in text
+    # 17 records (no items, no project; the retry ticket and the second public comment are the 1.7.5 ones): all cleaned but the
+    # uploaded file, which is known undeletable and not a leftover
+    assert "records: 17 created, 16 cleaned, 0 left over, 1 known undeletable, 0 announced without an id" in text
     assert (
         f"known undeletable: attachment {RUN}-attachment.txt: soft-deleted with its ticket; "
         "the file itself cannot be deleted through the API"
@@ -2249,8 +2408,8 @@ async def test_tickets_create_bodies_resolve_names_and_the_backdated_ticket_is_c
     fake = FakeGorelo()
     report = await run(fake, areas=["tickets"])
     assert report.ok
-    plain, old = (r.json for r in fake.mock.requests if r.method == "POST")
-    for body in (plain, old):
+    plain, old, retry, repeat, clash = (r.json for r in fake.mock.requests if r.method == "POST")  # the last three: the retry ticket
+    for body in (plain, old, retry):
         assert body["ClientId"] == TEST_CLIENT and body["TypeId"] == 7101 and body["GroupId"] == 7201
         assert body["SourceId"] == 6 and body["PriorityId"] == 3 and body["SendTicketCreatedEmail"] is False
         assert "ContactId" not in body
@@ -2259,6 +2418,9 @@ async def test_tickets_create_bodies_resolve_names_and_the_backdated_ticket_is_c
     created, closed = (datetime.fromisoformat(old[key].replace("Z", "+00:00")) for key in ("CreatedOn", "ClosedOn"))
     now = datetime.now(timezone.utc)
     assert created < closed < now and (now - created).days >= 2
+    # the retry ticket: the same body twice, then the same body with another title (tests/test_live_areas_175.py has the rest)
+    assert retry == repeat and retry["Title"] == f"{RUN} retry ticket" and retry["StatusId"] == 1
+    assert clash == {**retry, "Title": f"{RUN} retry ticket with another title"}
 
 
 async def test_tickets_the_watcher_is_set_then_cleared_with_clear_fields_and_only_then_the_lead_is_set(run):
@@ -2376,7 +2538,10 @@ async def test_tickets_search_falls_back_to_the_run_id_when_a_big_client_truncat
     report = await run(fake, areas=["tickets"])
     assert report.ok, results(report)["tickets"].detail
     searches = [r for r in fake.mock.requests if r.method == "GET" and r.path == "/v1/tickets" and "ClientIds" in r.query]
-    assert searches[-1].query["Query"] == RUN and searches[0].query["ClientIds"] == "9501"
+    queries = [r.query.get("Query") for r in searches]
+    assert queries[0] is None and searches[0].query["ClientIds"] == "9501"  # the scan of the whole client, page after page
+    # then the run id as a query (the fallback), then the two searches of the retry ticket, each by its label (one ticket: no fallback)
+    assert queries[-3:] == [RUN, f"{RUN} retry ticket", f"{RUN} retry ticket"]
     assert any("run id was added as a query" in note for note in results(report)["tickets"].notes)
 
 
@@ -2429,9 +2594,9 @@ async def test_email_runs_on_second_with_the_operator_contact_only(run):
     create = next(r.json for r in fake.mock.requests if r.method == "POST" and r.path == "/v1/tickets")
     assert create["SendTicketCreatedEmail"] is True and create["ContactId"] == OPERATOR_CONTACT and create["ClientId"] == SECOND
     comments = list(fake.comments[ticket["Id"]].values())
-    assert [c["ConversationType"]["Id"] for c in comments] == [1, 3, 4]
-    assert comments[1]["ConversationId"] == "700"  # the tool sends conversation ids as text
-    assert comments[2]["ConversationId"] in fake.approvals
+    assert [c["ConversationType"]["Id"] for c in comments] == [1, 1, 3, 4]  # public, public without email, side conversation, approval
+    assert comments[2]["ConversationId"] == "700"  # the tool sends conversation ids as text
+    assert comments[3]["ConversationId"] in fake.approvals
     side = next(r.json for r in fake.mock.requests if r.path.endswith("/side-conversation"))
     assert side == {"Name": f"{RUN} side conversation", "Email": OPERATOR_EMAIL}
     approval = next(r.json for r in fake.mock.requests if r.path.endswith("/approval"))
@@ -2448,7 +2613,7 @@ async def test_email_an_approver_gorelo_rejects_is_a_recorded_skip_not_a_failure
     assert any("carry a contact tag marked as approver" in note for note in results(report)["email"].notes)
     assert not any(r.path.endswith("/approval") and r.method == "GET" for r in fake.mock.requests)
     ticket = next(t["Id"] for t in fake.tickets.values() if t["Title"] == f"{RUN} email ticket")
-    assert [c["ConversationType"]["Id"] for c in fake.comments[ticket].values()] == [1, 3]  # no approval comment
+    assert [c["ConversationType"]["Id"] for c in fake.comments[ticket].values()] == [1, 1, 3]  # no approval comment
     assert report.summary["unresolved_intents"] == 0
 
 
@@ -2468,6 +2633,8 @@ LOOKUPS = [
     "GET /v1/tickets/priorities",  # network reads since 1.5.0 (they were local tables before)
 ]
 CREATE_AND_READ_BACK = ["POST /v1/tickets", "GET /v1/tickets/{ticketId}"]
+# the email area of an --only email run: the plain ticket (no tickets area ran) is made right before the status change with send_email=false
+EMAIL_ALONE = [*GOLDEN["email"][:9], *CREATE_AND_READ_BACK, *GOLDEN["email"][9:]]
 
 
 def stored(client: int, **changes):
@@ -2583,7 +2750,7 @@ async def test_email_a_stored_cc_of_the_operator_contact_alone_is_fine_and_goes_
     fake.on_ticket_created(stored(SECOND, CcContactIds=[OPERATOR_CONTACT]))
     report = await run(fake, areas=["email"])
     assert report.ok, results(report)["email"].detail
-    (email,) = run_tickets(Manifest.load(report.manifest_path)).values()
+    email = run_tickets(Manifest.load(report.manifest_path))[f"{RUN} email ticket"]  # (the plain ticket of the run is the other one)
     assert email.details == {"client_id": SECOND, "contact_id": OPERATOR_CONTACT, "cc_contact_ids": [OPERATOR_CONTACT]}
 
 
@@ -2641,13 +2808,14 @@ async def test_the_stored_audience_is_written_to_the_manifest_right_after_each_r
     report = await run(fake, areas=["tickets", "email"])
     assert report.ok
     updates = [i for i, event in enumerate(fake.events) if event[0] == "details"]
-    assert len(updates) == 3  # the plain, the backdated and the email ticket
-    for index, wanted in zip(updates, [None, None, OPERATOR_CONTACT]):
+    assert len(updates) == 4  # the plain, the backdated, the retry and the email ticket
+    for index, wanted in zip(updates, [None, None, None, OPERATOR_CONTACT]):
         before = fake.events[index - 1]
         assert before[:2] == ("request", "GET") and before[2].startswith("/v1/tickets/")  # the create's read-back
         assert fake.events[index][1:] == ("ticket", {"contact_id": wanted, "cc_contact_ids": []})
     notes = [note for result in report.results for note in result.notes]
     assert "plain ticket: stored audience verified (ContactId None, CcContactIds [])" in notes
+    assert "retry ticket: stored audience verified (ContactId None, CcContactIds [])" in notes
     assert f"email ticket: stored audience verified (ContactId {OPERATOR_CONTACT}, CcContactIds [])" in notes
 
 
@@ -2688,12 +2856,12 @@ async def test_email_an_approval_stored_with_other_approvers_gets_no_comment_and
     notes = results(report)["email"].notes
     assert any(f"approval comment: skipped: {why}" in note and "nobody was emailed" in note for note in notes)
     # the approval's read-back is the last request of the area: no approval comment follows it
-    assert area_ops(fake, report)["email"] == LOOKUPS + GOLDEN["email"][:-2]
+    assert area_ops(fake, report)["email"] == LOOKUPS + EMAIL_ALONE[:-2]
     assert area_ops(fake, report)["email"][-1] == "GET /v1/tickets/{ticketId}/approvals/{approvalId}"
     ticket = next(t["Id"] for t in fake.tickets.values() if t["Title"] == f"{RUN} email ticket")
-    assert [c["ConversationType"]["Id"] for c in fake.comments[ticket].values()] == [1, 3]
+    assert [c["ConversationType"]["Id"] for c in fake.comments[ticket].values()] == [1, 1, 3]
     manifest = Manifest.load(report.manifest_path)
-    assert [r.details["private"] for r in manifest.all_created() if r.kind == "comment"] == [False, False]
+    assert [r.details["private"] for r in manifest.all_created() if r.kind == "comment"] == [False, False, False]
     assert report.summary["unresolved_intents"] == 0 and fake.leftovers() == []
 
 
@@ -2731,7 +2899,7 @@ async def test_email_an_approval_read_back_that_failed_fails_the_area_and_posts_
     fake.fail("GET /v1/tickets/{ticketId}/approvals/{approvalId}", error_envelope(500, [("070500", "boom")]))
     report = await run(fake, areas=["email"])
     assert results(report)["email"].status == "FAIL" and "reading it back failed" in results(report)["email"].detail
-    assert area_ops(fake, report)["email"] == LOOKUPS + GOLDEN["email"][:-2]
+    assert area_ops(fake, report)["email"] == LOOKUPS + EMAIL_ALONE[:-2]
     assert not any(r.method == "POST" and r.json and r.json.get("ConversationTypeId") == 4 for r in fake.mock.requests)
 
 
@@ -2740,7 +2908,7 @@ async def test_email_the_conversations_are_recorded_so_the_guard_lets_only_their
     report = await run(fake, areas=["email"])
     assert report.ok
     manifest = Manifest.load(report.manifest_path)
-    (email,) = run_tickets(manifest).values()
+    email = run_tickets(manifest)[f"{RUN} email ticket"]
     (side,) = (r for r in manifest.all_created() if r.kind == "side_conversation")
     (approval,) = (r for r in manifest.all_created() if r.kind == "approval")
     assert side.details == approval.details == {"ticket_id": email.id}
@@ -2914,10 +3082,12 @@ async def test_items_with_the_flag_a_product_scoped_to_test_client_is_created_up
     fake = FakeGorelo()
     report = await run(fake, areas=["items"], with_items=True)
     assert report.ok
-    post = next(r.json for r in fake.mock.requests if r.method == "POST")
-    assert post["TypeId"] == 1 and post["ClientId"] == TEST_CLIENT and post["Name"] == f"{RUN} item"
-    assert [r.method for r in fake.mock.requests if r.method != "GET"] == ["POST", "PATCH", "DELETE"]
-    assert report.summary["cleaned"] == 1 and fake.leftovers() == []
+    post, bundle = (r.json for r in fake.mock.requests if r.method == "POST")  # the product, then the bundle that holds it
+    assert post["TypeId"] == 1 and post["ClientId"] == TEST_CLIENT and post["Name"] == f"{RUN} item" and post["Sku"] == f"{RUN}-P"
+    assert bundle["TypeId"] == 2 and bundle["ClientId"] == TEST_CLIENT and bundle["Sku"] == f"{RUN}-B"
+    # product, update, the new sku, the bundle, then the bundle is deleted BEFORE the product it holds
+    assert [r.method for r in fake.mock.requests if r.method != "GET"] == ["POST", "PATCH", "PATCH", "POST", "DELETE", "DELETE"]
+    assert report.summary["cleaned"] == 2 and fake.leftovers() == []
 
 
 async def test_items_are_skipped_by_default_with_the_reason_and_nothing_is_sent_for_them(run, lines):
@@ -2926,7 +3096,7 @@ async def test_items_are_skipped_by_default_with_the_reason_and_nothing_is_sent_
     result = results(report)["items"]
     assert result.status == "skipped" and result.requests == 0
     # the spec does not say that items sync to the accounting system, so the reason does not claim it
-    assert result.detail == "not live-tested by default: creates and deletes a catalog product on the test client"
+    assert result.detail == "not live-tested by default: creates and deletes a catalog product and a bundle that holds it on the test client"
     assert result.detail == write_matrix.ITEMS_SKIP_REASON and "sync" not in result.detail
     assert fake.mock.requests == [] and fake.items == {}  # not even a lookup
     assert report.ok and report.exit_code == 0 and report.summary["created"] == 0
@@ -2961,7 +3131,7 @@ async def test_a_default_full_run_skips_only_the_items_custom_assets_custom_prop
         **{key: [] for key in NEW_AREAS},
     }
     assert not any(r.method == "PATCH" and r.path == f"/v1/clients/{TEST_CLIENT}" for r in fake.mock.requests)  # never written
-    assert report.summary["created"] == 19  # the 21 records of a run with both flags, less the product and the invoice
+    assert report.summary["created"] == 21  # the 25 records of a run with both flags, less the product, the bundle and the two Drafts
 
 
 @pytest.mark.parametrize(
@@ -3003,23 +3173,42 @@ INVOICE_CREATE_BODY = {
 }
 
 
+CUSTOM_LABEL = f"{RUN} custom number invoice"  # the second Draft of the invoices area (it takes a custom number)
+
+
 def the_invoice(fake: FakeGorelo) -> dict:
-    (invoice,) = fake.invoices.values()
+    """The invoice of the run: the only one, or (when the invoices area went on to its second Draft) the first Draft, the one of LABEL."""
+    rows = list(fake.invoices.values())
+    if len(rows) > 1:
+        rows = [row for row in rows if row["Reference"] == LABEL]
+    (invoice,) = rows
     return invoice
 
 
 def invoice_record_of(report) -> object:
-    (record,) = [r for r in Manifest.load(report.manifest_path).all_created() if r.kind == "invoice"]
+    records = [r for r in Manifest.load(report.manifest_path).all_created() if r.kind == "invoice"]
+    if len(records) > 1:
+        records = [r for r in records if r.label == LABEL]
+    (record,) = records
     return record
+
+
+def custom_invoice(fake: FakeGorelo) -> dict:
+    """The second Draft of the invoices area, the one that takes a custom number."""
+    (invoice,) = (row for row in fake.invoices.values() if row["Reference"] == CUSTOM_LABEL)
+    return invoice
 
 
 async def test_invoices_with_the_flag_a_draft_is_created_read_listed_exported_and_deleted(run):
     fake = FakeGorelo()
     report = await run(fake, areas=["invoices"], with_invoices=True, clock=lambda: CLOCK)
     assert report.ok, results(report)["invoices"].detail
-    assert area_ops(fake, report)["invoices"] == GOLDEN["invoices"] and results(report)["invoices"].requests == 10
+    assert area_ops(fake, report)["invoices"] == GOLDEN["invoices"] and results(report)["invoices"].requests == 18
     invoice = the_invoice(fake)
-    items, post, readback, got, listing, pdf, again, lookup, delete, after = fake.mock.requests
+    (
+        items, post, readback, got, listing, pdf, again, lookup, delete, after,
+        post2, readback2, listing2, open2, patch2, reread2, open3, delete2,
+    ) = fake.mock.requests
     # the item: the first active product of nobody or of the test client (the one before it belongs to Second)
     assert items.query["TypeIds"] == "1" and items.query["StatusIds"] == "1" and items.query["PageSize"] == "50"
     # exactly the request the guard test pins: a Draft for the test client, one line, no recipient, the UTC date and 14 days later
@@ -3035,7 +3224,23 @@ async def test_invoices_with_the_flag_a_draft_is_created_read_listed_exported_an
     assert (record.id, record.label) == (invoice["Id"], LABEL)
     assert record.details == {"status_id": 1, "number": 1042, "display_number": "INV-1042"}
     assert record.cleaned and record.outcome == "deleted by the write matrix (delete_invoice, Draft)"
-    assert report.summary == {"created": 1, "cleaned": 1, "leftovers": 0, "undeletable": 0, "unresolved_intents": 0}
+    # the second Draft: a custom display number (it moves no automatic number), listed by it, renamed, deleted by its Id
+    second = custom_invoice(fake)
+    assert post2.json == {
+        **INVOICE_CREATE_BODY, "Reference": CUSTOM_LABEL, "DisplayNumber": f"{RUN}-A",
+        "LineItems": [{"ItemId": GLOBAL_PRODUCT, "Quantity": 1, "Description": CUSTOM_LABEL, "UnitPrice": 1.0}],
+    }
+    assert listing2.query["ClientIds"] == "9501" and listing2.query["Query"] == f"{RUN}-A"
+    assert readback2.path == open2.path == reread2.path == open3.path == delete2.path == f"/v1/invoices/{second['Id']}"
+    assert patch2.json == {"DisplayNumber": f"{RUN}-B"} and patch2.path == f"/v1/invoices/{second['Id']}"
+    assert not any(r.method == "GET" and r.query.get("Number") for r in (open3, delete2))  # by its Id: no lookup by Number
+    assert ("invoice", second["Id"]) in fake.deleted and second["DisplayNumber"] == f"{RUN}-B" and second["Number"] is None
+    assert {f"{RUN}-A".casefold(), f"{RUN}-B".casefold(), "inv-1042"} == fake.used_numbers  # both custom numbers stay taken for good
+    assert next(fake._invoice_numbers) == 1043  # the custom number moved no automatic one
+    second_record = next(r for r in Manifest.load(report.manifest_path).all_created() if r.label == CUSTOM_LABEL)
+    assert second_record.details == {"status_id": 1, "number": None, "display_number": f"{RUN}-B"}  # the rename is recorded
+    assert second_record.cleaned and second_record.outcome == "deleted by the write matrix (delete_invoice by invoice_id, Draft)"
+    assert report.summary == {"created": 2, "cleaned": 2, "leftovers": 0, "undeletable": 0, "unresolved_intents": 0}
     notes = results(report)["invoices"].notes
     assert "invoice number consumed: Number 1042, DisplayNumber 'INV-1042' (a Draft uses up one invoice number)" in notes
     assert (
@@ -3043,6 +3248,8 @@ async def test_invoices_with_the_flag_a_draft_is_created_read_listed_exported_an
         "which is deleted next"
     ) in notes
     assert invoice["Status"] == {"Id": 1, "Name": "Draft"} and ("invoice", invoice["Id"]) in fake.deleted
+    assert any(note.startswith(f"custom invoice number: DisplayNumber '{RUN}-A', Number None (published: a custom number has no Number") for note in notes)
+    assert f"update_invoice renamed the Draft: DisplayNumber '{RUN}-A' to '{RUN}-B', read back; both numbers stay taken for good" in notes
 
 
 async def test_invoices_are_skipped_by_default_with_the_reason_and_nothing_is_sent_for_them(run, lines):
@@ -3051,7 +3258,8 @@ async def test_invoices_are_skipped_by_default_with_the_reason_and_nothing_is_se
     result = results(report)["invoices"]
     assert result.status == "skipped" and result.requests == 0
     assert result.detail == (
-        "not live-tested by default: creates and deletes a Draft invoice on the test client, which uses up one invoice number"
+        "not live-tested by default: creates and deletes two Draft invoices on the test client; the first uses up one invoice number, "
+        "the second takes a custom number that stays taken and moves no automatic one"
     )
     assert result.detail == write_matrix.INVOICES_SKIP_REASON
     assert fake.mock.requests == [] and fake.invoices == {} and fake.exports == []  # not even a catalog lookup
@@ -3410,7 +3618,8 @@ async def test_invoices_a_list_that_still_shows_the_deleted_invoice_for_a_moment
     report = await run(fake, areas=["invoices"], with_invoices=True)
     found = results(report)["invoices"]
     assert found.status == "pass" and report.ok, found.detail
-    assert area_ops(fake, report)["invoices"] == [*GOLDEN["invoices"], "GET /v1/invoices"]
+    # the stale list is the last of the first Draft: one more list right after it, then the second Draft as usual
+    assert area_ops(fake, report)["invoices"] == [*GOLDEN["invoices"][:10], "GET /v1/invoices", *GOLDEN["invoices"][10:]]
     assert "list_invoices no longer listed the invoice on attempt 2" in found.notes
     assert invoice_record_of(report).outcome == "deleted by the write matrix (delete_invoice, Draft)"
 
@@ -3423,7 +3632,7 @@ async def test_invoices_a_lookup_by_number_that_lags_is_asked_again_before_anyth
     assert found.status == "pass" and report.ok, found.detail
     ops = area_ops(fake, report)["invoices"]
     assert ops == [*GOLDEN["invoices"][:7], "GET /v1/invoices", *GOLDEN["invoices"][7:]]  # a second lookup, then the DELETE
-    assert ops.count("DELETE /v1/invoices/{invoiceId}") == 1
+    assert ops.count("DELETE /v1/invoices/{invoiceId}") == 2  # the first Draft after its second lookup, the second Draft by its Id
     assert "delete_invoice found the invoice by its Number on attempt 2" in found.notes
 
 
@@ -3578,17 +3787,20 @@ async def test_invoices_only_the_runs_own_invoice_is_ever_written_exported_or_de
     fake = FakeGorelo()
     report = await run(fake, areas=["invoices"], with_invoices=True)
     assert report.ok
-    (ident,) = fake.invoices
+    first, second = the_invoice(fake)["Id"], custom_invoice(fake)["Id"]  # the Draft with an automatic number and the one with a custom number
     for request in fake.mock.requests:
         if request.method == "POST":
             assert request.path == "/v1/invoices" and request.json["ClientId"] == TEST_CLIENT and request.json["StatusId"] == 1
             assert not request.json.get("RecipientEmails")
         if request.method == "DELETE":
-            assert request.path == f"/v1/invoices/{ident}"
+            assert request.path in (f"/v1/invoices/{first}", f"/v1/invoices/{second}")
+        if request.method == "PATCH":  # the one rename, of the second Draft, with nothing but its display number
+            assert request.path == f"/v1/invoices/{second}" and set(request.json) == {"DisplayNumber"}
         if request.path.endswith("/pdf"):
-            assert request.path == f"/v1/invoices/{ident}/pdf"
-        assert request.path not in ("/v1/alerts", "/v1/api-keys") and request.method in ("GET", "POST", "DELETE")
-    assert len(fake.exports) == 1 and fake.emailed == []
+            assert request.path == f"/v1/invoices/{first}/pdf"
+        assert request.path not in ("/v1/alerts", "/v1/api-keys") and request.method in ("GET", "POST", "PATCH", "DELETE")
+    assert fake.exports == [first] and fake.emailed == []  # only the first Draft is exported
+    assert [r.method for r in fake.mock.requests].count("PATCH") == 1
     assert report.refused == 0
 
 
@@ -6134,21 +6346,24 @@ async def test_the_manifest_records_the_details_the_guard_and_the_cleanup_read(r
     for record in manifest.all_created():
         assert record.label.startswith(RUN)
         by_kind[record.kind].append(record)
-    plain, backdated, email = by_kind["ticket"]
+    plain, backdated, retry, email = by_kind["ticket"]  # the retry ticket is the third, made by the tickets area
     assert plain.details == {"client_id": TEST_CLIENT, "contact_id": None, "cc_contact_ids": []}
     assert backdated.details == {"client_id": TEST_CLIENT, "contact_id": None, "cc_contact_ids": []}
+    assert retry.details == {"client_id": TEST_CLIENT, "contact_id": None, "cc_contact_ids": []} and retry.label == f"{RUN} retry ticket"
     assert email.details == {"client_id": SECOND, "contact_id": OPERATOR_CONTACT, "cc_contact_ids": []}
-    private, with_attachment, public, side_comment, approval_comment = by_kind["comment"]
-    assert [c.details["private"] for c in by_kind["comment"]] == [True, True, False, False, False]
+    private, with_attachment, public, quiet, side_comment, approval_comment = by_kind["comment"]  # quiet: the public one with send_email=false
+    assert [c.details["private"] for c in by_kind["comment"]] == [True, True, False, False, False, False]
     assert private.details["ticket_id"] == with_attachment.details["ticket_id"] == plain.id
-    assert public.details["ticket_id"] == side_comment.details["ticket_id"] == approval_comment.details["ticket_id"] == email.id
+    assert public.details["ticket_id"] == quiet.details["ticket_id"] == email.id
+    assert side_comment.details["ticket_id"] == approval_comment.details["ticket_id"] == email.id
     (attachment,) = by_kind["attachment"]
     assert attachment.id == f"{RUN}-attachment.txt" and attachment.details == {"ticket_id": plain.id}
     (side,), (approval,) = by_kind["side_conversation"], by_kind["approval"]
     assert side.id == 700 and side.details == {"ticket_id": email.id} and approval.details == {"ticket_id": email.id}
     assert by_kind["client"][0].details == {} and by_kind["contact"][0].details == {"client_id": TEST_CLIENT}
     assert by_kind["time_entry"][0].details == {"ticket_id": plain.id}
-    assert by_kind["item"][0].details == {"client_id": TEST_CLIENT} and by_kind["uptime"][0].details == {"client_id": TEST_CLIENT}
+    product, bundle = by_kind["item"]  # the bundle holds the product
+    assert product.details == bundle.details == {"client_id": TEST_CLIENT} and by_kind["uptime"][0].details == {"client_id": TEST_CLIENT}
     (project,) = by_kind["project"]
     assert by_kind["section"][0].details == {"project_id": project.id} and by_kind["task"][0].details == {"project_id": project.id}
     assert by_kind["project_comment"][0].details == {"project_id": project.id, "task_id": by_kind["task"][0].id}
@@ -6307,7 +6522,7 @@ def test_main_runs_the_matrix_end_to_end_and_its_exit_status_follows_the_result(
     out = capsys.readouterr().out
     assert out.splitlines()[0] == "api host: api.usw.gorelo.io"  # the first line of the run names the host it calls
     assert f"write matrix {RUN}: manifest " in out and "areas: items, uptime" in out
-    assert "area items: pass, 5 requests" in out and out.rstrip().endswith("result: PASSED")
+    assert "area items: pass, 10 requests" in out and out.rstrip().endswith("result: PASSED")
 
     # without the flag the area is skipped, which is not a failure
     monkeypatch.setattr(write_matrix, "run_matrix", partial(FakeGorelo(), datetime(2099, 10, 2, 10, 19, 0, tzinfo=timezone.utc)))

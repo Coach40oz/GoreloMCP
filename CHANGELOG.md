@@ -2,6 +2,285 @@
 
 All notable changes to this project are listed here, newest first, in the plain style of Keep a Changelog.
 
+## 1.7.5.1 (2026-12-20)
+
+A hotfix for Gorelo's contract `b20ea105cdf6` (first seen 2026-12-18 at 00:23 UTC; Gorelo's release notes of 2026-12-18 call it a
+breaking change): `POST /v1/alerts` now answers a created alert with `Data: {"Id": "<alertId>"}` instead of `Data: true`. Both
+`post_alert` and the changelog watcher accepted only `Data` true. The watcher reported every alert it created since then as not sent:
+it logged "ALERT NOT SENT" and posted the same alert again on each daily run (the runs of 2026-12-18, 2026-12-19 and 2026-12-20
+were each answered HTTP 200, and `GET /v1/alerts` listed all five alerts on 2026-12-20). `post_alert` would have reported a created
+alert as not confirmed and said it might not exist. Version 1.7.5.1 is 1.7.5 with this fix; it also contains the 1.7.4 web firewall hotfix. No tool is added or removed:
+the server keeps 166 tools.
+
+### Fixed
+
+- `post_alert` reads the new alert back with `GET /v1/alerts/{alertId}` (now one of its operations) and returns the alert as Gorelo
+  sends it. When that read fails it returns `{"Id", "warning"}` and never posts again. The Id must be a hyphenated UUID and is read
+  back in lowercase; other keys next to it are ignored. `Data` true, the answer before this contract, still returns `{"ok": true}`
+  with no read. Any other `Data` is the alert-specific "did not confirm" error, as before.
+- The changelog watcher counts an alert as sent when Gorelo answers 2xx with `IsSuccess` true and either `Data` true or
+  `Data` `{"Id": <uuid>}`, so a change it reports is alerted once and then remembered. Its failure text now reads "but not with
+  IsSuccess true and the new alert's Id (or Data true)".
+
+### Changed
+
+- The spec index is the 2026-12-20 snapshot of contract `b20ea105cdf6`: 173 operations, 444 schemas, raw copy
+  `backups/swagger-20261220-165847.json` (`backups/swagger-latest.json` links to it), diff `docs/spec-diff-20261215-to-20261220.md`.
+  Besides the alert answer the contract makes `PrimaryEmail` optional on `POST /v1/contacts` (published text: a temporary contact,
+  one without a client, may give a mobile or office phone instead; a contact with a client still needs an email) and adds
+  `AllowedIpRangesEnabled` to the API key model, which this server never reads. `create_contact` is unchanged and still asks for
+  `primary_email`.
+- The `post_alert` description starts "Post an external alert for a client's resource; returns the new alert, read back by its Id.";
+  `docs/tool-catalog.md` is regenerated.
+
+### Documentation
+
+- README: a new section, "Common blockers and what to change", lists what can stop an install or a task and what to change
+  (a setting, a file, or a prompt for an AI coding assistant), and "What's new" sections cover every release since 1.7.0.
+- `docs/INSTALL.md`: the example ready line is the one 1.7.5.1 prints with the default toolsets (`version=1.7.5.1`,
+  `tools=103`), and the clone URLs spell the owner `Coach40oz`, as the repository does.
+
+## 1.7.5 (2026-12-15)
+
+Two Gorelo contracts came after the build of 2026-12-11 (the last part of this section). Contract `359395fc669e` (first seen 2026-12-12; no version was built against it alone) added
+`DisplayNumber` to the body of the invoice create and update and the SLA resolution fields, and reworded the texts of the item `Number`,
+`Sku` and `Manufacturer` and of the contract `Reference`. Contract `732a9fee8c84` (first seen 2026-12-15) has 173 operations (172 before)
+and 443 schemas (439): a new operation that edits a private ticket comment, `SendEmail` on the ticket update and on the ticket comment
+create, the request header `Idempotency-Key` on `POST /v1/tickets` (with two new status codes, 409 and 502), the client's main phone
+fields, `AllowedIpRanges` on the API key operations (this server never calls them) and a `**Required scope:**` first line on every
+operation text. Version 1.7.5 follows both. One tool is added, so the server goes from 165 to 166 tools (148 regular and 18 gated).
+Nearly everything below follows the published text of the two contracts; "Probed" lists what was measured on 2026-12-15 and "Not probed"
+what was not.
+
+### Added
+
+- `update_ticket_comment` (tickets, write; `PATCH /v1/tickets/{ticketId}/comments/{commentId}`) edits a PRIVATE note of a ticket and returns
+  the stored comment. Nobody is notified and no email is sent. `ticket_id` takes a GUID, a number or a display number; `body` is the new
+  HTML body (it cannot be cleared, a blank one is refused); `attachments` is the complete new list (`{"id"}` from `upload_attachment` for a new
+  file, `name` and `url` as `get_ticket_comment` shows them for a file that is already on the comment; at most 100) and
+  `remove_attachment_names` names current files to remove, with the same rules as the other comment edits: when files change, the tool reads
+  the comment first and refuses to drop a current file that `remove_attachment_names` does not name. Gorelo answers only `{Id}`, so the tool
+  checks that the `Id` is the comment's, reads the comment back and, when files changed, checks that the read shows them; if the read-back
+  fails the result is `{Id, warning}` and the edit WAS applied. Only a private note can be edited: a public comment (it may already
+  have been emailed) is refused by Gorelo with a 409, which the tool shows as "This comment is not a private note, so it cannot be edited" with
+  advice to post a new comment, and the comment stays as it was. The published text says that side-conversation and approval comments are
+  refused too, and that a signed-in technician can edit only a note they wrote (an API key may edit any private note).
+
+### Changed
+
+- `create_ticket` now sends every create with an `Idempotency-Key` header, so a create that got no answer can be repeated without a second
+  ticket. The new optional `idempotency_key` is your own key (1 to 255 visible ASCII characters, no spaces, a UUID is fine); omit it and the
+  tool makes a fresh one for each call. A key that is not of that kind is refused before any request and the message names
+  `idempotency_key`. The same key with the same arguments gives back the first ticket: the result then carries a `note` that says so. The
+  tool still never retries a create by itself, and the key is never written to the journal. For an existing caller the visible changes are
+  the new optional parameter and the texts of three errors:
+  - A create that Gorelo did not confirm (a timeout, a lost connection, a 5xx including the new 502, a redirect, an answer the tool cannot
+    read, or an answer without a usable `Id`) used to say "verify with a read before repeating". It now says that the ticket may or may not
+    have been created, to look for it first with `search_tickets`, and, if it is not there or you cannot tell, to call `create_ticket` again
+    with exactly the same arguments plus the `idempotency_key` it names (within 24 hours Gorelo then returns the first ticket instead of a
+    second one; the key is in that error text on purpose). The tool description says the same.
+  - A 409 with code `070205` (Gorelo is still working on the first call with that key) says that nothing new was created and to repeat the
+    call in a few seconds with the same arguments and key. A 409 without that code on a create that carried `number` is still "number
+    already used".
+  - A 400 on the key (the key was used with other arguments) is shown as `idempotency_key`, with advice that does not invite a blind retry
+    with a new key: look for the earlier ticket first, repeat that call with exactly its arguments and the key, and give another key (or
+    none) only for a different ticket.
+- `update_ticket` takes `send_email`. Gorelo reads it only when the status changes, so the tool refuses it without `status_id`, and
+  refuses `true` together with `closed_on` (a close with `closed_on` is history and emails nobody). `false` changes the status without the
+  status-updated email to the contact; the account's automation rules still run and may send their own email. `true` is Gorelo's default, so
+  the switch only ever holds an email back: it is not a way to make one go out.
+- `create_ticket_comment` takes `send_email`. Omitted, Gorelo's default (true) applies as before. `false` posts a public,
+  side-conversation or approval comment without that comment's own email: technicians are still notified and automation may still email.
+  `true` is refused for a private comment (it is never emailed) and together with `created_on` (a backdated comment emails nobody). The
+  description names who is emailed in the words of the published text and no longer says that a comment cannot be edited (a private
+  note can: `update_ticket_comment`).
+- `get_ticket`, `list_tickets` and `list_sla_policies` name the new SLA fields: `Sla.ResolutionDetails`, `Sla.FirstResponse.HalfwayOn` and
+  `ResolutionTargetBusinessMinutes` of a policy target (contract `359395fc669e`).
+- `create_invoice`, `create_approved_invoice` and `update_invoice` take `display_number`, the invoice number exactly as it should read
+  (contract `359395fc669e`). Omitted on a create, the next automatic number is used. It is refused before any request when blank, with
+  leading or trailing spaces, or longer than 100 characters. The published text says a display number must be unused among ALL invoices of
+  the account (Void and Deleted ones included), so a number that was used stays taken, and that such an invoice has no `Number`.
+  `update_invoice` changes the number only on a Draft: any other status is refused locally, even with the same number. When the read after a
+  create shows another `DisplayNumber`, the result gets a `warning` (the invoice is still reported as created).
+- `delete_invoice` takes `invoice_id` as well as `invoice_number`, and exactly one of the two. For an existing caller nothing changes when it
+  passes `invoice_number`. Deleting by `invoice_id` is the only way to remove an invoice with a custom display number, because it has no
+  `Number` for the lookup to find. The tool reads the invoice first and applies the same status check as before. `list_invoices` says that
+  `number` matches only the bare sequential `Number`, and that a custom display number is found with `query`.
+- `create_item` and `update_item` no longer take `number`: Gorelo does not store a product number any more, and a `Number` that was sent
+  silently became the SKU or was dropped. For an existing caller a call that still passes `number` now fails with the unexpected-argument
+  error of the server framework: pass `sku` instead. Reads still show the `Number` that older items were saved with. `sku` is allowed on a
+  product and on a bundle (unique in the catalog or among the items of one client, ignoring case); `part_number`, `manufacturer` and
+  `unit_cost` stay product-only. The `manufacturer` text says that Gorelo matches the name to the account's Manufacturers list ignoring case,
+  spaces and punctuation, keeps the list's spelling, and ADDS a name it does not know to the list (this server cannot remove one from it).
+- `get_client` and `list_clients` name the client's main phone fields `Phone`, `PhoneCountryCode` and `PhoneExt` (the phone of the default
+  location, null when it has none). The `query` of `list_contacts` also matches a phone number of at least 8 digits (last 8 digits,
+  published text). `list_deletions` says that deletions never expire from the feed, that the app's recycle bin shows 90 days, and to pass
+  the newest `DeletedOn` you processed as `since`.
+- The server instructions have nine rules (eight before). Rule 5 (who is emailed) names `send_email=false`; rule 7 says that a write which
+  was cancelled or cut off, with no error at all, may still have been applied, and that for `create_ticket` you should pass your own
+  `idempotency_key` on the first call and repeat with that same key; the new rule 9 gives the three link patterns of the Gorelo app for a
+  ticket, a client and a contact and says never to build other links. The rules of the optional toolsets are now numbered 10, 11 and 12 (9,
+  10 and 11 before). The tests allow the full text, with every toolset on, up to 3,200 characters (3,000 before).
+- The spec tools know request headers. The index (`spec/spec_index.json`) records the request header parameters of an operation as
+  `header_params`, only on an operation that declares one (today `Idempotency-Key` on `POST /v1/tickets`); `scripts/spec_diff.py` compares
+  them like query parameters; `scripts/spec_snapshot.py` no longer warns about a header parameter (a cookie parameter still warns). An
+  index written before 1.7.5 records none, so compare raw spec against raw spec (the diff report notes it when only one input records any). In the client, `GoreloClient.post_idempotent` sends the
+  header only on an operation whose index entry declares it, refuses any other operation and any key that is not 1 to 255 visible ASCII
+  characters (the message never contains the key), and returns whether Gorelo replayed the first answer. The retry rules do not change: only
+  a 429 is retried, with the same key.
+- The daily API watcher's report now lists the description changes (against the raw spec in `backups/swagger-latest.json`, only when its
+  sha256 is the one the index records) and the parts of the spec the index cannot represent; the alert text carries the number of
+  description changes. `backups/swagger-latest.json` is a link to `backups/swagger-20261215-031407.json`, and a test pins that link and
+  the index together. Exit codes, state files, alert keys and the unit files do not change.
+- Spec baseline refreshed to the 2026-12-15 contract (`spec/spec_index.json`: 173 operations, 443 schemas; the raw copy
+  `backups/swagger-20261215-031407.json`). The diff `docs/spec-diff-20261211-to-20261215.md` spans both contracts and lists 188 description
+  changes.
+- The live test harness guard (tests and tooling only; nothing of the harness ran against the live API in this release) follows the new
+  contract: it allows the edit of a ticket comment that the run created (a private note, body text only, no file); it requires
+  `SendEmail` to be a JSON boolean and never lets it relax a rule (a flag is not trusted to hold an email back); it treats a ticket create with
+  source Email or Chat like one that sends the ticket-created email, whatever the flag says; it requires a `DisplayNumber` to start with the
+  run id, because a display number stays taken for good; it never lets an item name a `Manufacturer`; and it allows no request header, so
+  `Idempotency-Key` changes no verdict.
+- The write matrix of the live test harness (tests and tooling only; nothing of the harness ran against the live API in this release) has new
+  steps for these changes, tested offline against a fake Gorelo. In plain words: the private note of a ticket is edited in place and read back;
+  the edit of a public comment must be refused with a 409; a second public comment is posted with `send_email` false and must show no email
+  status; a ticket's status is changed with `send_email` false, and the tool must refuse `send_email` without a status before it sends anything;
+  a retry ticket is created with an `idempotency_key`, created again with the same key (the same ticket must come back, with the tool's note) and
+  once more with the same key and another title (Gorelo must refuse it with a 400 that names `idempotency_key`); items get a SKU and one bundle
+  that holds the product (the bundle is deleted before the product); and `--with-invoices` now creates and deletes TWO Draft invoices instead of one, the second
+  with a custom number that is renamed with `update_invoice` and deleted by its invoice id, so a live run of it uses up two custom invoice numbers,
+  which stay taken for good (published text), and one automatic number. The requests per area went up: tickets 29 to 36, comments 8 to 10, email
+  13 to 18 (20 when the area runs alone), items 5 to 10, invoices 10 to 18, and the cleanup of a full run 7 to 8. A plain `--with-invoices` run
+  also opens the guard's `invoice_update` area, because the rename is a PATCH of a Draft the run created, and the skip text of `--with-items`
+  now says that a bundle is made too.
+- The test limits moved with the new texts: the default tool list may be up to 167,800 bytes (162,600 before; measured 166,219) and the
+  descriptions of `create_ticket` and `list_tickets` up to 900 characters (850 before).
+
+### Fixed
+
+- The `send_created_email` text of `create_ticket` said that `false` suppresses the ticket-created email. The published text says that
+  `true` emails the contact even when the account turned new-ticket emails off, and that `false` (the default) still sends it for source
+  Email (`source_id` 2) or Chat (4) when the account sends new-ticket emails, and automation rules may email too. The text now says so.
+- The `create_ticket_comment` text said that a comment cannot be edited. A private note can (`update_ticket_comment`).
+
+### Probed
+
+On 2026-12-15, with one ticket of the operator's own client (record in `docs/api-probes/2026-12-15-ticket-idempotency-and-emails.md`, 16
+requests, paced at one request per 2.5 seconds):
+
+- A create with an `Idempotency-Key` answers `{Id, Number, DisplayNumber}`. The same key with the same body one second later answers the
+  SAME `Id`, `Number` and `DisplayNumber` with the response header `Idempotent-Replayed: true`, and the client had one new ticket, not two.
+  The same key with another title is a 400, code `070101`, on `Idempotency-Key`: "This Idempotency-Key was already used with a different
+  request body. Use a new key for a different request." Nothing was created.
+- `PATCH` of a ticket with only `SendEmail` false is a 400 ("The request must contain at least one field to update."); with `StatusId` and
+  `SendEmail` false it is accepted. A ticket that has left New cannot be moved back to New (400 on `StatusId`). Whether an email was really
+  held back cannot be seen through the API.
+- A private ticket comment posted with `SendEmail` false reads `EmailInfo` null; a public one reads `EmailInfo` as an object whose `Status`
+  and `ErrorDetail` are null. What a public comment that IS emailed shows there was not read.
+- The edit of a private note with a new `Body` answers `{Id}` only, and the read shows the new body with `UpdatedOn` set. The edit of a
+  public comment is a 409, code `070206`: "Comment <id> is not a private note and cannot be edited. Only private comments can be edited." The
+  comment was unchanged.
+- The read of a ticket without an SLA policy shows `Sla.FirstResponse.HalfwayOn` and `Sla.ResolutionDetails` as null. Read the same day
+  through the 1.7.3 server, the client phone fields and the SLA fields pass through the full views.
+- Two read-only checks of earlier incidents, one case each and never a rule: a create that answered HTTP 500 on 2026-12-04 left no ticket,
+  and a create whose client connection was closed 1.5 seconds after it was sent, on 2026-12-07, DID create its ticket. A write call that
+  was cancelled or got no answer may therefore have been applied, which is why `create_ticket` now invites you to pass your own key up front.
+
+### Not probed
+
+Published text only: the 409 with code `070205` and `Retry-After` while a first request with the same key is still running; the 502
+`UpstreamUnavailable` when the key store is down; that a key is remembered for 24 hours and that a failed request is not remembered;
+whether `SendEmail` false really held back the status email and the public comment email (only a mailbox shows that); `SendEmail` on a
+side-conversation or approval comment; attachments and a blank body on the comment edit; every invoice `DisplayNumber` rule; the item
+`Number`, `Sku` and `Manufacturer` rules; the contract `Reference` clear (`clear_fields=["reference"]`, `tools/contracts.py` is unchanged);
+the `AllowedIpRanges` of API keys and the `**Required scope:**` lines. The new steps of the write matrix have not run live; a first run
+would measure, for the first time, the invoice `DisplayNumber` and `Number` of a custom number, what `update_invoice` answers to the rename,
+the item `Sku` and `Number`, and a bundle that carries a `Sku` (the matrix never tries a custom number that is already taken, so Gorelo's
+answer to one stays unknown unless a run meets it). Gorelo's own release notes of 2026-12-11 list API fixes (contracts
+and bundles created through the API showed null as reference or bundle number, and updating the sub-items of a bundle left the old ones
+behind); those are statements by Gorelo and were not tested here.
+
+### Also in 1.7.5: attachments by upload Id and imported ticket numbers (contracts 6152d33c2f82 and 844248224839)
+
+Built and audited as 1.7.4 on 2026-12-10 and 2026-12-11, and never released under that number: the released 1.7.4 is the web firewall hotfix of 2026-12-18 below, which 1.7.5 contains as well. Everything in this part first ships with 1.7.5.
+
+Gorelo published contract `6152d33c2f82` on 2026-12-10: still 172 operations and 439 schemas, but three attachment schemas
+(`CommentAttachmentInput`, `CommentAttachmentModel`, `TimeEntryAttachmentModel`) gained an optional `Id` (uuid) and `POST /v1/attachments`
+now answers `{Id, Name, Url}`. A file is attached by that `Id`; attaching by `Url` is deprecated but still works. On 2026-12-11 contract
+`844248224839` added an imported ticket number to `POST /v1/tickets`, so `create_ticket` gains `number` (below). No tool is added or removed:
+the server stays at 165 tools.
+
+#### Changed
+
+- `upload_attachment` returns `id` (the upload's Id) next to `name` and `url`, and its note says to pass `{"id": ...}` (the name is
+  optional and renames the file; the url is left out) as the attachment entry, and `name` and `url` together only as a fallback. The
+  `id` is left out of the result only when Gorelo's answer has no usable uuid (nothing is invented), and the note then says to pass name
+  and url as before. `name` and `url` are still required in the answer. The url still carries a time-limited token: do not store it.
+- Every tool that takes attachments accepts, per entry, either `{"id"}` or `{"id", "name"}` (the whole `{id, name, url}` that
+  `upload_attachment` returned is accepted too: the url is dropped) or `{"name", "url"}` (the legacy form, and the only way to name a file that is
+  already on a comment or a document, because a read returns `Id` null). An entry with an id is sent as `{"Id": id}` plus `"Name"` when a
+  name was given, and never with a `Url`. An entry without an id is sent as `{"Name", "Url"}` as before. The tools are
+  `create_ticket_comment`, `create_project_comment`, `update_project_comment`, `update_task_comment`, `update_document` and
+  `create_time_entry`.
+- Refused before any request, naming the parameter path (`attachments[0].id`): an unknown key, an id that is not a uuid, a blank
+  name or url, a url without a name, a name without a url and an entry with neither an id nor a url. The same id twice in one list
+  is refused too. The 5000 character limit of `create_time_entry` counts what is sent (an id entry has no url).
+- `update_project_comment`, `update_task_comment` and `update_document` treat an id entry as a NEW file: it never keeps a current file, so a
+  list that leaves a current file out is still refused unless `remove_attachment_names` names it, and the file is named in the list by
+  its name and url from the read, as before. After the write they check what they can: the number of attachments and every name that
+  is known (the names of current files, of `{name, url}` entries and of an id entry that came with a name). A file named by its id alone has no
+  known name until Gorelo shows it, so none is invented or compared. They also require that no dropped current file is still shown (by url
+  without its query) and that as many files outside the kept ones are shown as new entries were sent, so an unchanged read-back after a
+  drop plus an id entry is an unconfirmed write.
+- `create_ticket_comment`, `create_project_comment` and `create_time_entry` check no attachment in Gorelo's answer: the answer of a ticket
+  comment create lists none (probed), only a read of the comment shows them.
+- Parameter texts say the id from `upload_attachment` is preferred and `name` and `url` are for a file that is already there.
+- Spec baseline refreshed to the 2026-12-10 contract (`spec/spec_index.json`, `backups/swagger-20261210-065019.json`, the diff in
+  `docs/spec-diff-20261208-to-20261210.md`); on 2026-12-11 it moved on to contract `844248224839` (below).
+
+#### Added (contract 844248224839, 2026-12-11)
+
+Gorelo published contract `844248224839` on 2026-12-11 (172 operations and 439 schemas, unchanged). The only change is `POST /v1/tickets`:
+the body gains `Number` and the answer gains `Number` and `DisplayNumber`. This part is NOT verified live and will not be (tickets cannot be
+deleted, and a high number permanently moves the account's numbering).
+
+- `create_ticket` takes `number` (a positive whole number): it keeps an imported ticket's number from the old system (Gorelo adds the ticket
+  prefix), is refused without `created_on` before any request, and must be a number no other ticket has. Tickets created later continue after
+  the highest number used, for good, so use it only for a real import.
+- A 409 on a create that carried `number` is shown as "number N is already used by another ticket" with Gorelo's own message kept and
+  `get_ticket(ticket_id="N")` as the way to find that ticket (the other ticket's id is in `DataContext.ExistingId`, which the client does not
+  keep). It is not write-unconfirmed: nothing was created. A 409 without `number` and every other error are unchanged.
+- When the read-back after a create fails, the `{Id, warning}` result also carries `Number` and `DisplayNumber` from the create answer, each
+  only when it is a whole number or a non-empty text, so the ticket number is not lost. A successful read-back is unchanged.
+- When `number` was sent and the ticket came back with another `Number` (read back, or from the create answer when the read-back failed), the
+  result gets `number_warning`: the ticket was created, do not create it again, and the import mapping needs fixing.
+- The description limit of `create_ticket` in the tests went from 700 to 850 characters (the text stays under that cap) for the new text.
+
+#### Fixed
+
+- A start after an update that skipped `uv sync --frozen` (for example 1.7.0 to 1.7.3) ended in a raw `ImportError`
+  (`cannot import name 'RequestBodyLimitMiddleware'`) in a restart loop. `harden_framework` now checks the framework versions first, so the
+  service logs one line that names the wrong package (for example `mcp 1.27.0`) and says to rebuild with `uv sync --frozen`, ending in
+  `refusing to start`, and exits 1 with no traceback. An `ImportError` or `AttributeError` while importing the framework internals becomes the same
+  kind of message, and the version guard message itself now ends with the `uv sync --frozen` hint. INSTALL 9.1 and TROUBLESHOOTING ("Login gate
+  message") say so.
+
+#### Probed
+
+On 2026-12-10, on one ticket of the test client (record in `docs/api-probes/2026-12-10-attachment-id.md`): the upload answers `Id`, `Name` and
+`Url`; a private ticket comment with `Attachments: [{"Id": ...}]` is created and its read shows the file under the uploaded name (with
+`Id` null and a fresh `Url`); the same id with a `Name` renames it; one upload id attached to two comments was accepted; an id that is
+no upload of the ticket is a 400 on `Attachments[0].Id`. The test comments were deleted; the uploaded file cannot be deleted through the API.
+A second probe the same day on a run-created document of the test client (archived afterwards): the upload answers `{Id, Name, Url}`; `PATCH` with
+`Attachments: [{"Id": a}]` lists the file in the PATCH answer and in the read; a second `PATCH` with the current file by `Name` and `Url` from
+the read plus `{"Id": b, "Name": "probe-b-renamed.txt"}` lists both, the renamed one under its new name, in the answer and in the read. So
+`update_document` checks its PATCH answer for attachments and makes no extra read.
+
+#### Not probed
+
+Attaching by `Id` on a project or task comment or a time entry (the schema text is the same, so the code follows it), keeping a
+current file by `Url` next to a new `Id` on a project or task comment update, and that the url of a time entry must be one the upload returned for its
+ticket or task (text only). `UpdateTimeEntryCommand` has no `Attachments`, so `update_time_entry` is unchanged.
 ## 1.7.4 (2026-12-18)
 
 A hotfix for a web firewall in front of Gorelo's API. Since 2026-12-17 a document write whose body holds text shaped like an HTML
@@ -36,7 +315,7 @@ changes: the server keeps 165 tools.
   can be added. The pattern: `on` at the start of a word, three or more letters (every HTML event handler name has at least three),
   optional spaces and `=`, in any case, anywhere in the HTML (text, table cells, attribute names). `onboot: 1`, `online`, `one = two`
   and `on = off` pass.
-- `docs/TROUBLESHOOTING.md` (quick table), `docs/OVERVIEW.md` and `docs/API-OBSERVED-BEHAVIOR.md` (entry 38) describe the block.
+- `docs/TROUBLESHOOTING.md` (quick table), `docs/OVERVIEW.md` and `docs/API-OBSERVED-BEHAVIOR.md` (entry 40; it was entry 38 in 1.7.4 itself) describe the block.
 
 ## 1.7.3 (2026-12-08)
 

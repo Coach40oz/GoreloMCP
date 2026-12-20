@@ -270,10 +270,10 @@ EXPECTED_PARAMS = {
         "title", "description", "client_id", "status_id", "type_id", "priority_id", "source_id", "group_id",
         "contact_id", "cc_contact_ids", "location_id", "lead_assignee_id", "assisting_assignee_ids", "watcher_ids",
         "tag_ids", "agent_asset_ids", "custom_asset_ids", "uptime_ids", "created_on", "updated_on", "closed_on",
-        "created_by_name", "is_unread", "send_created_email",
+        "number", "created_by_name", "is_unread", "send_created_email", "idempotency_key",
     ],
     "update_ticket": [
-        "ticket_id", "title", "status_id", "priority_id", "source_id", "type_id", "client_id", "location_id",
+        "ticket_id", "title", "status_id", "send_email", "priority_id", "source_id", "type_id", "client_id", "location_id",
         "contact_id", "cc_contact_ids", "group_ids", "lead_assignee_id", "assisting_assignee_ids", "watcher_ids", "tag_ids",
         "agent_asset_ids", "custom_asset_ids", "uptime_ids", "closed_on", "updated_on", "updated_by_name",
         "billing_service_line_id", "billing_role_id", "billing_work_type_id", "billable_status_id", "clear_fields",
@@ -447,36 +447,44 @@ def test_the_docstrings_carry_what_the_documentation_requires():
         "never guess",
         "runs the tenant's ticket automation, which may still notify contacts",
         "send_created_email=true also emails the contact",
-        "updated_on and closed_on require created_on",
         "{Id, warning}: the ticket WAS created, do not create it again",
+        "false still does for source_id 2 or 4 if the account sends it",
+        "no emails or notifications, so send_created_email=true and is_unread=true are refused",
+        "A create that times out or is cancelled may still have created the ticket: look for it first; pass your own "
+        "idempotency_key on the first call and repeat only with that same key and arguments.",
     ):
         assert fragment in doc["create_ticket"], fragment
+    assert "Retry an unconfirmed create" not in doc["create_ticket"]  # the old line: the key its error gives
+    assert "then repeat with the same idempotency_key" not in doc["create_ticket"]  # the old line did not say that the key goes on the first call
+    assert "Verify" not in doc["create_ticket"] and "verify" not in doc["create_ticket"]
+    # the limits that the update_ticket text used to repeat live in the parameter texts (1.7.5, room for send_email)
+    assert "A technician cannot be lead" not in doc["update_ticket"] and "closed_on without updated_on" not in doc["update_ticket"]
     # and update, and the keep list: billing keeps, lists replace, warnings, side effects, do not repeat
     for fragment in (
         "billing_* fields you leave out keep their current values",
         "changing client_id resets the contact, CCs and billing override and unlinks assets and uptime checks",
         "send new ones in the same call",
-        "closed_on without updated_on also sets UpdatedOn",
         "a status change may email the contact",
         "notifications and timeline entries fire for each changed field",
-        "(not for a close with closed_on)",
+        "A close with closed_on emails nobody and runs no automation.",
+        "when the account is set to email that status (send_email=false skips that one email; automation rules still run and may email)",
         "REPLACE the whole list",
         "name it in clear_fields",
         "unassigning (LeadAssigneeId 0) is not offered yet",
         "{Id, warning}: the update WAS applied, do not repeat it",
-        # live, 2026-10-02: one technician cannot be lead (or assisting) and watcher in the same ticket
-        "A technician cannot be lead (or assisting) and watcher at once.",
     ):
         assert fragment in doc["update_ticket"], fragment
     # contract b0850edb962d: the Sla fields of a ticket, and the lookup that turns Sla.PolicyId into a name
     for name in ("list_tickets", "get_ticket"):
         for fragment in (
             "Sla: PolicyId (list_sla_policies)",
-            "FirstResponse {Status, DueOn, AtRiskOn, RespondedOn, TargetBusinessMinutes}",
-            "Resolution",
+            "FirstResponse {Status, DueOn, AtRiskOn, HalfwayOn, RespondedOn, TargetBusinessMinutes}",
+            "Resolution, ResolutionDetails",
             "1 NotApplicable, 2 Pending, 3 Met, 4 Breached",
         ):
             assert fragment in doc[name], (name, fragment)
+    assert "ResolutionDetails {TargetBusinessMinutes, DueOn, AtRiskOn, HalfwayOn, ResolvedOn, pause fields}" in doc["get_ticket"]
+    assert "ResolutionTargetBusinessMinutes (null: no resolution SLA)" in doc["list_sla_policies"]
     for fragment in (
         "List the SLA policies (Id, Name, Order, Targets). Returns {items, count}.",
         "turn a ticket's Sla.PolicyId (from get_ticket or list_tickets) into a policy name and its targets",
@@ -552,9 +560,11 @@ async def test_the_parameter_descriptions_carry_the_warnings_and_the_scales(serv
     describe = {name: {p: d["description"] for p, d in params.items()} for name, params in props.items()}
     # false suppresses only the ticket-created email
     send = describe["create_ticket"]["send_created_email"]
-    assert "True emails the contact a ticket-created message" in send
-    assert "False (default) suppresses only that email: tenant automation rules may still notify contacts" in send
-    assert "sends nothing" not in send
+    assert send == (
+        "True emails the contact the ticket-created message (needs contact_id), even if the account turned "
+        "new-ticket emails off. False (default): still sent for source_id 2 or 4 when the account sends them"
+    )
+    assert "suppresses only that email" not in send and "sends nothing" not in send
     # the client_id warning lists everything the move resets or unlinks
     client = describe["update_ticket"]["client_id"]
     for part in ("resets contact, CCs, billing", "unlinks assets, uptime checks"):
@@ -781,14 +791,23 @@ def test_the_sla_texts_say_what_the_spec_says():
     }
     # the fields the tool text names are the fields of the schemas
     assert set(schemas["SlaPolicyListItemModel"]["properties"]) == {"Id", "Name", "Order", "Targets"}
-    assert set(schemas["SlaPolicyTargetModel"]["properties"]) == {"PriorityId", "TargetBusinessMinutes", "Is24x7"}
+    assert set(schemas["SlaPolicyTargetModel"]["properties"]) == {
+        "PriorityId", "TargetBusinessMinutes", "ResolutionTargetBusinessMinutes", "Is24x7"
+    }
+    assert schemas["SlaPolicyTargetModel"]["properties"]["ResolutionTargetBusinessMinutes"]["nullable"] is True
+    assert "null means no resolution SLA" in schemas["SlaPolicyTargetModel"]["properties"]["ResolutionTargetBusinessMinutes"]["description"]
     assert schemas["SlaPolicyTargetModel"]["properties"]["TargetBusinessMinutes"]["nullable"] is True
     assert "same scale as a ticket's Priority.Id" in " ".join(schemas["SlaPolicyTargetModel"]["properties"]["PriorityId"]["description"].split())
     assert "Lower evaluates first" in schemas["SlaPolicyListItemModel"]["properties"]["Order"]["description"]
     assert "managed in the app" in " ".join(schemas["SlaPolicyListItemModel"]["description"].split())
     # the Sla fields the ticket texts name
-    assert set(schemas["SlaModel"]["properties"]) == {"PolicyId", "FirstResponse", "Resolution"}
-    assert {"Status", "DueOn", "AtRiskOn", "RespondedOn", "TargetBusinessMinutes"} <= set(schemas["SlaFirstResponseModel"]["properties"])
+    assert set(schemas["SlaModel"]["properties"]) == {"PolicyId", "FirstResponse", "Resolution", "ResolutionDetails"}
+    assert schemas["SlaModel"]["properties"]["ResolutionDetails"] == {"$ref": "#/components/schemas/SlaResolutionModel"}
+    assert {"TargetBusinessMinutes", "DueOn", "AtRiskOn", "HalfwayOn", "ResolvedOn"} <= set(schemas["SlaResolutionModel"]["properties"])
+    assert {"RemainingBusinessMinutes", "PauseReason", "OnHoldBusinessMinutes", "WaitingOnClientBusinessMinutes"} <= set(
+        schemas["SlaResolutionModel"]["properties"]
+    )
+    assert {"Status", "DueOn", "AtRiskOn", "HalfwayOn", "RespondedOn", "TargetBusinessMinutes"} <= set(schemas["SlaFirstResponseModel"]["properties"])
     assert set(schemas["SlaStatusModel"]["properties"]) == {"Id", "Name"}
     assert "1 NotApplicable / 2 Pending / 3 Met / 4 Breached" in " ".join(schemas["SlaStatusModel"]["description"].split())
     for model in ("TicketListItemModel", "TicketDetailModel"):
@@ -2560,6 +2579,17 @@ async def test_create_ticket_with_the_required_fields_posts_exactly_them_then_re
     assert (read.method, read.path, read.query, read.json) == ("GET", f"{LIST}/{uid(5)}", {}, None)
 
 
+async def test_create_ticket_answered_by_the_web_firewall_is_the_firewall_error_sent_once_not_an_unconfirmed_create(server, mock_gorelo):
+    # Fails if a later change sends a non-JSON 4xx down the 502 branch of post_idempotent (a second send with the same key,
+    # or the "did not confirm create_ticket ... look for the ticket" text) or if _create_failed rewraps the firewall error.
+    page = "<html><head><title>406 Not Acceptable</title></head><body><p>Not Acceptable</p></body></html>"
+    mock_gorelo.on("POST", LIST, httpx.Response(406, text=page, headers={"content-type": "text/html"}))
+    text = await call_tool_error(server, "create_ticket", {**CREATE_MIN, "description": "VM config has onboot=1"})
+    assert "web firewall blocked this request (HTTP 406, HTML block page). Nothing was saved." in text
+    assert "did not confirm" not in text and "search_tickets" not in text
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("POST", LIST)]  # one send, no read-back
+
+
 async def test_create_ticket_sends_every_optional_field_in_pascal_case_with_normalized_values(server, mock_gorelo):
     created(mock_gorelo)
     await call_tool(server, "create_ticket", CREATE_FULL)
@@ -2602,7 +2632,7 @@ async def test_create_ticket_each_optional_field_alone_adds_only_its_own_body_fi
 @pytest.mark.parametrize("flag", [True, False])
 async def test_create_ticket_always_states_whether_to_email_the_contact(server, mock_gorelo, flag):
     created(mock_gorelo)
-    await call_tool(server, "create_ticket", {**CREATE_MIN, "send_created_email": flag})
+    await call_tool(server, "create_ticket", {**CREATE_MIN, "contact_id": 9103, "send_created_email": flag})
     assert mock_gorelo.calls("POST", LIST)[0].json["SendTicketCreatedEmail"] is flag
 
 
@@ -2707,6 +2737,94 @@ async def test_create_ticket_a_failed_reread_returns_the_id_and_a_warning_and_ne
     assert len(mock_gorelo.calls("POST", LIST)) == 1 and len(mock_gorelo.calls("GET")) == reads
 
 
+async def test_create_ticket_number_is_sent_as_number_with_created_on(server, mock_gorelo):
+    created(mock_gorelo)
+    await call_tool(server, "create_ticket", {**CREATE_MIN, "created_on": "2020-05-05T05:05:05Z", "number": 4711})
+    body = mock_gorelo.calls("POST", LIST)[0].json
+    assert body == {**CREATE_MIN_BODY, "CreatedOn": "2020-05-05T05:05:05Z", "Number": 4711}
+
+
+async def test_create_ticket_without_number_sends_no_number(server, mock_gorelo):
+    created(mock_gorelo)
+    await call_tool(server, "create_ticket", {**CREATE_MIN, "created_on": "2020-05-05T05:05:05Z"})
+    assert "Number" not in mock_gorelo.calls("POST", LIST)[0].json
+
+
+async def test_create_ticket_number_without_created_on_is_refused_before_any_request(server, mock_gorelo):
+    text = await call_tool_error(server, "create_ticket", {**CREATE_MIN, "number": 12})
+    assert text.startswith("number: Gorelo only accepts number together with created_on")
+    assert mock_gorelo.requests == []
+
+
+@pytest.mark.parametrize("bad", [0, -3, True, "12", 1.5])
+async def test_create_ticket_a_bad_number_is_refused_before_any_request(server, mock_gorelo, bad):
+    text = await call_tool_error(
+        server, "create_ticket", {**CREATE_MIN, "created_on": "2020-05-05T05:05:05Z", "number": bad}
+    )
+    assert "number" in text
+    assert mock_gorelo.requests == []
+
+
+async def test_create_ticket_a_409_with_number_says_the_number_is_used_and_was_not_applied(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, error_envelope(409, [("070901", "A ticket with this number already exists.", "Number")], trace_id="00-n-1"))
+    text = await call_tool_error(
+        server, "create_ticket", {**CREATE_MIN, "created_on": "2020-05-05T05:05:05Z", "number": 4711}
+    )
+    assert text.startswith("Gorelo rejected create_ticket (HTTP 409")
+    assert "number: A ticket with this number already exists." in text
+    assert 'ticket number 4711 is already used by another ticket' in text
+    assert 'get_ticket(ticket_id="4711")' in text
+    assert "nothing was created" in text and text.endswith("[trace 00-n-1]")
+    assert "may or may not" not in text and "Verify with a read" not in text
+    assert [r.method for r in mock_gorelo.requests] == ["POST"]
+
+
+async def test_create_ticket_a_409_without_number_is_unchanged(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, error_envelope(409, [("070901", "Conflict here.")]))
+    text = await call_tool_error(server, "create_ticket", CREATE_MIN)
+    assert "Conflict here." in text and "already used by another ticket" not in text
+
+
+async def test_create_ticket_a_500_with_number_is_not_rewritten(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, error_envelope(500, [("070001", "Internal error")]))
+    text = await call_tool_error(
+        server, "create_ticket", {**CREATE_MIN, "created_on": "2020-05-05T05:05:05Z", "number": 9}
+    )
+    assert "already used" not in text and "Verify with a read" not in text
+    assert "The ticket may or may not have been created." in text and 'idempotency_key="' in text
+
+
+async def test_create_ticket_a_failed_reread_adds_the_number_and_display_number_of_the_answer(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, envelope({"Id": uid(5), "Number": 4711, "DisplayNumber": "TCK-4711"}))
+    mock_gorelo.on("GET", f"{LIST}/{uid(5)}", error_envelope(404, [("070401", "Ticket not found")]))
+    result = await call_tool(server, "create_ticket", CREATE_MIN)
+    assert set(result) == {"Id", "warning", "Number", "DisplayNumber"}
+    assert result["Number"] == 4711 and result["DisplayNumber"] == "TCK-4711"
+
+
+@pytest.mark.parametrize(
+    "answer, kept",
+    [
+        ({"Number": None, "DisplayNumber": None}, {}),
+        ({"Number": True, "DisplayNumber": "  "}, {}),
+        ({"Number": "12", "DisplayNumber": 12}, {}),
+        ({"Number": 12}, {"Number": 12}),
+        ({"DisplayNumber": "TCK-12"}, {"DisplayNumber": "TCK-12"}),
+    ],
+)
+async def test_create_ticket_a_failed_reread_leaves_out_missing_or_badly_typed_numbers(server, mock_gorelo, answer, kept):
+    mock_gorelo.on("POST", LIST, envelope({"Id": uid(5), **answer}))
+    mock_gorelo.on("GET", f"{LIST}/{uid(5)}", error_envelope(404, [("070401", "Ticket not found")]))
+    result = await call_tool(server, "create_ticket", CREATE_MIN)
+    assert {k: v for k, v in result.items() if k not in ("Id", "warning")} == kept
+
+
+async def test_create_ticket_a_good_reread_is_returned_as_it_is_even_when_the_answer_has_numbers(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, envelope({"Id": uid(5), "Number": 4711, "DisplayNumber": "TCK-4711"}))
+    mock_gorelo.on("GET", f"{LIST}/{uid(5)}", envelope(ticket_detail(5)))
+    assert await call_tool(server, "create_ticket", CREATE_MIN) == ticket_detail(5)
+
+
 async def test_create_ticket_reads_back_an_id_that_came_with_padding(server, mock_gorelo):
     mock_gorelo.on("POST", LIST, envelope({"Id": f"  {uid(9)} "}))
     mock_gorelo.on("GET", f"{LIST}/{uid(9)}", envelope(ticket_detail(9)))
@@ -2748,7 +2866,8 @@ async def test_create_ticket_a_success_without_a_usable_id_is_a_shape_error_that
         "Gorelo returned an unexpected response for create_ticket: POST /v1/tickets: Gorelo reported success but "
         f"the answer carries no usable Id for the record ({problem})"
     )
-    assert "the write may have been applied, so verify it with a read before repeating it" in text
+    assert "may or may not have been created" in text and "verify" not in text.lower()  # the key replaces the generic advice
+    assert f'plus idempotency_key="{mock_gorelo.last.headers["Idempotency-Key"]}"' in text
     assert [r.method for r in mock_gorelo.requests] == ["POST"]  # not retried, not re-read
 
 
@@ -2762,10 +2881,14 @@ async def test_create_ticket_a_malformed_id_in_the_answer_is_a_warning_not_a_fai
 async def test_create_ticket_a_numeric_id_in_the_answer_is_a_shape_error_because_a_ticket_id_is_a_guid(server, mock_gorelo):
     mock_gorelo.on("POST", LIST, envelope({"Id": 5}))
     text = await call_tool_error(server, "create_ticket", CREATE_MIN)
+    key = mock_gorelo.last.headers["Idempotency-Key"]
     assert text == (
         "Gorelo returned an unexpected response for create_ticket: POST /v1/tickets: Gorelo reported success but the "
-        "new ticket's Id is a number, not a GUID; the write may have been applied, so verify it with a read before "
-        "repeating it"
+        "new ticket's Id is a number, not a GUID. The ticket may or may not have been created. Look for it first with "
+        "search_tickets (this call's client_id, and its title or a distinctive part of it as query). If it is there, use "
+        "it. If it is not there, or you cannot tell, call create_ticket again with exactly the same arguments plus "
+        f'idempotency_key="{key}" within 24 hours: if the first call did create it, Gorelo returns that ticket instead of '
+        "a second one."
     )
     assert [r.method for r in mock_gorelo.requests] == ["POST"]  # not retried, no re-read of a number
 
@@ -2801,15 +2924,16 @@ async def test_create_ticket_shows_every_notification_of_a_rejection(server, moc
 async def test_create_ticket_a_timeout_is_not_confirmed_never_retried_and_never_reread(server, mock_gorelo):
     mock_gorelo.on("POST", LIST, httpx.ReadTimeout("slow"))
     text = await call_tool_error(server, "create_ticket", CREATE_MIN)
-    assert text.startswith("Gorelo did not confirm create_ticket (the request timed out). The change may or may not have been applied.")
-    assert "Verify with a read before retrying" in text
+    assert text.startswith("Gorelo did not confirm create_ticket (the request timed out). The ticket may or may not have been created.")
+    assert "Verify with a read" not in text and "idempotency_key=" in text
     assert [r.method for r in mock_gorelo.requests] == ["POST"]
 
 
 async def test_create_ticket_a_server_error_is_not_retried(server, mock_gorelo):
     mock_gorelo.on("POST", LIST, error_envelope(500, [("070001", "Internal error")]))
     text = await call_tool_error(server, "create_ticket", CREATE_MIN)
-    assert "Gorelo may have applied the change before failing. Verify with a read before retrying." in text
+    assert "Gorelo may have applied the change before failing" not in text and "Verify with a read" not in text
+    assert text.startswith("Gorelo rejected create_ticket (HTTP 500, code 070001): Internal error. The ticket may or may not")
     assert len(mock_gorelo.calls("POST", LIST)) == 1
 
 
@@ -4067,6 +4191,9 @@ NEUTRAL_TEXT_NUMBERS = {
     "080203",  # Gorelo notification code for a missing scope (public error code, not a tenant value)
     "070208",  # Gorelo notification code of a record type the key cannot read (list_deletions; a public error code, not a tenant value)
     "070101",  # example Gorelo notification code in a docstring
+    "070205",  # Gorelo notification code: the Idempotency-Key of a create is still in use (published text; a public error code)
+    "070206",  # Gorelo notification code: a comment edit refused because the comment is not a private note (measured 2026-12-15; a public error code)
+    "502",  # HTTP status code (the published answer when the key store is down)
     "100", "200", "250", "255", "500", "2000", "3650", "5000", "10485760", "65535",  # limits and sizes
     "400", "403", "404", "405", "409", "429",  # HTTP status codes
     "123", "456",  # the neutral id examples ("such as 123", "[123, 456]")
@@ -4168,16 +4295,24 @@ def test_the_helpers_still_refuse_what_strict_typing_already_stops_before_the_to
     assert ticket_ref._ticket_reference("ticket_id", 1234) == "1234"
 
 
-DESCRIPTION_LIMITS = {"update_ticket": 900, "list_tickets": 850, "search_tickets": 900}  # every other tool: 700 characters (list_tickets: the Sla fields of contract b0850edb962d; search_tickets: the early stop and the narrowing of exclude_closed, 1.7.0)
-PARAM_LIMIT = 220  # the view parameter names the fifteen fields of the summary (185 characters), update_ticket.client_id names the two 409s of 1.7.3 (218); every other text is under 160
+# Each limit is the measured size rounded up to the next 50, not a blanket 900 (every other tool: 700 characters). Measured in 1.7.5
+# after its second fix round: create_ticket 899 (measured 821 in 1.7.4: the number parameter and the numbers in the warning result;
+# 890 at the start of the second fix round, 899 after the idempotency_key advice), list_tickets 879 (the Sla fields of contract
+# b0850edb962d and in 1.7.5 HalfwayOn and ResolutionDetails; its limit was 850 in 1.7.4), search_tickets 890 (the early stop and the
+# narrowing of exclude_closed, 1.7.0), update_ticket 862. All four round up to 900.
+DESCRIPTION_LIMITS = {"update_ticket": 900, "list_tickets": 900, "search_tickets": 900, "create_ticket": 900}
+PARAM_LIMIT = 220  # the longest texts (measured in 1.7.5 after its second fix round): create_ticket.idempotency_key (219), update_ticket.client_id names the two 409s of 1.7.3 (218), create_ticket.send_created_email (197), update_ticket.send_email (194), the view parameter names the fifteen fields of the summary (185), create_ticket.number (174); every other text is under 160
 # The size measure (json.dumps of each tool as a client lists it, summed). The advertised
 # schemas are compacted centrally (server.compact_input_schema: no null branches, no "default": null), so what the
 # module still controls is its descriptions. Measured 18314 bytes in 1.5.0 (16150 in 1.3.0; 1.5.0 added source_ids,
 # closed_since and closed_before to the two searches, source_id to update_ticket and the live priority and source
 # reads) with every statement kept; the limit is that plus 10 percent, rounded up to the next 100.
 # Measured 21337 bytes in 1.7.0 (seven more filters and the view parameter on search_tickets, view on list_tickets, the early stop
-# and exclude_closed texts, the lookup wording of update_ticket); the limit is that plus 10 percent, rounded up to the next 100.
-MODULE_BYTES_LIMIT = 23500
+# and exclude_closed texts, the lookup wording of update_ticket); the limit was that plus 10 percent, rounded up to the next 100.
+# Measured 23076 bytes in 1.7.5 (send_email on update_ticket, the idempotency_key of create_ticket and the texts that go with them,
+# HalfwayOn and ResolutionDetails in list_tickets); the limit is that plus about 1 percent, rounded up to the next 100. Measured
+# 23105 bytes after the second fix round of 1.7.5 (the idempotency_key texts of create_ticket): below the limit, so it stays.
+MODULE_BYTES_LIMIT = 23400
 
 
 async def test_the_tool_list_keeps_to_the_concision_limits(server):
@@ -4209,3 +4344,485 @@ async def test_the_two_waiting_filters_name_the_apps_new_labels(server):
     assert "Waiting on" not in props["create_ticket"]["is_unread"]["description"]  # the pairing of the field and the label is not measured
     doc = " ".join((mine()["list_tickets"].fn.__doc__ or "").split())
     assert 'IsWaitingOnThem ("Waiting on them"' in doc
+
+
+async def test_create_ticket_a_number_gorelo_did_not_keep_adds_a_number_warning(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, envelope({"Id": uid(5), "Number": 1236}))
+    mock_gorelo.on("GET", f"{LIST}/{uid(5)}", envelope({**ticket_detail(5), "Number": 1236}))
+    result = await call_tool(server, "create_ticket", {**CREATE_MIN, "created_on": "2020-05-05T05:05:05Z", "number": 4711})
+    assert result["Number"] == 1236
+    assert result["number_warning"].startswith("number: 4711 was sent but Gorelo numbered the ticket 1236.")
+    assert "do not create it again" in result["number_warning"]
+    assert len(mock_gorelo.calls("POST", LIST)) == 1
+
+
+async def test_create_ticket_a_kept_number_adds_no_warning(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, envelope({"Id": uid(5), "Number": 4711}))
+    mock_gorelo.on("GET", f"{LIST}/{uid(5)}", envelope({**ticket_detail(5), "Number": 4711}))
+    result = await call_tool(server, "create_ticket", {**CREATE_MIN, "created_on": "2020-05-05T05:05:05Z", "number": 4711})
+    assert result == {**ticket_detail(5), "Number": 4711}
+
+
+async def test_create_ticket_a_failed_reread_with_another_number_adds_both_warnings(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, envelope({"Id": uid(5), "Number": 1236}))
+    mock_gorelo.on("GET", f"{LIST}/{uid(5)}", error_envelope(404, [("070401", "Ticket not found")]))
+    result = await call_tool(server, "create_ticket", {**CREATE_MIN, "created_on": "2020-05-05T05:05:05Z", "number": 4711})
+    assert set(result) == {"Id", "warning", "Number", "number_warning"} and result["Number"] == 1236
+
+
+# --------------------------------------------------------------------------
+# 1.7.5: create_ticket sends an Idempotency-Key and says how to repeat an unconfirmed create (contract 732a9fee8c84).
+# Measured 2026-12-15: the same key and body answer the first ticket again with Idempotent-Replayed: true, the same key
+# with another body is a 400 on Idempotency-Key, a create the client cancelled was applied once, a create that answered
+# HTTP 500 left no ticket once. Published text only, not measured: the 24 hours, the 409 070205 with Retry-After, the 502.
+# Also the email texts of both writes and update_ticket send_email
+# --------------------------------------------------------------------------
+
+UUID_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+SUPPLIED_KEY = "retry-key-2026-12-15-A"
+
+
+def sent_key(mock):
+    return mock.calls("POST", LIST)[-1].headers["Idempotency-Key"]
+
+
+async def test_create_ticket_sends_a_fresh_uuid_as_the_idempotency_key_on_every_call(server, mock_gorelo):
+    created(mock_gorelo)
+    await call_tool(server, "create_ticket", CREATE_MIN)
+    await call_tool(server, "create_ticket", CREATE_MIN)
+    first, second = (request.headers["Idempotency-Key"] for request in mock_gorelo.calls("POST", LIST))
+    assert UUID_TEXT.fullmatch(first) and UUID_TEXT.fullmatch(second) and first != second
+    post = mock_gorelo.calls("POST", LIST)[0]
+    assert (b"Idempotency-Key", first.encode()) in post.headers.raw  # the name keeps this exact spelling
+    assert post.json == CREATE_MIN_BODY  # the key travels in the header, never in the body
+    assert "IdempotencyKey" not in post.json and "Idempotency-Key" not in post.json
+
+
+async def test_create_ticket_sends_the_key_the_caller_gave_exactly_and_the_body_does_not_change(server, mock_gorelo):
+    created(mock_gorelo)
+    await call_tool(server, "create_ticket", {**CREATE_MIN, "idempotency_key": SUPPLIED_KEY})
+    await call_tool(server, "create_ticket", {**CREATE_MIN, "idempotency_key": SUPPLIED_KEY})
+    posts = mock_gorelo.calls("POST", LIST)
+    assert [p.headers["Idempotency-Key"] for p in posts] == [SUPPLIED_KEY, SUPPLIED_KEY]
+    assert posts[0].json == posts[1].json == CREATE_MIN_BODY
+
+
+async def test_create_ticket_sends_the_key_with_every_optional_field_and_the_same_body_as_without_it(server, mock_gorelo):
+    created(mock_gorelo)
+    await call_tool(server, "create_ticket", {**CREATE_FULL, "idempotency_key": SUPPLIED_KEY})
+    post = mock_gorelo.calls("POST", LIST)[0]
+    assert post.json == CREATE_FULL_BODY and post.headers["Idempotency-Key"] == SUPPLIED_KEY
+
+
+async def test_create_ticket_accepts_a_key_of_255_visible_characters(server, mock_gorelo):
+    created(mock_gorelo)
+    key = "k" * 128 + "~!" * 63 + "z"
+    assert len(key) == 255
+    await call_tool(server, "create_ticket", {**CREATE_MIN, "idempotency_key": key})
+    assert sent_key(mock_gorelo) == key
+
+
+@pytest.mark.parametrize(
+    "bad, what",
+    [
+        pytest.param("", "a text of 0 characters", id="empty"),
+        pytest.param("two words", "a text of 9 characters", id="space"),
+        pytest.param(" key", "a text of 4 characters", id="leading-space"),
+        pytest.param("tab\tkey", "a text of 7 characters", id="tab"),
+        pytest.param("line\nbreak", "a text of 10 characters", id="newline"),
+        pytest.param("caf\u00e9", "a text of 4 characters", id="non-ascii"),
+        pytest.param("k" * 256, "a text of 256 characters", id="256-characters"),
+    ],
+)
+async def test_create_ticket_refuses_a_bad_supplied_key_locally_without_quoting_it(server, mock_gorelo, bad, what):
+    text = await call_tool_error(server, "create_ticket", {**CREATE_MIN, "idempotency_key": bad})
+    assert text.startswith("idempotency_key: must be 1 to 255 visible ASCII characters without spaces, got " + what)
+    assert text.endswith("Give a key of that kind or omit idempotency_key")
+    assert "an earlier create_ticket error gave you" not in text  # the key is the caller's own now (1.7.5 fix round)
+    assert mock_gorelo.requests == []
+    if bad:
+        assert f'"{bad}"' not in text and f"'{bad}'" not in text and f"got {bad}" not in text
+
+
+@pytest.mark.parametrize("bad", [5, True, ["k"]])
+async def test_create_ticket_refuses_a_key_that_is_not_text_before_any_request(server, mock_gorelo, bad):
+    text = await call_tool_error(server, "create_ticket", {**CREATE_MIN, "idempotency_key": bad})
+    assert "idempotency_key" in text
+    assert mock_gorelo.requests == []
+
+
+UNCONFIRMED_CREATES = [
+    pytest.param(httpx.ReadTimeout("slow"), "the request timed out", id="timeout"),
+    pytest.param(httpx.ReadError("lost"), "the connection failed", id="lost-connection"),
+    pytest.param(error_envelope(500, [("070001", "Internal error")]), "HTTP 500", id="500"),
+    pytest.param(
+        error_envelope(502, [("070001", "The idempotency store is unavailable.", None)]), "HTTP 502", id="502-key-store"
+    ),
+    pytest.param(httpx.Response(303, headers={"Location": "https://elsewhere.example/"}), "unexpected response", id="3xx"),
+    pytest.param(httpx.Response(200, text="<html>ok</html>", headers={"Content-Type": "text/html"}), "unexpected response", id="unreadable-2xx"),
+    pytest.param(envelope({}), "without an Id", id="missing-id"),
+    pytest.param(envelope({"Id": 12}), "not a GUID", id="id-not-a-guid"),
+]
+
+
+@pytest.mark.parametrize("answer, shows", UNCONFIRMED_CREATES)
+async def test_an_unconfirmed_create_names_the_key_to_repeat_it_with_and_not_the_generic_advice(server, mock_gorelo, answer, shows):
+    mock_gorelo.on("POST", LIST, answer)
+    text = await call_tool_error(server, "create_ticket", CREATE_MIN)
+    key = sent_key(mock_gorelo)
+    assert UUID_TEXT.fullmatch(key) and shows in text
+    assert "The ticket may or may not have been created." in text
+    assert f'call create_ticket again with exactly the same arguments plus idempotency_key="{key}" within 24 hours' in text
+    assert "if the first call did create it, Gorelo returns that ticket instead of a second one." in text
+    # look first, then repeat: the order of the sentences is the advice
+    assert text.index("Look for it first with search_tickets") < text.index("If it is there, use it.") < text.index(
+        "If it is not there, or you cannot tell, call create_ticket again"
+    )
+    assert "To repeat it safely" not in text and "instead of creating a second one" not in text
+    for advice in ("erify", "Gorelo may have applied the change before failing", "The change may or may not have been applied"):
+        assert advice not in text, advice
+    assert [r.method for r in mock_gorelo.requests] == ["POST"]  # nothing retried, nothing read back
+
+
+async def test_an_unconfirmed_create_gives_back_the_key_the_caller_supplied(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, httpx.ReadTimeout("slow"))
+    text = await call_tool_error(server, "create_ticket", {**CREATE_MIN, "idempotency_key": SUPPLIED_KEY})
+    assert f'plus idempotency_key="{SUPPLIED_KEY}" within 24 hours' in text
+    assert sent_key(mock_gorelo) == SUPPLIED_KEY
+
+
+async def test_an_unconfirmed_create_keeps_the_trace_id_at_the_end(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, error_envelope(502, [("070001", "Upstream is unavailable.")], trace_id="00-u-1"))
+    text = await call_tool_error(server, "create_ticket", CREATE_MIN)
+    assert "Upstream is unavailable." in text and text.endswith("[trace 00-u-1]")
+    assert text.count("[trace") == 1
+
+
+async def test_an_unconfirmed_create_with_a_taken_number_is_still_an_unconfirmed_create(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, httpx.ReadTimeout("slow"))
+    args = {**CREATE_MIN, "created_on": "2020-05-05T05:05:05Z", "number": 4711}
+    text = await call_tool_error(server, "create_ticket", args)
+    assert "already used" not in text and "idempotency_key=" in text
+
+
+async def test_a_refused_connection_says_nothing_was_sent_and_needs_no_key(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, httpx.ConnectError("refused"))
+    text = await call_tool_error(server, "create_ticket", CREATE_MIN)
+    assert "Nothing was sent, so repeating it is safe." in text and "idempotency_key" not in text
+
+
+IN_USE = [("070205", "A request with this Idempotency-Key is still being processed.")]
+
+
+async def test_a_409_with_code_070205_says_the_first_call_is_still_running_and_nothing_new_was_created(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, error_envelope(409, IN_USE, trace_id="00-k-1"), headers={"Retry-After": "3"})
+    text = await call_tool_error(server, "create_ticket", CREATE_MIN)
+    key = sent_key(mock_gorelo)
+    assert text == (
+        "Gorelo rejected create_ticket (HTTP 409, code 070205): it is still working on the first call with this "
+        "idempotency_key, so nothing new was created. Call create_ticket again in a few seconds with exactly the same "
+        f'arguments plus idempotency_key="{key}": it then returns that ticket. [trace 00-k-1]'
+    )
+    assert [r.method for r in mock_gorelo.requests] == ["POST"]  # not retried, no waiting, no read
+
+
+async def test_a_409_with_code_070205_is_never_a_taken_number_even_when_number_was_given(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, error_envelope(409, [("070205", "Key in use.", "Number")]))
+    args = {**CREATE_MIN, "created_on": "2020-05-05T05:05:05Z", "number": 4711, "idempotency_key": SUPPLIED_KEY}
+    text = await call_tool_error(server, "create_ticket", args)
+    assert "already used" not in text and "number:" not in text and "nothing new was created" in text
+    assert f'idempotency_key="{SUPPLIED_KEY}"' in text
+
+
+async def test_a_409_without_070205_is_still_a_taken_number_when_number_was_given(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, error_envelope(409, [("070901", "A ticket with this number already exists.", "Number")]))
+    args = {**CREATE_MIN, "created_on": "2020-05-05T05:05:05Z", "number": 4711}
+    text = await call_tool_error(server, "create_ticket", args)
+    assert "ticket number 4711 is already used by another ticket" in text and "nothing new was created" not in text
+
+
+@pytest.mark.parametrize("prop", ["Idempotency-Key", "idempotency-key"])
+async def test_a_400_on_the_key_maps_to_idempotency_key_and_says_what_it_means(server, mock_gorelo, prop):
+    mock_gorelo.on(
+        "POST", LIST,
+        error_envelope(400, [("070101", "This key was used with a different request.", prop)], trace_id="00-b-1"),
+    )
+    text = await call_tool_error(server, "create_ticket", {**CREATE_MIN, "idempotency_key": SUPPLIED_KEY})
+    assert text == (
+        "Gorelo rejected create_ticket (HTTP 400, code 070101): idempotency_key: This key was used with a different "
+        "request. This key was already used for a create with other arguments, and that call may have created its "
+        "ticket: look for that ticket first with search_tickets. To repeat that call use exactly its arguments with "
+        "this key; for a different ticket call create_ticket with another idempotency_key or none. [trace 00-b-1]"
+    )
+    assert text.endswith("[trace 00-b-1]") and SUPPLIED_KEY not in text
+    assert len(mock_gorelo.requests) == 1
+
+
+async def test_a_400_on_the_key_gives_gorelos_text_first_and_does_not_invite_a_blind_retry_with_a_new_key(server, mock_gorelo):
+    # measured 2026-12-15: the same key with another body is a 400 on Idempotency-Key and Gorelo's own message tells the
+    # caller to use a new key; the earlier call that used the key may have created its ticket, so the tool's advice comes
+    # after Gorelo's text and says to look for that ticket before anything else
+    gorelo = (
+        "This Idempotency-Key was already used with a different request body. Use a new key for a different request."
+    )
+    mock_gorelo.on("POST", LIST, error_envelope(400, [("070101", gorelo, "Idempotency-Key")], trace_id="00-b-2"))
+    text = await call_tool_error(server, "create_ticket", {**CREATE_MIN, "idempotency_key": SUPPLIED_KEY})
+    assert text.startswith(f"Gorelo rejected create_ticket (HTTP 400, code 070101): idempotency_key: {gorelo} ")
+    assert text.index("look for that ticket first with search_tickets") < text.index("To repeat that call use exactly its arguments")
+    assert text.index("To repeat that call use exactly its arguments") < text.index("for a different ticket call create_ticket")
+    for old in ("omit idempotency_key", "within 24 hours", "not a valid key", "To repeat the earlier call"):
+        assert old not in text, old
+    assert [r.method for r in mock_gorelo.requests] == ["POST"]  # nothing is retried and no search is made by the tool
+
+
+async def test_a_400_on_a_body_field_is_not_given_the_key_explanation(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, error_envelope(400, [("070101", "is not valid", "Title")], trace_id="00-c-1"))
+    text = await call_tool_error(server, "create_ticket", CREATE_MIN)
+    assert text == "Gorelo rejected create_ticket (HTTP 400, code 070101): title: is not valid [trace 00-c-1]"
+
+
+async def test_the_error_field_map_names_the_header_and_the_body_map_does_not():
+    assert tickets.CREATE_ERROR_FIELDS == {**tickets.CREATE_FIELDS, "idempotency_key": "Idempotency-Key"}
+    assert "Idempotency-Key" not in tickets.CREATE_FIELDS.values()
+
+
+async def test_a_replayed_create_adds_a_note_to_the_read_back_record(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, httpx.Response(200, json=envelope({"Id": uid(5)}), headers={"Idempotent-Replayed": "true"}))
+    mock_gorelo.on("GET", f"{LIST}/{uid(5)}", envelope(ticket_detail(5)))
+    result = await call_tool(server, "create_ticket", {**CREATE_MIN, "idempotency_key": SUPPLIED_KEY})
+    assert result == {**ticket_detail(5), "note": tickets.REPLAY_NOTE}
+    assert result["note"] == (
+        "Gorelo replayed the answer of an earlier create_ticket call with this idempotency_key, so this is that ticket "
+        "and no second one was created."
+    )
+    assert [r.method for r in mock_gorelo.requests] == ["POST", "GET"]
+
+
+async def test_a_replayed_create_adds_the_note_to_the_id_and_warning_shape_too(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, httpx.Response(200, json=envelope({"Id": uid(5)}), headers={"Idempotent-Replayed": "true"}))
+    mock_gorelo.on("GET", f"{LIST}/{uid(5)}", error_envelope(404, [("070401", "Ticket not found")]))
+    result = await call_tool(server, "create_ticket", {**CREATE_MIN, "idempotency_key": SUPPLIED_KEY})
+    assert set(result) == {"Id", "warning", "note"} and result["note"] == tickets.REPLAY_NOTE
+
+
+@pytest.mark.parametrize("headers", [{}, {"Idempotent-Replayed": "false"}, {"Idempotent-Replayed": "yes"}])
+async def test_a_create_that_was_not_replayed_has_no_note(server, mock_gorelo, headers):
+    mock_gorelo.on("POST", LIST, httpx.Response(200, json=envelope({"Id": uid(5)}), headers=headers))
+    mock_gorelo.on("GET", f"{LIST}/{uid(5)}", envelope(ticket_detail(5)))
+    assert await call_tool(server, "create_ticket", CREATE_MIN) == ticket_detail(5)
+
+
+def _private_records(caplog, secrets):
+    """The log records of this module's own code (the framework's DEBUG argument line is outside it) that hold a secret."""
+    found = []
+    for record in caplog.records:
+        if record.name.startswith(("fastmcp", "mcp")):
+            continue
+        text = record.getMessage()
+        if any(secret in text for secret in secrets):
+            found.append((record.name, text))
+    return found
+
+
+async def test_the_tool_logs_no_key_when_the_create_succeeds(server, mock_gorelo, caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    created(mock_gorelo)
+    await call_tool(server, "create_ticket", {**CREATE_MIN, "idempotency_key": SUPPLIED_KEY})
+    await call_tool(server, "create_ticket", CREATE_MIN)
+    generated = sent_key(mock_gorelo)
+    assert caplog.records
+    assert _private_records(caplog, [SUPPLIED_KEY, generated]) == []
+
+
+async def test_the_tool_logs_no_key_when_the_create_is_unconfirmed(server, mock_gorelo, caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    mock_gorelo.on("POST", LIST, httpx.ReadTimeout("slow"))
+    await call_tool_error(server, "create_ticket", {**CREATE_MIN, "idempotency_key": SUPPLIED_KEY})
+    await call_tool_error(server, "create_ticket", CREATE_MIN)
+    generated = sent_key(mock_gorelo)
+    assert _private_records(caplog, [SUPPLIED_KEY, generated]) == []
+
+
+async def test_nothing_is_retried_by_the_tool_after_a_5xx(server, mock_gorelo):
+    mock_gorelo.on("POST", LIST, error_envelope(503, [("070001", "Busy")]))
+    await call_tool_error(server, "create_ticket", CREATE_MIN)
+    assert len(mock_gorelo.calls("POST", LIST)) == 1
+
+
+# create_ticket: the email texts (published text of POST /v1/tickets and of SendTicketCreatedEmail)
+
+
+async def test_send_created_email_true_without_a_contact_is_refused_locally(server, mock_gorelo):
+    text = await call_tool_error(server, "create_ticket", {**CREATE_MIN, "send_created_email": True})
+    assert text == (
+        "send_created_email: the ticket-created email goes to the contact of the ticket, so true needs contact_id; "
+        "give contact_id or omit send_created_email"
+    )
+    assert mock_gorelo.requests == []
+
+
+async def test_send_created_email_true_with_a_contact_is_sent(server, mock_gorelo):
+    created(mock_gorelo)
+    await call_tool(server, "create_ticket", {**CREATE_MIN, "contact_id": 9103, "send_created_email": True})
+    assert mock_gorelo.calls("POST", LIST)[0].json == {**CREATE_MIN_BODY, "ContactId": 9103, "SendTicketCreatedEmail": True}
+
+
+async def test_send_created_email_false_needs_no_contact(server, mock_gorelo):
+    created(mock_gorelo)
+    await call_tool(server, "create_ticket", {**CREATE_MIN, "send_created_email": False})
+    assert mock_gorelo.calls("POST", LIST)[0].json["SendTicketCreatedEmail"] is False
+
+
+async def test_a_backdated_ticket_with_send_created_email_true_keeps_its_own_refusal(server, mock_gorelo):
+    args = {**CREATE_MIN, "contact_id": 9103, "send_created_email": True, "created_on": "2020-01-01T00:00:00Z"}
+    text = await call_tool_error(server, "create_ticket", args)
+    assert text.startswith("send_created_email: Gorelo ignores it when created_on is supplied")
+    text = await call_tool_error(server, "create_ticket", {**args, "contact_id": None})
+    assert text.startswith("send_created_email: Gorelo ignores it when created_on is supplied")  # the import rule comes first
+    assert mock_gorelo.requests == []
+
+
+async def test_the_create_ticket_texts_say_what_the_spec_says_about_emails_and_retries(server):
+    spec = json.loads(LATEST_SPEC.read_text(encoding="utf-8"))
+    post = " ".join(operation("post", "/v1/tickets")["description"].split())
+    assert "With false (the default) it still goes to a ticket whose `SourceId` is 2 (Email) or 4 (Chat)" in post
+    assert "A ticket created with `CreatedOn` or `ClosedOn` is an import and emails no one." in post
+    assert "The account's automation rules for a new ticket also run and may email the contact." in post
+    assert "Send an `Idempotency-Key` header" in post and "`Idempotent-Replayed: true`" in post
+    assert "(`070205`)" in post and "502 (`UpstreamUnavailable`)" in post and "1 to 255 visible ASCII characters" in post
+    flag = " ".join(spec["components"]["schemas"]["CreateTicketCommand"]["properties"]["SendTicketCreatedEmail"]["description"].split())
+    assert "even when the account has turned new-ticket emails off" in flag and "Needs a ContactId." in flag
+    assert "SourceId of 2 (Email) or 4 (Chat) when the account sends new-ticket emails" in flag
+    listed = {tool.name: tool for tool in await list_tools(server)}
+    create = listed["create_ticket"]
+    props = create.inputSchema["properties"]
+    assert props["idempotency_key"]["description"] == (
+        "Your own key (UUID or 1-255 visible ASCII, no spaces) on the FIRST call of a create you may repeat: only the same "
+        "key returns the first ticket. Omit it and the tool makes one; a repeat needs the key an error text names."
+    )
+    assert len(props["idempotency_key"]["description"]) <= 220  # 219 since the second fix round of 1.7.5
+    assert "idempotency_key" not in create.inputSchema.get("required", [])
+    assert "Idempotency-Key" not in json.dumps(props)  # the header name is not a parameter
+    text = " ".join(create.description.split())
+    assert (
+        "A create that times out or is cancelled may still have created the ticket: look for it first; pass your own "
+        "idempotency_key on the first call and repeat only with that same key and arguments."
+    ) in text
+    assert "Retry an unconfirmed create" not in text and "its error gives" not in text
+    assert len(create.description) <= 900  # 899 since the second fix round of 1.7.5
+
+
+# update_ticket: send_email (UpdateTicketCommand.SendEmail, published text; read only when StatusId changes the status)
+
+
+@pytest.mark.parametrize("flag", [True, False])
+async def test_update_ticket_sends_send_email_next_to_the_status_with_the_exact_body(server, mock_gorelo, flag):
+    updated(mock_gorelo)
+    await call_tool(server, "update_ticket", {"ticket_id": T1, "status_id": 2, "send_email": flag})
+    patch = mock_gorelo.calls("PATCH", f"{LIST}/{T1}")[0]
+    assert patch.json == {"StatusId": 2, "SendEmail": flag} and patch.json["SendEmail"] is flag
+
+
+async def test_update_ticket_without_send_email_sends_no_send_email_field(server, mock_gorelo):
+    updated(mock_gorelo)
+    await call_tool(server, "update_ticket", {"ticket_id": T1, "status_id": 2})
+    assert mock_gorelo.calls("PATCH", f"{LIST}/{T1}")[0].json == {"StatusId": 2}
+
+
+async def test_update_ticket_send_email_false_travels_with_the_other_changes_and_the_stamps(server, mock_gorelo):
+    updated(mock_gorelo)
+    args = {"ticket_id": T1, "status_id": 3, "send_email": False, "title": "T", "updated_by_name": "Bot", "updated_on": "2020-01-01T00:00:00Z"}
+    await call_tool(server, "update_ticket", args)
+    assert mock_gorelo.calls("PATCH", f"{LIST}/{T1}")[0].json == {
+        "StatusId": 3, "SendEmail": False, "Title": "T", "UpdatedByName": "Bot", "UpdatedOn": "2020-01-01T00:00:00Z",
+    }
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({}, id="alone"),
+        pytest.param({"updated_on": "2020-01-01T00:00:00Z", "updated_by_name": "Bot"}, id="with-the-stamps"),
+        pytest.param({"title": "New title"}, id="with-another-field"),
+    ],
+)
+@pytest.mark.parametrize("flag", [True, False])
+@pytest.mark.parametrize("given", [T1, "1234", "TCK-1234"])
+async def test_update_ticket_send_email_without_status_id_is_refused_before_any_request(server, mock_gorelo, given, flag, extra):
+    text = await call_tool_error(server, "update_ticket", {"ticket_id": given, "send_email": flag, **extra})
+    assert text == (
+        "send_email: Gorelo reads it only when status_id changes the status, and it is no update on its own; "
+        "give status_id as well or omit send_email"
+    )
+    assert mock_gorelo.requests == []  # no lookup of a number, no PATCH
+
+
+async def test_update_ticket_send_email_true_with_closed_on_is_refused_locally(server, mock_gorelo):
+    args = {"ticket_id": "1234", "status_id": 4, "closed_on": "2020-01-01T00:00:00Z", "send_email": True}
+    text = await call_tool_error(server, "update_ticket", args)
+    assert text.startswith("send_email: true has no effect with closed_on")
+    assert "history and emails nobody" in text and "send_email=false" in text
+    assert mock_gorelo.requests == []
+
+
+async def test_update_ticket_send_email_false_with_closed_on_is_accepted(server, mock_gorelo):
+    updated(mock_gorelo)
+    args = {"ticket_id": T1, "status_id": 4, "closed_on": "2020-01-01T00:00:00Z", "send_email": False}
+    await call_tool(server, "update_ticket", args)
+    assert mock_gorelo.calls("PATCH", f"{LIST}/{T1}")[0].json == {"StatusId": 4, "ClosedOn": "2020-01-01T00:00:00Z", "SendEmail": False}
+
+
+async def test_update_ticket_closed_on_without_send_email_is_unchanged(server, mock_gorelo):
+    updated(mock_gorelo)
+    await call_tool(server, "update_ticket", {"ticket_id": T1, "status_id": 4, "closed_on": "2020-01-01T00:00:00Z"})
+    assert mock_gorelo.calls("PATCH", f"{LIST}/{T1}")[0].json == {"StatusId": 4, "ClosedOn": "2020-01-01T00:00:00Z"}
+
+
+@pytest.mark.parametrize("bad", ["false", "true", 0, 1, "no"])
+async def test_update_ticket_send_email_is_a_strict_boolean(server, mock_gorelo, bad):
+    text = await call_tool_error(server, "update_ticket", {"ticket_id": T1, "status_id": 2, "send_email": bad})
+    assert "send_email" in text
+    assert mock_gorelo.requests == []
+
+
+async def test_a_gorelo_400_on_send_email_names_the_parameter(server, mock_gorelo):
+    mock_gorelo.on("PATCH", f"{LIST}/{T1}", error_envelope(400, [("070101", "is not valid", "SendEmail")], trace_id="00-s-1"))
+    text = await call_tool_error(server, "update_ticket", {"ticket_id": T1, "status_id": 2, "send_email": False})
+    assert text == "Gorelo rejected update_ticket (HTTP 400, code 070101): send_email: is not valid [trace 00-s-1]"
+
+
+async def test_the_update_ticket_texts_say_what_the_spec_says_about_the_status_email(server):
+    spec = json.loads(LATEST_SPEC.read_text(encoding="utf-8"))
+    props = spec["components"]["schemas"]["UpdateTicketCommand"]["properties"]
+    send = " ".join(props["SendEmail"]["description"].split())
+    assert "Read only when StatusId changes the status" in send and "it is not stored, and on its own it is not an update" in send
+    assert "Technician notifications and automation rules are unaffected, and a rule may send its own email." in send
+    assert "Defaults to true" in send
+    status = " ".join(props["StatusId"]["description"].split())
+    assert "when the account is set to email that status (every status, unless the account has chosen which)" in status
+    assert "Solved and Closed are emailed like any other status, with no survey." in status
+    patch = " ".join(operation("patch", "/v1/tickets/{ticketId}")["description"].split())
+    assert "A close with `ClosedOn` is an import and emails no one." in patch
+    listed = {tool.name: tool for tool in await list_tools(server)}
+    update = listed["update_ticket"]
+    described = update.inputSchema["properties"]
+    assert described["send_email"]["description"] == (
+        "Only with status_id. false skips the status updated email to the contact (automation rules may still email); "
+        "true is the default and is refused with closed_on, a history close that emails nobody"
+    )
+    assert "Emails the contact when the account emails that status" in described["status_id"]["description"]
+    assert "send_email" in described["status_id"]["description"]
+    assert len(described["send_email"]["description"]) <= 220 and len(described["status_id"]["description"]) <= 220
+    assert "send_email" not in update.inputSchema.get("required", [])
+    text = " ".join(update.description.split())
+    for fragment in (
+        "a status change may email the contact when the account is set to email that status",
+        "send_email=false skips that one email; automation rules still run and may email",
+        "A close with closed_on emails nobody and runs no automation.",
+    ):
+        assert fragment in text, fragment
+    assert len(update.description) <= 900

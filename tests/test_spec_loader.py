@@ -127,7 +127,7 @@ def test_the_real_index_loads_with_every_operation(spec_index):
     swapped = json.loads(DEFAULT_OVERRIDES_PATH.read_text(encoding="utf-8"))["replace_ops"]
     assert swapped == {}
     assert set(spec_index.ops) == (set(raw["ops"]) - set(swapped)) | set(swapped.values())
-    assert len(spec_index.ops) == len(raw["ops"]) == 172  # 170 until the 2026-12-08 spec (contract 533e6ec8e09e), 169 until the 2026-11-05 spec (contract b0850edb962d), 125 until the 2026-10-29 spec
+    assert len(spec_index.ops) == len(raw["ops"]) == 173  # 172 until the 2026-12-15 spec (contract 732a9fee8c84), 170 until the 2026-12-08 spec (contract 533e6ec8e09e), 169 until the 2026-11-05 spec (contract b0850edb962d), 125 until the 2026-10-29 spec
     # the hashes still describe the published spec, which is what the changelog watcher compares
     assert spec_index.sha256 == raw["sha256"] and spec_index.contract_sha256 == raw["contract_sha256"]
     assert spec_index.openapi == raw["openapi"] and spec_index.source == raw["source"]
@@ -566,7 +566,7 @@ def test_every_real_body_accepts_a_fully_populated_well_shaped_body(spec_index):
         names = validate_body(op, body)
         assert set(op.body["fields"]) <= names, key
         checked += 1
-    assert checked == 55  # 53 until the 2026-12-08 spec added the two contact tag bodies; every JSON body of the live spec (36 until the 2026-10-29 spec added 17; 32 until the 2026-10-17 spec added four)
+    assert checked == 56  # 55 until the 2026-12-15 spec added the comment edit body (UpdateCommentCommand); 53 until the 2026-12-08 spec added the two contact tag bodies; every JSON body of the live spec (36 until the 2026-10-29 spec added 17; 32 until the 2026-10-17 spec added four)
 
 
 def test_a_body_for_an_operation_without_one_is_a_violation(tiny):
@@ -739,3 +739,31 @@ def test_every_real_placeholder_accepts_a_valid_id_and_refuses_a_traversal(spec_
                     validate_path_param(op, name, bad)
             checked += 1
     assert checked == sum(len(op.path_placeholders) for op in spec_index.ops.values()) and checked > 50
+
+
+# --------------------------------------------------------------------------
+# Header parameters (spec index key "header_params", since the 2026-12-15 spec)
+# --------------------------------------------------------------------------
+
+
+def test_an_operation_without_the_key_has_no_header_parameters(tiny):
+    assert all(op.header_params == {} for op in tiny.ops.values())
+
+
+def test_an_operation_exposes_the_header_parameters_the_index_records():
+    data = tiny_data()
+    entry = {"type": "string", "required": False}
+    data["ops"]["POST /v1/things"]["header_params"] = {"Idempotency-Key": dict(entry)}
+    loaded = SpecIndex(data)
+    assert loaded.op("POST /v1/things").header_params == {"Idempotency-Key": entry}
+    assert loaded.op("GET /v1/things").header_params == {}
+    # a copy: changing it never changes the index the loader was given
+    loaded.op("POST /v1/things").header_params["X-Other"] = {}
+    assert "X-Other" not in data["ops"]["POST /v1/things"]["header_params"]
+
+
+def test_the_real_index_gives_only_the_ticket_create_a_header_parameter(spec_index):
+    headed = {key: op.header_params for key, op in spec_index.ops.items() if op.header_params}
+    assert headed == {"POST /v1/tickets": {"Idempotency-Key": {"type": "string", "required": False}}}
+    # the query names and the body checks are unaffected: the header is not a query parameter
+    assert "Idempotency-Key" not in spec_index.op("POST /v1/tickets").query_params

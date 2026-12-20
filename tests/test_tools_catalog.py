@@ -187,9 +187,10 @@ def test_every_field_map_entry_is_a_name_the_spec_knows(spec_index):
 def test_the_create_and_update_maps_cover_exactly_the_documented_fields(spec_index):
     create = spec_index.op("POST /v1/items").body["fields"]
     update = spec_index.op("PATCH /v1/items/{itemId}").body["fields"]
-    assert set(catalog.CREATE_FIELDS.values()) == set(create)
-    # every UpdateItemCommand field except TypeId, which Gorelo refuses whenever it is present
-    assert set(catalog.UPDATE_FIELDS.values()) == set(update) - {"TypeId"}
+    # Number is left out on purpose (1.7.5): Gorelo no longer writes a product number, a sent one silently becomes the SKU
+    assert set(catalog.CREATE_FIELDS.values()) == set(create) - {"Number"}
+    # every UpdateItemCommand field except TypeId, which Gorelo refuses whenever it is present, and Number
+    assert set(catalog.UPDATE_FIELDS.values()) == set(update) - {"TypeId", "Number"}
     assert "TypeId" not in catalog.UPDATE_FIELDS.values()
 
 
@@ -836,7 +837,6 @@ async def test_a_full_product_sends_every_given_field_under_its_pascal_name(serv
     args = {
         "type": "product",
         "name": "Widget",
-        "number": "W-100",
         "description": "A very useful thing",
         "category_id": 4,
         "subcategory_id": 9,
@@ -855,7 +855,6 @@ async def test_a_full_product_sends_every_given_field_under_its_pascal_name(serv
     assert mock_gorelo.requests[0].json == {
         "TypeId": 1,
         "Name": "Widget",
-        "Number": "W-100",
         "Description": "A very useful thing",
         "CategoryId": 4,
         "SubcategoryId": 9,
@@ -923,7 +922,7 @@ async def test_a_bundle_only_field_on_a_product_is_a_local_error(server, mock_go
     assert mock_gorelo.requests == []
 
 
-@pytest.mark.parametrize("field, value", [("sku", "S-1"), ("part_number", "PN-1"), ("manufacturer", "Acme"), ("unit_cost", 0)])
+@pytest.mark.parametrize("field, value", [("part_number", "PN-1"), ("manufacturer", "Acme"), ("unit_cost", 0)])
 async def test_a_product_only_field_on_a_bundle_is_a_local_error(server, mock_gorelo, field, value):
     args = {"type": "bundle", "name": "Kit", "sub_items": [{"item_id": PRODUCT_A, "quantity": 1}], field: value}
     text = await call_tool_error(server, "create_item", args)
@@ -938,9 +937,9 @@ async def test_every_wrong_type_field_is_named_in_one_error(server, mock_gorelo)
     args = {"type": "product", "name": "Widget", "sub_items": [{"item_id": PRODUCT_A, "quantity": 1}], "show_sub_items_on_invoice": True}
     text = await call_tool_error(server, "create_item", args)
     assert text.startswith("sub_items, show_sub_items_on_invoice: only valid for bundles")
-    args = {"type": "bundle", "name": "Kit", "sub_items": [{"item_id": PRODUCT_A, "quantity": 1}], "sku": "S", "unit_cost": 3}
+    args = {"type": "bundle", "name": "Kit", "sub_items": [{"item_id": PRODUCT_A, "quantity": 1}], "part_number": "P", "manufacturer": "M", "unit_cost": 3}
     text = await call_tool_error(server, "create_item", args)
-    assert text.startswith("sku, unit_cost: only valid for products")
+    assert text.startswith("part_number, manufacturer, unit_cost: only valid for products")
     assert mock_gorelo.requests == []
 
 
@@ -985,7 +984,7 @@ async def test_the_schema_already_refuses_bad_sub_items_before_the_tool_runs(ser
     assert mock_gorelo.requests == []
 
 
-@pytest.mark.parametrize("field", ["name", "number", "description", "vendor", "external_product_id", "sku", "part_number", "manufacturer"])
+@pytest.mark.parametrize("field", ["name", "description", "vendor", "external_product_id", "sku", "part_number", "manufacturer"])
 @pytest.mark.parametrize("blank", ["", "   "])
 async def test_blank_text_is_refused_on_create(server, mock_gorelo, field, blank):
     args = {"type": "product", "name": "Widget", field: blank}
@@ -1249,7 +1248,7 @@ async def test_an_update_sends_only_the_given_field_and_rereads_the_item(server,
 async def test_an_update_never_sends_a_type_id(server, mock_gorelo):
     route_update(mock_gorelo)
     args = {
-        "item_id": ITEM_ID, "name": "Widget 2", "number": "W-101", "description": "d", "sku": "S", "part_number": "P",
+        "item_id": ITEM_ID, "name": "Widget 2", "description": "d", "sku": "S", "part_number": "P",
         "manufacturer": "M", "vendor": "V", "external_product_id": "X", "category_id": 4, "subcategory_id": 9,
         "client_id": 1, "location_id": 2, "tax_id": 3, "unit_cost": 1.5, "unit_price": 2.5, "status": "active",
     }
@@ -1262,7 +1261,6 @@ async def test_every_field_is_sent_under_its_pascal_name(server, mock_gorelo):
     args = {
         "item_id": ITEM_ID,
         "name": "Widget 2",
-        "number": "W-101",
         "description": "New description",
         "sku": "WID-2",
         "part_number": "PN-78",
@@ -1285,7 +1283,6 @@ async def test_every_field_is_sent_under_its_pascal_name(server, mock_gorelo):
     assert [r.method for r in mock_gorelo.requests] == ["GET", "PATCH", "GET"]  # sub_items: the item is read first
     assert mock_gorelo.calls("PATCH")[0].json == {
         "Name": "Widget 2",
-        "Number": "W-101",
         "Description": "New description",
         "Sku": "WID-2",
         "PartNumber": "PN-78",
@@ -1361,14 +1358,14 @@ async def test_a_field_cannot_be_given_a_value_and_cleared_at_once(server, mock_
     assert mock_gorelo.requests == []
 
 
-@pytest.mark.parametrize("field", ["name", "number", "unit_cost", "unit_price", "status", "show_sub_items_on_invoice", "type"])
+@pytest.mark.parametrize("field", ["name", "unit_cost", "unit_price", "status", "show_sub_items_on_invoice", "type"])
 async def test_a_field_gorelo_cannot_clear_is_refused_in_clear_fields(server, mock_gorelo, field):
     text = await call_tool_error(server, "update_item", {"item_id": ITEM_ID, "clear_fields": [field]})
     assert "clear_fields" in text
     assert mock_gorelo.requests == []
 
 
-@pytest.mark.parametrize("field", ["name", "number", "unit_cost", "unit_price", "status", "type", "show_sub_items_on_invoice"])
+@pytest.mark.parametrize("field", ["name", "unit_cost", "unit_price", "status", "type", "show_sub_items_on_invoice"])
 async def test_calling_update_item_directly_cannot_clear_a_fixed_field_either(client_factory, mock_gorelo, field):
     with pytest.raises(ToolError, match=f"clear_fields: '{field}' cannot be cleared; allowed: description, sku"):
         await call_directly(client_factory, catalog.update_item, item_id=ITEM_ID, clear_fields=[field])
@@ -1381,9 +1378,9 @@ async def test_an_empty_clear_fields_list_is_refused(server, mock_gorelo):
     assert mock_gorelo.requests == []
 
 
-@pytest.mark.parametrize("field", ["name", "number"])
 @pytest.mark.parametrize("blank", ["", "  "])
-async def test_name_and_number_cannot_be_blanked(server, mock_gorelo, field, blank):
+async def test_the_name_cannot_be_blanked(server, mock_gorelo, blank):
+    field = "name"
     text = await call_tool_error(server, "update_item", {"item_id": ITEM_ID, field: blank})
     assert text == f"{field}: must not be blank; Gorelo cannot clear it, omit it to keep the current value"
     assert mock_gorelo.requests == []
@@ -1463,7 +1460,7 @@ async def test_update_item_needs_a_guid_and_names_item_id(server, mock_gorelo, b
 
 @pytest.mark.parametrize(
     "property_name, param",
-    [("Name", "name"), ("Number", "number"), ("UnitPrice", "unit_price"), ("UnitCost", "unit_cost"), ("StatusId", "status"),
+    [("Name", "name"), ("UnitPrice", "unit_price"), ("UnitCost", "unit_cost"), ("StatusId", "status"),
      ("SubItems", "sub_items"), ("SubcategoryId", "subcategory_id"), ("TypeId", "TypeId"), ("itemId", "item_id")],
 )
 async def test_a_gorelo_error_on_update_names_the_snake_case_param(server, mock_gorelo, property_name, param):
@@ -1800,3 +1797,73 @@ async def test_the_docstring_and_the_schema_say_the_sub_item_list_is_replaced(se
     tools = {tool.name: tool for tool in await list_tools(server)}
     assert "remove_sub_item_ids" in tools["update_item"].inputSchema["properties"]
     assert "remove_sub_item_ids" not in tools["create_item"].inputSchema["properties"]
+
+
+# --------------------------------------------------------------------------
+# 1.7.5: no number parameter, sku for bundles, the manufacturer spelling (published text of 2026-12-12, contract
+# 359395fc669e; not probed live)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tool", ["create_item", "update_item"])
+async def test_number_is_no_longer_a_parameter_of_the_item_writes(server, tool):
+    tools = {t.name: t for t in await list_tools(server)}
+    assert "number" not in tools[tool].inputSchema["properties"]
+    assert "Number" not in catalog.ITEM_BODY.values()
+    assert "number" not in catalog.CREATE_FIELDS and "number" not in catalog.UPDATE_FIELDS
+
+
+@pytest.mark.parametrize("tool, args", [("create_item", {"type": "product", "name": "W"}), ("update_item", {"item_id": ITEM_ID, "unit_price": 1})])
+async def test_a_number_sent_anyway_is_refused_and_never_in_the_body(server, mock_gorelo, tool, args):
+    route_create(mock_gorelo)
+    route_update(mock_gorelo)
+    text = await call_tool_error(server, tool, {**args, "number": "W-1"})
+    assert "number" in text
+    assert mock_gorelo.requests == []
+
+
+@pytest.mark.parametrize("tool", ["create_item", "update_item"])
+async def test_the_sku_text_says_where_the_old_number_went(server, tool):
+    tools = {t.name: t for t in await list_tools(server)}
+    text = tools[tool].inputSchema["properties"]["sku"]["description"]
+    assert "bundle" in text and "ignoring case" in text and "Number" in text and "sku" in text
+    assert "Products only" not in text
+
+
+async def test_a_bundle_with_a_sku_is_sent_with_sku(server, mock_gorelo):
+    route_create(mock_gorelo, item_detail(bundle=True, Sku="KIT-1"))
+    args = {"type": "bundle", "name": "Kit", "sku": "KIT-1", "sub_items": [{"item_id": PRODUCT_A, "quantity": 1}]}
+    result = await call_tool(server, "create_item", args)
+    assert mock_gorelo.requests[0].json == {
+        "TypeId": 2, "Name": "Kit", "Sku": "KIT-1", "SubItems": [{"ItemId": PRODUCT_A, "Quantity": 1.0}]
+    }
+    assert result["Sku"] == "KIT-1"
+
+
+async def test_a_bundle_sku_can_be_changed_and_cleared_on_update(server, mock_gorelo):
+    route_update(mock_gorelo, item_detail(bundle=True, Sku="KIT-2"))
+    await call_tool(server, "update_item", {"item_id": ITEM_ID, "sku": "KIT-2"})
+    assert mock_gorelo.calls("PATCH")[0].json == {"Sku": "KIT-2"}
+    await call_tool(server, "update_item", {"item_id": ITEM_ID, "clear_fields": ["sku"]})
+    assert mock_gorelo.calls("PATCH")[1].json == {"Sku": ""}
+
+
+def test_only_three_fields_stay_product_only():
+    assert catalog.PRODUCT_ONLY == ("part_number", "manufacturer", "unit_cost")
+
+
+async def test_the_manufacturer_text_names_the_list_and_the_matching(server):
+    tools = {t.name: t for t in await list_tools(server)}
+    for tool in ("create_item", "update_item"):
+        text = tools[tool].inputSchema["properties"]["manufacturer"]["description"]
+        assert "Manufacturers list" in text and "ignoring case, spaces and punctuation" in text and "added" in text and "spelling" in text
+
+
+@pytest.mark.parametrize("sent, listed", [("acme corp", "Acme Corp."), ("ACME-CORP", "Acme Corp."), ("Acme Corp", "ACME Corp")])
+async def test_a_manufacturer_read_back_in_the_spelling_of_the_list_is_not_an_error(server, mock_gorelo, sent, listed):
+    route_create(mock_gorelo, item_detail(Manufacturer=listed))
+    result = await call_tool(server, "create_item", {"type": "product", "name": "W", "manufacturer": sent})
+    assert mock_gorelo.requests[0].json["Manufacturer"] == sent and result["Manufacturer"] == listed
+    route_update(mock_gorelo, item_detail(Manufacturer=listed))
+    result = await call_tool(server, "update_item", {"item_id": ITEM_ID, "manufacturer": sent})
+    assert mock_gorelo.calls("PATCH")[0].json == {"Manufacturer": sent} and result["Manufacturer"] == listed

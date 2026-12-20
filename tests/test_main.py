@@ -264,6 +264,58 @@ def test_main_refuses_to_start_on_a_framework_version_the_gate_was_not_checked_a
     assert message.endswith("; refusing to start") and f"{package} 9.9.9" in message
 
 
+def test_main_with_old_packages_prints_one_rebuild_line_and_never_touches_the_framework_internals(launch, monkeypatch, capsys):
+    # A real update from 1.7.0 without `uv sync --frozen` left mcp 1.27.0 installed: the start died in a raw ImportError of
+    # RequestBodyLimitMiddleware. The version check now comes first, so that module is never imported.
+    import sys
+
+    real = oauth_guard.installed_version
+    monkeypatch.setattr(oauth_guard, "installed_version", lambda name: "1.27.0" if name == "mcp" else real(name))
+    trap = types.ModuleType("mcp.server.transport_security")  # has no RequestBodyLimitMiddleware: importing it from here raises
+    monkeypatch.setitem(sys.modules, "mcp.server.transport_security", trap)
+    with pytest.raises(SystemExit) as info:
+        launch.main()
+    assert info.value.code == 1 and launch.served == []
+    (message,) = launch.errors()
+    assert message.endswith("; refusing to start")
+    assert "mcp 1.27.0 is installed but the gate was checked only against 1.30.x" in message
+    assert "uv sync --frozen" in message
+    assert "ImportError" not in message and "RequestBodyLimitMiddleware" not in message
+    seen = capsys.readouterr()
+    assert "Traceback" not in seen.out + seen.err
+
+
+def test_harden_framework_checks_the_versions_before_anything_else(monkeypatch):
+    calls = []
+    monkeypatch.setattr(oauth_guard, "check_framework_versions", lambda: calls.append("versions"))
+    monkeypatch.setattr(oauth_guard, "limit_idle_sessions", lambda *args: calls.append("limit"))
+    oauth_guard.harden_framework()
+    assert calls == ["versions", "limit"]
+
+
+@pytest.mark.parametrize("error", [ImportError("cannot import name 'RequestBodyLimitMiddleware'"), AttributeError("no such attribute")])
+def test_an_import_error_on_the_framework_internals_becomes_a_gate_error_with_the_rebuild_hint(monkeypatch, error):
+    import sys
+
+    class Broken(types.ModuleType):
+        def __getattr__(self, name):
+            raise error
+
+    monkeypatch.setitem(sys.modules, "mcp.server.transport_security", Broken("mcp.server.transport_security"))
+    with pytest.raises(oauth_guard.GateError) as info:
+        oauth_guard.limit_idle_sessions(60, 1000)
+    text = str(info.value)
+    assert "do not match this version of the server" in text and "uv sync --frozen" in text
+    assert "INSTALL.md step 2.4 or 9.1" in text
+
+
+def test_the_version_guard_message_ends_with_the_rebuild_hint(monkeypatch):
+    monkeypatch.setattr(oauth_guard, "installed_version", lambda name: "0.1")
+    with pytest.raises(oauth_guard.VersionGuardError) as info:
+        oauth_guard.check_framework_versions()
+    assert str(info.value).endswith("then restart") and "`uv sync --frozen`" in str(info.value)
+
+
 def test_main_refuses_to_start_when_a_framework_package_is_missing(launch, monkeypatch):
     real = oauth_guard.installed_version
     monkeypatch.setattr(oauth_guard, "installed_version", lambda name: None if name == "mcp" else real(name))
@@ -560,7 +612,7 @@ def test_a_list_with_every_gated_name_starts_with_no_held_line_since_nothing_is_
     declared = sorted(spec.name for spec in REGISTRY.specs if spec.kind == "destructive")
     assert len(declared) == 18 and {"create_contract", "update_contract", "delete_contact"} <= set(declared)
     ready = _start_with_list(launch, monkeypatch, declared)
-    assert ready.endswith(" destructive=True tools=165")  # 147 regular tools and the 18 gated ones
+    assert ready.endswith(" destructive=True tools=166")  # 148 regular tools and the 18 gated ones
     assert gated_lines(launch) == ["gorelo-mcp gated tools: " + ",".join(declared)]
     assert [m for m in launch.messages() if "held" in m] == []  # an empty held set logs nothing
 
@@ -571,7 +623,7 @@ def test_the_gated_list_of_1_5_0_still_starts_cleanly_and_registers_17(launch, m
     listed = [name for name in declared if name != "delete_contact"]
     assert len(listed) == 17
     ready = _start_with_list(launch, monkeypatch, listed)
-    assert ready.endswith(" destructive=True tools=164")  # 147 regular tools and the 17 gated ones listed
+    assert ready.endswith(" destructive=True tools=165")  # 148 regular tools and the 17 gated ones listed
     assert [m for m in launch.messages() if "held" in m] == []
 
 
@@ -582,7 +634,7 @@ def test_the_gated_list_of_1_5_2_starts_cleanly_registers_161_and_logs_no_held_l
     listed = [name for name in declared if name not in ("create_contract", "update_contract")]
     assert len(listed) == 16 and "delete_contact" in listed
     ready = _start_with_list(launch, monkeypatch, listed)
-    assert ready.endswith(" destructive=True tools=163")  # 147 regular tools and the 16 gated ones listed
+    assert ready.endswith(" destructive=True tools=164")  # 148 regular tools and the 16 gated ones listed
     assert gated_lines(launch) == ["gorelo-mcp gated tools: " + ",".join(listed)]
     assert [m for m in launch.messages() if "held" in m] == []
 
@@ -606,13 +658,13 @@ def test_a_list_with_held_names_starts_with_one_warning_between_the_gated_and_re
     declared = sorted(spec.name for spec in REGISTRY.specs if spec.kind == "destructive")
     listed = [name for name in declared if name != "delete_contact"]
     ready = _held_list_start(launch, monkeypatch, listed)
-    assert ready.endswith(" destructive=True tools=162")  # 147 regular tools and the 15 gated ones the list names that are not held
+    assert ready.endswith(" destructive=True tools=163")  # 148 regular tools and the 15 gated ones the list names that are not held
 
 
 def test_a_held_set_with_a_list_that_names_delete_contact_registers_it_next_to_the_other_gated_tools(launch, monkeypatch):
     declared = sorted(spec.name for spec in REGISTRY.specs if spec.kind == "destructive")
     ready = _held_list_start(launch, monkeypatch, declared)
-    assert ready.endswith(" destructive=True tools=163")
+    assert ready.endswith(" destructive=True tools=164")  # 148 regular tools and the 16 gated ones that are not held
     assert "delete_contact" in gated_lines(launch)[0].split(": ", 1)[1].split(",")
 
 

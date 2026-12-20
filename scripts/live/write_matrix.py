@@ -43,21 +43,37 @@ Areas, in this order (--only takes a comma separated list and keeps this order; 
                a later update (a technician cannot be lead and watcher at once: Gorelo answers 400 "Technician
                already exists", so the two never share a PATCH); no tenant tag is ever set; billing read-fill (role
                and work type, then only billable_status_id 2: the other two must survive); search_tickets
-               (client_id=the test client) finds both run tickets
-    comments   private comment, list it, get it, delete it (confirm=true); upload_attachment (text) and attach it
+               (client_id=the test client) finds both run tickets; a retry ticket (always on): create_ticket with an
+               idempotency_key built from the run id, then the SAME call again, which must answer the same ticket with the tool's
+               replay note (Gorelo answers from its key store, nothing is created), a search_tickets by the label that lists
+               exactly ONE ticket, and the same key with another title, which must be refused with a 400 that names idempotency_key
+               (a repeat that answers another Id made a second ticket: it is recorded in the manifest first, then the area fails)
+    comments   private comment, list it, get it, update_ticket_comment on it (the new label as body: the same Id comes back, the
+               body shows the new text and UpdatedOn is set), delete it (confirm=true); upload_attachment (text) and attach it
                to a new private comment
     email      the second client and the operator contact ONLY: create_ticket with send_created_email=true, a public comment,
-               a status change, a side conversation to the operator address with a side_conversation comment, an
-               approval for the operator contact with an approval comment (recorded as skipped when Gorelo rejects the
-               approver, or when the stored approvers are not only the operator contact); --skip-email leaves this
+               update_ticket_comment on that PUBLIC comment (Gorelo must refuse it with HTTP 409: only a private note can be edited;
+               measured 2026-12-15: code 070206; an accepted edit fails the area), a second public comment with send_email=false
+               (EmailInfo.Status must read null; the first comment's status is noted for comparison), a status change, one
+               update_ticket with status_id and
+               send_email=false on the run's plain ticket (it has no contact: nobody is its audience; the new status must read back, and
+               the plain ticket is made here when the area runs alone) and the check that update_ticket(send_email=...) WITHOUT
+               status_id is refused by the tool before any request, a side conversation to the operator address with a
+               side_conversation comment, an approval for the operator contact with an approval comment (recorded as skipped when
+               Gorelo rejects the approver, or when the stored approvers are not only the operator contact); --skip-email leaves this
                area out
     time       create_time_entry (the operator user, no service line, billable status 2, explicit times; the entry's User.Id
                must read back the operator user: the published User object, which production answers since 2026-10-03. The
                flat UserId (the operator user) that production answered on 2026-10-02, with no User object, still passes,
                with a note that it is drift; any other id, or neither field, fails the area), update_time_entry comment, delete_time_entry
                (confirm=true) again while Outcome is Reopened (at most 3 calls)
-    items      create_item (product scoped to the test client), update_item, delete_item (confirm=true). SKIPPED unless
-               --with-items is given (it creates, updates and deletes a catalog product on the test client), and also
+    items      create_item (product scoped to the test client, with sku `<run id>-P`: Sku must read back, Number is only noted),
+               update_item, update_item sku `<run id>-Q` (Sku must read back), create_item of ONE bundle (sku `<run id>-B`, the product
+               as its only sub-item: Sku must read back; a refusal by Gorelo fails the area, quoting its status, code and field),
+               delete_item of the bundle FIRST, then of the product (confirm=true); the manufacturer is never sent (Gorelo would add
+               an unknown name to its Manufacturers list for good) and a taken SKU is not tried. SKIPPED unless
+               --with-items is given (it creates, updates and deletes a catalog product on the test client, and creates and deletes a
+               bundle that holds it), and also
                skipped, with the same reason, when --only items is given without it: the three item tools stay closed then, unless an
                opt-in area that lists some of them is enabled (invoice_update opens create_item and delete_item). A live run passed it, and a deleted item answers GET /v1/items/{itemId}
                with a 404 (code 070202)
@@ -156,7 +172,13 @@ Areas, in this order (--only takes a comma separated list and keeps this order; 
                Draft for the test client with one line and no recipients), get_invoice, list_invoices by the run label,
                export_invoice_pdf (a PDF file; the export event is recorded on the test invoice), then delete_invoice
                (expected status Draft, confirm=true; the answer says StatusId 6) and a last list_invoices that must no
-               longer show it. A Draft uses up one invoice number. SKIPPED unless --with-invoices is given, and also
+               longer show it; then a second Draft with a custom number: create_invoice with display_number `<run id>-A` (DisplayNumber
+               must read back as sent, Number is only noted), list_invoices by that number, update_invoice display_number
+               `<run id>-B` (the read-back must show it) and delete_invoice by invoice_id (expected status Draft, confirm=true; the
+               answer says StatusId 6). The first Draft uses up one invoice number; a custom number moves no automatic one but stays
+               taken for good (every number used by any invoice, deleted ones too, is refused: two per run, both starting with the
+               run id; the guard allows no other). The area opens the guard's invoice_update area for the rename (INVOICES_GUARD_AREAS).
+               SKIPPED unless --with-invoices is given, and also
                skipped, with the same reason, when --only invoices is given without it: the invoice tools cannot even
                be called then. create_approved_invoice is never called here (it pushes the invoice to the accounting
                system): only the approved_invoice area below calls it
@@ -351,11 +373,20 @@ Live requests per area (method and spec path, in the order they are sent; the te
         PATCH /v1/tickets/{ticketId}
         GET /v1/tickets/{ticketId}
         GET /v1/tickets  # search_tickets for the test client
+        POST /v1/tickets  # retry ticket: create_ticket with an idempotency_key built from the run id
+        GET /v1/tickets/{ticketId}  # read back, audience verified
+        POST /v1/tickets  # the same call again: Gorelo answers the first ticket from its key store (nothing is created)
+        GET /v1/tickets/{ticketId}  # read back; the result carries the replay note
+        GET /v1/tickets  # search_tickets by the label: exactly one ticket
+        POST /v1/tickets  # the same key with another title: refused with a 400 that names idempotency_key
+        GET /v1/tickets  # search_tickets again: still exactly one ticket
     comments:
         POST /v1/tickets/{ticketId}/comments  # private comment
         GET /v1/tickets/{ticketId}/comments/{commentId}
         GET /v1/tickets/{ticketId}/comments  # list_ticket_comments
         GET /v1/tickets/{ticketId}/comments/{commentId}  # get_ticket_comment
+        PATCH /v1/tickets/{ticketId}/comments/{commentId}  # update_ticket_comment: the new run label as body (a private note only)
+        GET /v1/tickets/{ticketId}/comments/{commentId}  # read back: the same Id, the new text, UpdatedOn set
         DELETE /v1/tickets/{ticketId}/comments/{commentId}  # delete_ticket_comment
         POST /v1/attachments  # upload_attachment (text file)
         POST /v1/tickets/{ticketId}/comments  # private comment carrying the attachment
@@ -365,8 +396,13 @@ Live requests per area (method and spec path, in the order they are sent; the te
         GET /v1/tickets/{ticketId}  # read back: ContactId the operator contact and CcContactIds only the operator contact, else the area stops here
         POST /v1/tickets/{ticketId}/comments  # public comment (emails the operator contact)
         GET /v1/tickets/{ticketId}/comments/{commentId}
+        PATCH /v1/tickets/{ticketId}/comments/{commentId}  # update_ticket_comment on that PUBLIC comment: refused with a 409, nothing changes (no read-back)
+        POST /v1/tickets/{ticketId}/comments  # second public comment with send_email=false: EmailInfo.Status reads null
+        GET /v1/tickets/{ticketId}/comments/{commentId}
         PATCH /v1/tickets/{ticketId}  # status change
         GET /v1/tickets/{ticketId}
+        PATCH /v1/tickets/{ticketId}  # the PLAIN ticket (no contact): status_id with send_email=false; made here when the area runs alone (a POST and its read-back first)
+        GET /v1/tickets/{ticketId}  # (the local check that send_email without status_id is refused sends nothing)
         POST /v1/tickets/{ticketId}/conversations/side-conversation  # to the operator address
         POST /v1/tickets/{ticketId}/comments  # side_conversation comment, into the side conversation just created
         GET /v1/tickets/{ticketId}/comments/{commentId}
@@ -381,11 +417,16 @@ Live requests per area (method and spec path, in the order they are sent; the te
         DELETE /v1/time-entries/{timeEntryId}  # again while Outcome is Reopened, at most 3 calls
         GET /v1/time-entries/{timeEntryId}  # recorded only: a deleted entry should be a 404
     items:
-        POST /v1/items  # product scoped to the test client (only with --with-items)
+        POST /v1/items  # product scoped to the test client, sku <run id>-P (only with --with-items)
         GET /v1/items/{itemId}
-        PATCH /v1/items/{itemId}
+        PATCH /v1/items/{itemId}  # description and unit price
         GET /v1/items/{itemId}
-        DELETE /v1/items/{itemId}
+        PATCH /v1/items/{itemId}  # sku <run id>-Q
+        GET /v1/items/{itemId}
+        POST /v1/items  # ONE bundle, sku <run id>-B, the product as its only sub-item
+        GET /v1/items/{itemId}
+        DELETE /v1/items/{itemId}  # the bundle first
+        DELETE /v1/items/{itemId}  # then the product
     invoices:
         GET /v1/items  # list_items: the first active product of nobody or of the test client (only with --with-invoices)
         POST /v1/invoices  # create_invoice: a Draft for the test client, one line, no recipients
@@ -397,6 +438,14 @@ Live requests per area (method and spec path, in the order they are sent; the te
         GET /v1/invoices  # delete_invoice finds the invoice by its Number
         DELETE /v1/invoices/{invoiceId}  # Draft: deleted (no longer listed); the answer says StatusId 6
         GET /v1/invoices  # list_invoices: no longer listed
+        POST /v1/invoices  # create_invoice: a second Draft with display_number <run id>-A
+        GET /v1/invoices/{invoiceId}  # create_invoice reads the invoice back
+        GET /v1/invoices  # list_invoices by that display number
+        GET /v1/invoices/{invoiceId}  # update_invoice reads the Draft first
+        PATCH /v1/invoices/{invoiceId}  # display_number <run id>-B (a Draft only)
+        GET /v1/invoices/{invoiceId}  # read back: the new number
+        GET /v1/invoices/{invoiceId}  # delete_invoice by invoice_id reads the invoice first
+        DELETE /v1/invoices/{invoiceId}  # Draft: deleted; the answer says StatusId 6
     custom_assets:
         GET /v1/assets/custom/hardware-types  # the first row is used (only with --with-custom-assets)
         GET /v1/clients/{clientId}/locations  # the test client's default location
@@ -658,6 +707,7 @@ Live requests per area (method and spec path, in the order they are sent; the te
         DELETE /v1/projects/{projectId}  # then the rest, newest first; what each area already deleted is skipped
         DELETE /v1/tickets/{ticketId}  # the email ticket
         DELETE /v1/tickets/{ticketId}/comments/{commentId}  # the private comment that was not deleted
+        DELETE /v1/tickets/{ticketId}  # the retry ticket
         DELETE /v1/tickets/{ticketId}  # the backdated ticket
         DELETE /v1/tickets/{ticketId}  # the plain ticket
         DELETE /v1/contacts/{contactId}
@@ -766,7 +816,7 @@ without being sent (_env.without_quotes).
 Safety nets besides the guard: the matrix may call only the tools in MATRIX_TOOLS (no post_alert, no
 create_approved_invoice; the three item tools only with --with-items (or create_item and delete_item with --with-invoice-update); the four custom asset tools only with
 --with-custom-assets; the sixteen document tools (DOCUMENT_TOOLS, never share_document) only with --with-documents; list_items,
-list_invoices, get_invoice, create_invoice, export_invoice_pdf and delete_invoice only with --with-invoices; but --with-invoice-update also opens
+list_invoices, get_invoice, create_invoice, update_invoice, export_invoice_pdf and delete_invoice only with --with-invoices; but --with-invoice-update also opens
 list_items, create_invoice, get_invoice and delete_invoice, and --with-product-charges and --with-contracts open list_items). The move of the
 custom asset needs no tool of its own: the guard of the run gets allow_custom_asset_move only with --with-asset-move, and refuses a
 PATCH that names the second client unless the manifest announced it. The custom_properties area needs no tool of
@@ -789,7 +839,8 @@ client_location, client_domain, product_charge, contract, alert: scripts/live/cl
 every write run (the check of run_matrix, before a manifest is made; the operator makes the client Active in the Gorelo app, this
 harness never does). Known residue per area: contracts (an archived contract stays in Gorelo; the summary ends with a reminder line);
 client_locations and client_domains (Gorelo marks a deleted one inactive: it leaves the lists but is not removed); the invoice numbers
-used up by invoice_update (two Drafts) and the approved invoice; nothing for the others. The tax probe of invoice_update and the answer of
+used up by invoice_update (two Drafts), by the invoices area (one automatic number, and two custom ones that stay taken for good) and
+by the approved invoice; nothing for the others. The tax probe of invoice_update and the answer of
 contact_tags to an update that names no tag_ids are recorded in the notes of the run summary (a Gorelo that drops the tags
 there fails that area).
 """
@@ -859,6 +910,7 @@ from scripts.site_config import SITE, SiteConfigError, site
 from server import build_server
 from settings import Settings
 from tools._common import REGISTRY
+from tools.tickets import REPLAY_NOTE
 
 LOOKUP_ATTEMPTS = 3  # get_ticket by number or display number may need a moment before the new ticket is searchable
 LOOKUP_WAIT = 3.0  # (the invoice lists and delete_invoice's lookup by Number get the same patience)
@@ -884,7 +936,7 @@ NOT_PROCESSED = "it did not process this request"
 # Gorelo's void does not reach the accounting system, so void the copy there yourself. VOID_COMMAND_NOTE (imported too)
 # ends every hint below that sends the user to `cleanup --void-approved`: that command voids in Gorelo only as well.
 # Why the items area does not run by default (it is also the area's detail in the summary).
-ITEMS_SKIP_REASON = "not live-tested by default: creates and deletes a catalog product on the test client"
+ITEMS_SKIP_REASON = "not live-tested by default: creates and deletes a catalog product and a bundle that holds it on the test client"
 # Why the custom_assets area does not run by default (it is also the area's detail in the summary).
 CUSTOM_ASSETS_SKIP_REASON = (
     "not live-tested by default: creates a custom asset on the test client; this harness never deletes a custom asset "
@@ -915,7 +967,8 @@ CUSTOM_PROPERTIES_AREA = "custom_properties"
 FIELDS_SHOWN = 8  # custom fields (or, for the set ones, Ids) named in the reason of a skip; the area's note names all of them
 # Why the invoices area does not run by default (it is also the area's detail in the summary).
 INVOICES_SKIP_REASON = (
-    "not live-tested by default: creates and deletes a Draft invoice on the test client, which uses up one invoice number"
+    "not live-tested by default: creates and deletes two Draft invoices on the test client; the first uses up one invoice number, "
+    "the second takes a custom number that stays taken and moves no automatic one"
 )
 # Why the approved_invoice area does not run by default (it is also the area's detail in the summary).
 APPROVED_INVOICE_SKIP_REASON = (
@@ -967,11 +1020,12 @@ MATRIX_TOOLS = frozenset(
         "list_ticket_comments",
         "get_client", "get_contact", "get_ticket", "get_ticket_comment", "get_time_entry",
         "create_client", "update_client", "create_contact", "update_contact", "create_ticket", "update_ticket",
-        "create_ticket_comment", "upload_attachment", "create_ticket_side_conversation", "create_ticket_approval",
+        "create_ticket_comment", "update_ticket_comment", "upload_attachment", "create_ticket_side_conversation",
+        "create_ticket_approval",
         "create_time_entry", "update_time_entry", "create_item", "update_item", "create_uptime_check",
         "set_uptime_maintenance", "update_uptime_check", "create_project", "create_project_section",
         "create_project_task", "create_project_comment",
-        "list_items", "list_invoices", "get_invoice", "create_invoice", "export_invoice_pdf", "delete_invoice",
+        "list_items", "list_invoices", "get_invoice", "create_invoice", "update_invoice", "export_invoice_pdf", "delete_invoice",
         "delete_ticket_comment", "delete_time_entry", "delete_item", "delete_uptime_check",
         "delete_project_comment", "delete_project_task",
     }
@@ -993,13 +1047,20 @@ DOCUMENT_TOOLS = frozenset(
         "unshare_document", "remove_document_related_item",
     }
 )
-# The catalog tools: callable only with --with-items (it creates, updates and deletes a catalog product on the test client).
+# The catalog tools: callable only with --with-items (it creates, updates and deletes a catalog product on the test client, and
+# creates and deletes a bundle that holds it).
 ITEM_TOOLS = frozenset({"create_item", "update_item", "delete_item"})
 # The invoice tools: callable only with --with-invoices (a Draft invoice uses up an invoice number, and the PDF export
-# is recorded on the invoice). list_items is only the lookup of the item to put on the invoice.
+# is recorded on the invoice). list_items is only the lookup of the item to put on the invoice; update_invoice only renames the
+# second Draft (its display number).
 INVOICE_TOOLS = frozenset(
-    {"list_items", "list_invoices", "get_invoice", "create_invoice", "export_invoice_pdf", "delete_invoice"}
+    {"list_items", "list_invoices", "get_invoice", "create_invoice", "update_invoice", "export_invoice_pdf", "delete_invoice"}
 )
+# The guard areas a plain --with-invoices run opens (guard.OPT_IN_AREAS): the invoices area renames its second Draft with
+# update_invoice, and the guard allows a PATCH of an invoice only with the invoice_update area (a run-created Draft whose recorded
+# status is 1, a DisplayNumber that starts with the run id). It opens nothing else; --with-invoice-update still opens the area's own
+# steps (the tools of OPT_INS), and a cleanup never opens it.
+INVOICES_GUARD_AREAS = ("invoice_update",)
 
 
 # The tools of the approved_invoice run (--with-approved-invoice): the ONLY tools that run may call. This set is the one
@@ -1130,7 +1191,7 @@ def tools_for(
     """The tools a run may call: with --with-approved-invoice APPROVED_INVOICE_TOOLS less create_invoice and approve_invoice (8 tools:
     create_approved_invoice and the seven of APPROVED_RUN_COMMON) or, with --approve-via-update, less create_approved_invoice only
     (9 tools: create_invoice, approve_invoice and the seven; that run has no other area); otherwise MATRIX_TOOLS, without the three item tools unless --with-items was given, without the
-    six invoice tools unless --with-invoices was given (the tools of an enabled opt-in area are added below whatever these two say), with the four custom asset tools only when --with-custom-assets was given
+    seven invoice tools unless --with-invoices was given (the tools of an enabled opt-in area are added below whatever these two say), with the four custom asset tools only when --with-custom-assets was given
     (the move needs no tool of its own: update_custom_asset and list_client_locations do it), with the sixteen document tools only when
     --with-documents was given and with the tools of each opt-in area of 1.5.0 (OPT_INS) that was enabled."""
     if with_approved_invoice:
@@ -1690,6 +1751,7 @@ class Matrix:
         *,
         ident: Callable[[dict[str, Any]], Any] = lambda record: record["Id"],
         recorded: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        repeat_of: Any = None,
     ) -> dict[str, Any]:
         """announce, create, record: manifest.intent BEFORE the call, manifest.created right after it.
 
@@ -1699,7 +1761,12 @@ class Matrix:
 
         A create that surely made nothing (the guard refused it, it never left the process, Gorelo answered 4xx)
         settles its intent as failed; anything else (a timeout, a 5xx, an answer without an Id) leaves the intent
-        open, so the cleanup report lists it as announced but never recorded."""
+        open, so the cleanup report lists it as announced but never recorded.
+
+        `repeat_of` is the id of a record that was created already, for the repeat of a create that Gorelo answers from its
+        idempotency key store (create_ticket with the same idempotency_key and the same arguments): when the answer carries
+        that id again nothing was created, so the intent is settled as failed (not an orphan) and nothing new is recorded.
+        Any other id is recorded like every create, so the cleanup removes it, and the caller fails the area."""
         seq = self.manifest.intent(kind, label, details)
         sent = self.pacer.requests
         try:
@@ -1721,6 +1788,9 @@ class Matrix:
             raise CheckFailed(
                 f"{tool} answered without an Id: the {kind} may exist in Gorelo, search for {label!r}"
             ) from None
+        if repeat_of is not None and same_guid(identity, repeat_of):
+            self.manifest.intent_failed(seq, f"Gorelo answered the {kind} that was created before: nothing was created")
+            return record
         try:
             self.manifest.created(kind, identity, label, details if recorded is None else recorded(record))
         except ValueError as exc:
@@ -1762,7 +1832,7 @@ class Matrix:
             )
         return self._lookups
 
-    async def new_ticket(
+    async def ticket_arguments(
         self,
         text: str,
         *,
@@ -1770,13 +1840,11 @@ class Matrix:
         status: str = "New",
         contact_id: int | None = None,
         **extra: Any,
-    ) -> dict[str, Any]:
-        """create_ticket named after the run, then the check of who the STORED ticket would email (stored_audience).
+    ) -> tuple[str, dict[str, Any]]:
+        """The label and the create_ticket arguments of a run ticket (the ids are the tenant's, resolved by name once per run).
 
-        `contact_id` is None or the operator contact. The ticket is announced and recorded with its client only: its
-        contact_id and cc_contact_ids come from the read-back, so until stored_audience has passed the manifest
-        leaves the audience unknown and the guard allows no public comment on it. Every run ticket is made here, so
-        none of them can be used before the check: it raises CheckFailed and the caller's area ends on the spot."""
+        `contact_id` is None or the operator contact. The same text gives the same label and the same arguments every time, which
+        is what the repeat of an idempotent create needs (the retry ticket of the tickets area)."""
         if client_id is None:
             client_id = SITE.test_client
         if contact_id not in (None, SITE.operator_contact):
@@ -1798,6 +1866,28 @@ class Matrix:
         }
         if contact_id is not None:
             arguments["contact_id"] = contact_id
+        return label, arguments
+
+    async def new_ticket(
+        self,
+        text: str,
+        *,
+        client_id: int | None = None,
+        status: str = "New",
+        contact_id: int | None = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """create_ticket named after the run, then the check of who the STORED ticket would email (stored_audience).
+
+        `contact_id` is None or the operator contact. The ticket is announced and recorded with its client only: its
+        contact_id and cc_contact_ids come from the read-back, so until stored_audience has passed the manifest
+        leaves the audience unknown and the guard allows no public comment on it. Every run ticket is made here, so
+        none of them can be used before the check: it raises CheckFailed and the caller's area ends on the spot."""
+        if client_id is None:
+            client_id = SITE.test_client
+        label, arguments = await self.ticket_arguments(
+            text, client_id=client_id, status=status, contact_id=contact_id, **extra
+        )
         record = await self.create("ticket", label, {"client_id": client_id}, "create_ticket", arguments)
         self.stored_audience(text, record, contact_id)
         return record
@@ -1901,14 +1991,20 @@ class Matrix:
         *,
         conversation_id: Any = None,
         attachments: list[dict[str, str]] | None = None,
+        send_email: bool | None = None,
     ) -> dict[str, Any]:
-        """A comment of the run's ticket, recorded as private or not (a non-private one can only go with its ticket)."""
+        """A comment of the run's ticket, recorded as private or not (a non-private one can only go with its ticket).
+
+        `send_email` is passed as given (None sends nothing, so Gorelo's default applies); the guard relaxes nothing for it: a
+        public comment still needs the operator audience whatever it says."""
         label = self.manifest.label(text)
         arguments: dict[str, Any] = {"ticket_id": ticket, "body": f"<p>{label}</p>", "conversation_type": kind}
         if conversation_id is not None:
             arguments["conversation_id"] = conversation_id
         if attachments is not None:
             arguments["attachments"] = attachments
+        if send_email is not None:
+            arguments["send_email"] = send_email
         details = {"ticket_id": ticket, "private": kind == "private"}
         record = await self.create("comment", label, details, "create_ticket_comment", arguments)
         return full(record, "create_ticket_comment")
@@ -1929,12 +2025,17 @@ class Matrix:
             return record
         raise AssertionError("unreachable")
 
-    async def invoice_listing(self, label: str, invoice_id: str, *, listed: bool, voided: bool = False) -> None:
+    async def invoice_listing(
+        self, label: str, invoice_id: str, *, listed: bool, voided: bool = False, by: str | None = None
+    ) -> None:
         """list_invoices(client_ids=[the test client], query=label) must list the invoice (listed=True) or no longer list it.
 
         A search can lag behind a write (the ticket search does), and a failed run burns an invoice number, so it is
         read up to LOOKUP_ATTEMPTS times, LOOKUP_WAIT seconds apart, before the check fails. `voided` only words the
-        failure for the approved invoice, which a void leaves listed (as Void)."""
+        failure for the approved invoice, which a void leaves listed (as Void). `by` names what the query holds when it is not the
+        run label (the display number of the second Draft of the invoices area): it is added to the words of the note and of the
+        failure, which are the same as before without it."""
+        where = f" (query: {by})" if by else ""
         for attempt in range(1, LOOKUP_ATTEMPTS + 1):
             listing = await self.tool("list_invoices", client_ids=[SITE.test_client], query=label)
             if (invoice_id.lower() in invoice_ids(listing)) is listed:
@@ -1946,33 +2047,39 @@ class Matrix:
                         if listed
                         else "no longer listed the invoice"
                     )
-                    self.note(f"list_invoices {what} on attempt {attempt}")
+                    self.note(f"list_invoices {what}{where} on attempt {attempt}")
                 return
             if attempt < LOOKUP_ATTEMPTS:
                 await asyncio.sleep(self.lookup_wait)
         raise CheckFailed(
-            "list_invoices did not list the voided invoice (a void leaves it listed, as Void)"
-            if listed and voided
-            else "list_invoices did not list the new invoice"
-            if listed
-            else "list_invoices still lists the deleted Draft invoice"
+            (
+                "list_invoices did not list the voided invoice (a void leaves it listed, as Void)"
+                if listed and voided
+                else "list_invoices did not list the new invoice"
+                if listed
+                else "list_invoices still lists the deleted Draft invoice"
+            )
+            + where
         )
 
-    async def delete_draft(self, number: int) -> dict[str, Any]:
-        """delete_invoice for a Draft, by its Number (see remove_invoice)."""
-        return await self.remove_invoice(number, "Draft")
+    async def delete_draft(self, number: int | None = None, *, invoice_id: str | None = None) -> dict[str, Any]:
+        """delete_invoice for a Draft, by its Number or, for an invoice that has none (a custom display number), by its Id
+        (see remove_invoice)."""
+        return await self.remove_invoice(number, "Draft", invoice_id=invoice_id)
 
-    async def remove_invoice(self, number: int, expected: str) -> dict[str, Any]:
-        """delete_invoice by Number for an invoice of the status `expected` ("Draft": deleted, "Approved": voided).
+    async def remove_invoice(self, number: int | None, expected: str, *, invoice_id: str | None = None) -> dict[str, Any]:
+        """delete_invoice by Number (or by invoice_id when it is given) for an invoice of the status `expected` ("Draft": deleted,
+        "Approved": voided).
 
         It is asked again, up to LOOKUP_ATTEMPTS times in all and LOOKUP_WAIT seconds apart, when the call changed nothing:
         its lookup found no invoice (the list may lag behind the create), or Gorelo answered 429 to its lookup or to its
         DELETE even after the client's own retries (rate_limited: Gorelo did not process the request, so nothing was deleted
         or voided and a second DELETE is safe; the guard has no once-only rule for it). Any other failure ends the call."""
+        who: dict[str, Any] = {"invoice_id": invoice_id} if invoice_id is not None else {"invoice_number": number}
         lagged = limited = 0
         for attempt in range(1, LOOKUP_ATTEMPTS + 1):
             try:
-                answer = await self.tool("delete_invoice", invoice_number=number, expected_status=expected, confirm=True)
+                answer = await self.tool("delete_invoice", expected_status=expected, confirm=True, **who)
             except ToolFailed as exc:
                 if attempt < LOOKUP_ATTEMPTS and NO_SUCH_NUMBER in exc.text:
                     lagged += 1
@@ -2097,6 +2204,116 @@ async def area_contacts(m: Matrix) -> None:
     expect("LastName after the update", back.get("LastName"), "Contact")
 
 
+RETRY_TICKET = "retry ticket"
+
+
+async def tickets_titled(m: Matrix, label: str) -> list[str]:
+    """The Ids (lower case) of the tickets of the test client titled exactly `label`, by search_tickets(query=label).
+
+    A search can lag behind a write (the lookups of get_ticket do), so an answer without the ticket is read again, up to
+    LOOKUP_ATTEMPTS times, LOOKUP_WAIT seconds apart; an answer that lists one or more is final (a second ticket is what the caller
+    is looking for, and waiting would not make it go away). The list is cut at 50 tickets, far above what the label can match."""
+    found: list[str] = []
+    for attempt in range(1, LOOKUP_ATTEMPTS + 1):
+        answer = await m.tool("search_tickets", client_id=SITE.test_client, query=label, limit=50)
+        rows = answer.get("items")
+        found = sorted(
+            {
+                row["Id"].lower()
+                for row in (rows if isinstance(rows, list) else [])
+                if isinstance(row, dict) and row.get("Title") == label and isinstance(row.get("Id"), str)
+            }
+        )
+        if found:
+            if attempt > 1:
+                m.note(f"search_tickets listed the ticket titled {label!r} on attempt {attempt}")
+            return found
+        if attempt < LOOKUP_ATTEMPTS:
+            await asyncio.sleep(m.lookup_wait)
+    return found
+
+
+async def exactly_one_ticket_titled(m: Matrix, label: str, ticket: str, when: str) -> None:
+    """search_tickets must list exactly ONE ticket titled `label`, and it must be `ticket`; CheckFailed otherwise.
+
+    A ticket with this exact title can only be one this run made (the run id is in it), so any other one the search lists is recorded
+    in the manifest first (announced, then created), and the cleanup removes it; the check then fails the area, naming them."""
+    found = await tickets_titled(m, label)
+    strays = [ident for ident in found if ident != ticket.lower()]
+    for ident in strays:
+        seq = m.manifest.intent("ticket", label, {"client_id": SITE.test_client})
+        try:
+            m.manifest.created("ticket", ident, label, {"client_id": SITE.test_client})
+        except ValueError:  # recorded already
+            m.manifest.intent_failed(seq, "the ticket was recorded already")
+    check(
+        not strays and ticket.lower() in found,
+        f"search_tickets lists {len(found)} ticket(s) titled {label!r} {when}, expected exactly one ({ticket}): "
+        f"{', '.join(found) if found else 'none'}"
+        + (f"; the {len(strays)} other(s) are in the manifest and the cleanup removes them" if strays else ""),
+    )
+
+
+async def retry_ticket(m: Matrix) -> None:
+    """create_ticket with an idempotency_key, repeated, then the same key with another title (contract 732a9fee8c84).
+
+    The key is the run id plus a word (visible ASCII, no spaces, at most 255 characters). The repeat must answer the SAME ticket with the
+    tool's replay note (Gorelo answered from its key store: header Idempotent-Replayed: true, measured 2026-12-15), and a search must
+    then list exactly ONE ticket with the label. A repeat that answers another Id made a second ticket: it is recorded in the manifest
+    first, so the cleanup removes it, and then the area FAILS. The same key with another title must be refused by Gorelo with a 400
+    that the tool words with idempotency_key (measured: code 070101, PropertyName Idempotency-Key); an acceptance records whatever
+    it made and fails the area; a refusal leaves exactly one ticket, which a second search proves. Every create is announced first
+    (the guard allows a POST /tickets only against an open intent), and an answer that repeats the first ticket settles its intent as
+    failed (nothing was created), so the cleanup report never lists it as announced but never recorded."""
+    key = f"{m.manifest.run_id}-retry"
+    check(re.fullmatch(r"[\x21-\x7e]{1,255}", key) is not None, f"the idempotency key {key!r} is not 1 to 255 visible ASCII characters")
+    label, arguments = await m.ticket_arguments(RETRY_TICKET, idempotency_key=key)
+    details = {"client_id": SITE.test_client}
+    first = full(await m.create("ticket", label, details, "create_ticket", dict(arguments)), "create_ticket")
+    m.stored_audience(RETRY_TICKET, first, None)
+    expect("retry ticket Title", first.get("Title"), label)
+    check("note" not in first, f"the first create_ticket with the key already carries a note: {first.get('note')!r}")
+    ticket = first["Id"]
+
+    again = await m.create("ticket", label, details, "create_ticket", dict(arguments), repeat_of=ticket)
+    if not same_guid(again.get("Id"), ticket):
+        raise CheckFailed(
+            f"create_ticket with the same idempotency_key and the same arguments made a SECOND ticket ({again.get('Id')}, the first is "
+            f"{ticket}); both are in the manifest and the cleanup removes them"
+        )
+    full(again, "create_ticket")
+    check(
+        again.get("note") == REPLAY_NOTE,
+        f"the repeated create_ticket answered the same ticket but not with the replay note (note: {again.get('note')!r})",
+    )
+    m.note("create_ticket repeated with the same idempotency_key and arguments: the same ticket and the replay note, nothing new was created")
+
+    await exactly_one_ticket_titled(m, label, ticket, "after the repeated create_ticket")
+    m.note(f"search_tickets lists exactly one ticket titled {label!r}")
+
+    other = m.manifest.label(f"{RETRY_TICKET} with another title")
+    clash = {**arguments, "title": other}
+    try:
+        made = await m.create("ticket", other, details, "create_ticket", clash, repeat_of=ticket)
+    except ToolFailed as exc:
+        if not (exc.rejected and exc.status == 400 and "idempotency_key" in exc.text):
+            status = f"HTTP {exc.status}" if exc.status is not None else "no HTTP answer"
+            raise CheckFailed(
+                f"create_ticket with the same idempotency_key and another title was not refused with a 400 that names idempotency_key "
+                f"({status}): {exc.text[:FAILURE_LIMIT]}"
+            ) from None
+        m.note(
+            f"create_ticket with the same idempotency_key and another title: refused as measured on 2026-12-15 (HTTP 400, code "
+            f"{gorelo_code(exc.text)}), naming idempotency_key"
+        )
+    else:
+        raise CheckFailed(
+            f"create_ticket with the same idempotency_key and ANOTHER title was accepted (it answered ticket {made.get('Id')}); Gorelo "
+            "should refuse it with a 400. Whatever it made is in the manifest, and the cleanup removes it"
+        )
+    await exactly_one_ticket_titled(m, label, ticket, "after the refused create_ticket")
+
+
 async def area_tickets(m: Matrix) -> None:
     run = m.manifest.run_id
     lookups = await m.lookups()
@@ -2181,6 +2398,8 @@ async def area_tickets(m: Matrix) -> None:
     check(not missing, f"search_tickets(client_id={SITE.test_client}) did not return the run's {' and '.join(missing)} ticket")
     m.note(f"search_tickets: matched={found.get('matched')} scanned={found.get('scanned')} truncated={found.get('truncated')}")
 
+    await retry_ticket(m)
+
 
 async def area_comments(m: Matrix) -> None:
     ticket = (await m.plain_ticket())["Id"]
@@ -2192,6 +2411,19 @@ async def area_comments(m: Matrix) -> None:
     check(comment.lower() in listed, "list_ticket_comments did not list the new private comment")
     got = await m.tool("get_ticket_comment", ticket_id=ticket, comment_id=comment)
     check(same_guid(got.get("Id"), comment), "get_ticket_comment returned another comment")
+    # Edit the private note in place (contract 732a9fee8c84; measured 2026-12-15: the answer is {Id} only, which the tool reads back,
+    # the read shows the new BodyHtml and BodyText and UpdatedOn, null until the first edit, is a timestamp afterwards). Nobody is
+    # emailed: only a private note can be edited.
+    edited = m.manifest.label("edited private comment")
+    changed = full(
+        await m.tool("update_ticket_comment", ticket_id=ticket, comment_id=comment, body=f"<p>{edited}</p>"),
+        "update_ticket_comment",
+    )
+    check(same_guid(changed.get("Id"), comment), "update_ticket_comment answered with another comment's Id")
+    for name in ("BodyHtml", "BodyText"):
+        check(edited in str(changed.get(name)), f"update_ticket_comment {name} does not show the new text after the edit")
+    check(changed.get("UpdatedOn") not in (None, ""), "update_ticket_comment: UpdatedOn is still empty after the edit")
+    m.note(f"update_ticket_comment: the private comment was edited in place (UpdatedOn {got.get('UpdatedOn')!r} before the edit, set after it)")
     gone = await m.tool("delete_ticket_comment", ticket_id=ticket, comment_id=comment, confirm=True)
     check(same_guid(gone.get("Id"), comment), "delete_ticket_comment answered with another comment's Id")
     m.mark_cleaned("comment", comment, "deleted by the write matrix (delete_ticket_comment)")
@@ -2213,6 +2445,111 @@ async def area_comments(m: Matrix) -> None:
     check(upload["name"] in names, "the comment does not list the uploaded attachment")
 
 
+def gorelo_code(text: str) -> str | None:
+    """The code Gorelo gave in a tool's error text ("... (HTTP 409, code 070206): ..."), or None."""
+    found = re.search(r"\bcode (\d{6})\b", text)
+    return found.group(1) if found else None
+
+
+PUBLIC_EDIT_REFUSED_CODE = "070206"  # measured 2026-12-15 (one case): the 409 of an edit of a PUBLIC comment
+
+
+async def refuse_public_comment_edit(m: Matrix, ticket: str, comment: str) -> None:
+    """update_ticket_comment on a PUBLIC comment must be refused by Gorelo (contract 732a9fee8c84).
+
+    Only a private note can be edited, so the public comment must not change. Measured 2026-12-15 (one case): HTTP 409, code 070206
+    ("... is not a private note and cannot be edited"), the comment unchanged. It passes on a rejected ToolFailed with status 409. The
+    note says "as measured" only when the code is 070206; a 409 with another code (the published text lists several causes of a 409
+    and gives no code) passes too, with a note that names that code and the one measured. An answer that edited the comment FAILS the
+    area (the comment may have changed: look at it in the Gorelo app), and so does any other failure (400, 403, 500, no answer)."""
+    text = m.manifest.label("edit of a public comment")
+    try:
+        await m.tool("update_ticket_comment", ticket_id=ticket, comment_id=comment, body=f"<p>{text}</p>")
+    except ToolFailed as exc:
+        if exc.rejected and exc.status == 409:
+            code = gorelo_code(exc.text)
+            if code == PUBLIC_EDIT_REFUSED_CODE:
+                m.note(
+                    f"update_ticket_comment on the public comment: refused as measured on 2026-12-15 (HTTP 409, code {code}): "
+                    f"{exc.detail[:FAILURE_LIMIT]}"
+                )
+            else:
+                shown = f"code {code}" if code is not None else "no code in the answer"
+                m.note(
+                    f"update_ticket_comment on the public comment: refused with HTTP 409, {shown} (the code measured on 2026-12-15 "
+                    f"was {PUBLIC_EDIT_REFUSED_CODE}): {exc.detail[:FAILURE_LIMIT]}"
+                )
+            return
+        status = f"HTTP {exc.status}" if exc.status is not None else "no HTTP answer"
+        raise CheckFailed(
+            f"update_ticket_comment on a PUBLIC comment was not refused with HTTP 409 ({status}): {exc.text[:FAILURE_LIMIT]}"
+        ) from None
+    raise CheckFailed(
+        "update_ticket_comment ACCEPTED an edit of a PUBLIC comment, which Gorelo should refuse with HTTP 409: "
+        f"look at comment {comment} of ticket {ticket} in the Gorelo app, its text may have changed"
+    )
+
+
+async def refuse_send_email_without_status(m: Matrix, ticket: str) -> None:
+    """The negative check of update_ticket's send_email: send_email with no status_id is refused by the tool BEFORE any request.
+
+    Gorelo reads SendEmail only when the status changes, and a PATCH with SendEmail alone is a 400 (measured 2026-12-15: "The request
+    must contain at least one field to update."), so the tool refuses it locally. It passes only on a ToolFailed with no HTTP status
+    whose text names send_email and status_id, with NO request sent at all (the pacer count did not move) and no write let through
+    by the guard. Anything else is a CheckFailed saying what happened. Nothing changes on the ticket."""
+    requests, writes = m.pacer.requests, m.guard.writes_allowed
+    try:
+        await m.tool("update_ticket", ticket_id=ticket, send_email=False)
+    except ToolFailed as exc:
+        sent, wrote = m.pacer.requests - requests, m.guard.writes_allowed - writes
+        if wrote:
+            raise CheckFailed(
+                f"update_ticket with send_email and no status_id let {wrote} write request(s) through to Gorelo: look at ticket {ticket}"
+            ) from None
+        if exc.status is None and sent == 0 and "send_email" in exc.text and "status_id" in exc.text:
+            m.note("update_ticket with send_email and no status_id: refused by the tool before any request, nothing was sent")
+            return
+        status = f"HTTP {exc.status}" if exc.status is not None else "no HTTP answer"
+        raise CheckFailed(
+            "update_ticket with send_email and no status_id was not refused locally before any request, so the negative check did "
+            f"not pass ({sent} request(s), {status}): {exc.text[:FAILURE_LIMIT]}"
+        ) from None
+    raise CheckFailed(
+        f"update_ticket ACCEPTED send_email with no status_id (a PATCH reached Gorelo, which answers 400 to it): look at ticket {ticket}"
+    )
+
+
+async def status_change_without_email(m: Matrix, email_ticket: str, target: int) -> None:
+    """update_ticket with status_id AND send_email=false on the run's plain ticket, then the local negative check of send_email.
+
+    The plain ticket has no contact, so nobody is its audience and no email could go out whatever Gorelo does with the flag (measured
+    2026-12-15: the PATCH is accepted and the read shows the new status; whether the status email was held back cannot be seen through
+    the API). It disturbs no step after it: the rest of the email area uses the email ticket, and no later area reads the status of the
+    plain ticket (the areas that use it check its title, source, lines and time, never its status; the tickets and comments areas,
+    which do read it, run before this one). A ticket that has left New cannot go back to New (HTTP 400 on StatusId, measured
+    2026-12-15), and nothing here asks for that: the status moved to is the configured one, so the step is a note, without a request,
+    when that one is New. The plain ticket is made on first use like in the comments and time areas, so an --only email run makes
+    it here. The negative check needs no ticket of its own: it sends nothing."""
+    lookups = await m.lookups()
+    try:
+        plain = full(await m.plain_ticket(), "create_ticket")
+    except Skipped as exc:
+        m.note(f"update_ticket with send_email=false skipped: {exc}")
+    else:
+        if target == lookups.status("New"):
+            m.note("update_ticket with send_email=false skipped: the configured updated status is New, and a ticket cannot be moved back to it")
+        else:
+            moved = full(
+                await m.tool("update_ticket", ticket_id=plain["Id"], status_id=target, send_email=False), "update_ticket"
+            )
+            expect("update_ticket (send_email=false) Status.Id", dig(moved, "Status", "Id"), target)
+            m.note(
+                "update_ticket status_id with send_email=false on the plain ticket (it has no contact: nobody is its audience): accepted "
+                "and the new status read back; whether the status email was held back cannot be seen through the API"
+            )
+    await refuse_send_email_without_status(m, email_ticket)
+
+
 async def area_email(m: Matrix) -> None:
     lookups = await m.lookups()
     target = lookups.status(SITE.updated_status)  # resolved first: a missing status must fail before anything is emailed
@@ -2228,10 +2565,28 @@ async def area_email(m: Matrix) -> None:
 
     public = await m.comment(ticket, "public comment", "public")
     expect("public comment ConversationType.Id", dig(public, "ConversationType", "Id"), 1)
-    m.note(f"public comment email status: {dig(public, 'EmailInfo', 'Status', 'Name')!r}")
+    emailed = dig(public, "EmailInfo", "Status", "Name")
+    m.note(f"public comment email status: {emailed!r}")
+
+    # Only a private note can be edited: Gorelo refuses the edit of a public comment (409, code 070206 measured 2026-12-15), and the
+    # comment stays as it was.
+    await refuse_public_comment_edit(m, ticket, public["Id"])
+
+    # A second public comment with send_email=false: stored and shown, nobody emailed beyond the operator contact, the one audience
+    # of this ticket (the guard relaxes nothing for the flag). Measured 2026-12-15: EmailInfo {Status: null, ErrorDetail: null}.
+    quiet = await m.comment(ticket, "public comment without email", "public", send_email=False)
+    expect("public comment (send_email=false) ConversationType.Id", dig(quiet, "ConversationType", "Id"), 1)
+    shown = dig(quiet, "EmailInfo", "Status")
+    check(shown is None, f"public comment with send_email=false: EmailInfo.Status is {shown!r}, expected null (no email was sent)")
+    m.note(
+        f"public comment with send_email=false: EmailInfo.Status {shown!r}; the first public comment, which was emailed, shows {emailed!r}"
+    )
 
     moved = full(await m.tool("update_ticket", ticket_id=ticket, status_id=target), "update_ticket")
     expect("update_ticket Status.Id", dig(moved, "Status", "Id"), target)
+
+    # The status change with send_email=false goes on the plain ticket (no audience at all), then the negative check of send_email.
+    await status_change_without_email(m, ticket, target)
 
     label = m.manifest.label("side conversation")
     side = await m.create(
@@ -2329,9 +2684,25 @@ async def area_time(m: Matrix) -> None:
         m.note("get_time_entry after the delete: the entry is still readable (the docs say 404)")
 
 
+def refusal_words(exc: ToolFailed) -> str:
+    """What a Gorelo refusal says, for a failure text: its HTTP status, its code and the field it names (the first word of the tools'
+    "<field>: <message>" wording), then its message cut short."""
+    code = gorelo_code(exc.text)
+    named = re.match(r"([A-Za-z_][\w.\[\]]*): ", exc.detail)
+    return ", ".join(
+        (
+            f"HTTP {exc.status}" if exc.status is not None else "no HTTP status",
+            f"code {code}" if code else "no code",
+            f"field {named.group(1)}" if named else "no field named",
+        )
+    ) + f": {exc.detail[:FAILURE_LIMIT]}"
+
+
 async def area_items(m: Matrix) -> None:
     if not m.with_items:  # nothing is announced or sent: the item tools are not even callable without the flag
         raise Skipped(ITEMS_SKIP_REASON)
+    run = m.manifest.run_id
+    sku, new_sku, bundle_sku = f"{run}-P", f"{run}-Q", f"{run}-B"  # a SKU is unique in the catalog or among the client's items
     label = m.manifest.label("item")
     item = full(
         await m.create(
@@ -2345,6 +2716,7 @@ async def area_items(m: Matrix) -> None:
                 "client_id": SITE.test_client,
                 "description": f"{label}: created by the live write matrix.",
                 "unit_price": 1.0,
+                "sku": sku,
             },
         ),
         "create_item",
@@ -2353,12 +2725,60 @@ async def area_items(m: Matrix) -> None:
     expect("create_item Name", item.get("Name"), label)
     expect("create_item ClientId", item.get("ClientId"), SITE.test_client)
     expect("create_item Type.Id", dig(item, "Type", "Id"), 1)
+    expect("create_item Sku", item.get("Sku"), sku)
+    m.note(f"create_item Number: {item.get('Number')!r} (published: a new item has none; the Number is no longer writable, the SKU is)")
     description = f"{label}: updated"
     changed = full(
         await m.tool("update_item", item_id=item_id, description=description, unit_price=2.0), "update_item"
     )
     expect("update_item Description", changed.get("Description"), description)
     expect("update_item UnitPrice", changed.get("UnitPrice"), 2.0)
+    renamed = full(await m.tool("update_item", item_id=item_id, sku=new_sku), "update_item")
+    expect("update_item Sku", renamed.get("Sku"), new_sku)
+
+    # A bundle with the product as its only sub-item. A refusal fails the area (the product is then left to the cleanup, which
+    # deletes it). The manufacturer is never sent: Gorelo would add a name that is not in its Manufacturers list for good.
+    bundle_label = m.manifest.label("item bundle")
+    try:
+        bundle = full(
+            await m.create(
+                "item",
+                bundle_label,
+                {"client_id": SITE.test_client},
+                "create_item",
+                {
+                    "type": "bundle",
+                    "name": bundle_label,
+                    "client_id": SITE.test_client,
+                    "description": f"{bundle_label}: created by the live write matrix.",
+                    "sku": bundle_sku,
+                    "sub_items": [{"item_id": item_id, "quantity": 1.0}],
+                },
+            ),
+            "create_item",
+        )
+    except ToolFailed as exc:
+        if not exc.rejected:
+            raise
+        raise CheckFailed(
+            f"Gorelo refused create_item for the bundle ({refusal_words(exc)}); the bundle was not tested and the product is left to "
+            "the cleanup"
+        ) from None
+    bundle_id = bundle["Id"]
+    expect("create_item Sku (bundle)", bundle.get("Sku"), bundle_sku)
+    expect("create_item Type.Id (bundle)", dig(bundle, "Type", "Id"), 2)
+    subs = bundle.get("SubItems")
+    held = [row.get("ItemId") for row in subs if isinstance(row, dict)] if isinstance(subs, list) else []
+    only_product = len(held) == 1 and same_guid(held[0], item_id)
+    m.note(
+        f"create_item bundle: SubItems {'holds the product as its only sub-item' if only_product else f'reads {len(held)} sub-item(s)'}; "
+        f"Number {bundle.get('Number')!r}"
+    )
+
+    # The bundle goes before the product: a product that is a sub-item of a live bundle may be refused its delete.
+    gone_bundle = await m.tool("delete_item", item_id=bundle_id, confirm=True)
+    check(same_guid(gone_bundle.get("Id"), bundle_id), "delete_item answered with another item's Id (the bundle)")
+    m.mark_cleaned("item", bundle_id, "deleted by the write matrix (delete_item, the bundle before its product)")
     gone = await m.tool("delete_item", item_id=item_id, confirm=True)
     check(same_guid(gone.get("Id"), item_id), "delete_item answered with another item's Id")
     m.mark_cleaned("item", item_id, "deleted by the write matrix (delete_item)")
@@ -3016,7 +3436,8 @@ async def area_documents(m: Matrix) -> None:
 
 
 async def area_invoices(m: Matrix) -> None:
-    """A Draft invoice for the test client, created, read, listed, exported as a PDF and deleted again.
+    """A Draft invoice for the test client, created, read, listed, exported as a PDF and deleted again, then a second Draft that takes
+    a custom number (invoice_with_custom_number: created, listed by that number, renamed, deleted by its Id).
 
     Never an Approved one: create_approved_invoice is not a tool the matrix may call (MATRIX_TOOLS), and the guard
     refuses any StatusId but 1, any recipient and any other client."""
@@ -3104,6 +3525,67 @@ async def area_invoices(m: Matrix) -> None:
     expect("delete_invoice StatusId (Deleted)", gone.get("StatusId"), INVOICE_DELETED)
     await m.invoice_listing(label, invoice_id, listed=False)
     m.mark_cleaned("invoice", invoice_id, "deleted by the write matrix (delete_invoice, Draft)")
+
+    await invoice_with_custom_number(m, item_id, invoice_date, due_date)
+
+
+async def invoice_with_custom_number(m: Matrix, item_id: str, invoice_date: str, due_date: str) -> None:
+    """A second Draft that takes a custom invoice number (DisplayNumber arrived with contract 359395fc669e): created with
+    display_number "<run id>-A", listed by that number, renamed to "<run id>-B" with update_invoice and deleted by its Id (a
+    custom number is no Number, so delete_invoice cannot find the invoice by one).
+
+    A custom number must be unused among ALL invoices of the account, deleted ones too, so both of these stay taken for good (published
+    text, not measured); the guard lets the harness take only a number that starts with the run id. The automatic number sequence is not
+    moved by a custom number (published). The Number of the invoice is only noted: the published text says it has none, which no
+    live run has shown. A DisplayNumber that is not the one sent fails the area (the invoice is recorded before any check, so the
+    cleanup removes it)."""
+    run = m.manifest.run_id
+    first, second = f"{run}-A", f"{run}-B"
+    label = m.manifest.label("custom number invoice")
+    made = await m.create(
+        "invoice",
+        label,
+        {"client_id": SITE.test_client, "status_id": INVOICE_DRAFT},
+        "create_invoice",
+        {
+            "client_id": SITE.test_client,
+            "line_items": [
+                {
+                    "item_id": item_id,
+                    "quantity": INVOICE_LINE_QUANTITY,
+                    "description": label,
+                    "unit_price": INVOICE_LINE_PRICE,
+                }
+            ],
+            "invoice_date": invoice_date,
+            "due_date": due_date,
+            "reference": label,
+            "display_number": first,
+        },
+        recorded=invoice_record,
+    )
+    invoice_id = made["Id"]
+    expect("create_invoice DisplayNumber (custom number)", made.get("DisplayNumber"), first)
+    invoice = full(made, "create_invoice")
+    expect("create_invoice Status.Id (Draft, custom number)", dig(invoice, "Status", "Id"), INVOICE_DRAFT)
+    expect("create_invoice ClientId (custom number)", invoice.get("ClientId"), SITE.test_client)
+    m.note(
+        f"custom invoice number: DisplayNumber {invoice.get('DisplayNumber')!r}, Number {invoice.get('Number')!r} "
+        "(published: a custom number has no Number, not measured); the automatic sequence is not moved by it (published)"
+    )
+    await m.invoice_listing(first, invoice_id, listed=True, by="the custom display number")
+
+    changed = await m.tool("update_invoice", invoice_id=invoice_id, display_number=second)
+    check(same_guid(changed.get("Id"), invoice_id), "update_invoice answered with another invoice's Id")
+    expect("update_invoice DisplayNumber (renamed)", changed.get("DisplayNumber"), second)
+    full(changed, "update_invoice")
+    m.manifest.update_details("invoice", invoice_id, display_number=second, number=None)
+    m.note(f"update_invoice renamed the Draft: DisplayNumber {first!r} to {second!r}, read back; both numbers stay taken for good")
+
+    gone = await m.delete_draft(invoice_id=invoice_id)
+    check(same_guid(gone.get("Id"), invoice_id), "delete_invoice (by invoice_id) answered with another invoice's Id")
+    expect("delete_invoice (by invoice_id) StatusId (Deleted)", gone.get("StatusId"), INVOICE_DELETED)
+    m.mark_cleaned("invoice", invoice_id, "deleted by the write matrix (delete_invoice by invoice_id, Draft)")
 
 
 async def check_nobody_can_be_emailed(m: Matrix) -> None:
@@ -4677,7 +5159,7 @@ async def run_matrix(
     A run needs the TEST CLIENT Active: right after the check of the client names run_matrix raises guard.ClientNotActive (a
     SiteConfigError: "cannot start", exit status 2) when it is not, before a manifest is made or a request is sent.
     with_invoices run the invoices area (--with-invoices). Without it the area is skipped with INVOICES_SKIP_REASON,
-                 also when it was selected with areas=["invoices"], and the six invoice tools stay closed unless an opt-in area that lists them is enabled
+                 also when it was selected with areas=["invoices"], and the seven invoice tools stay closed unless an opt-in area that lists them is enabled
                  (invoice_update opens create_invoice, get_invoice, delete_invoice and list_items; product_charges and contracts open list_items).
     with_approved_invoice run the approved_invoice area (--with-approved-invoice), which approves one $1 invoice on
                  the test client and voids it. It must be the ONLY area selected (areas=["approved_invoice"]) and the only flag
@@ -4749,11 +5231,14 @@ async def run_matrix(
     echo(f"api host: {chosen.api_host}")
     echo(f"write matrix {manifest.run_id}: manifest {manifest.path}")
     echo("areas: " + ", ".join(area.key for area in selected))
+    guard_areas = [OPT_IN_BY_KEY[key].guard_area for key in enabled if OPT_IN_BY_KEY[key].guard_area]
+    if with_invoices:  # the invoices area renames its second Draft with update_invoice: the guard allows that PATCH only with this area
+        guard_areas += [name for name in INVOICES_GUARD_AREAS if name not in guard_areas]
     guard = LiveGuard(
         "write", manifest, require_intents=True, allow_approved_invoice=with_approved_invoice,
         allow_custom_assets=with_custom_assets, allow_custom_properties=with_custom_properties,
         allow_custom_asset_move=with_asset_move, allow_documents=with_documents, base_url=chosen.base_url,
-        allow_areas=[OPT_IN_BY_KEY[key].guard_area for key in enabled if OPT_IN_BY_KEY[key].guard_area],
+        allow_areas=guard_areas,
     )
     pacer = Pacer(pace)
     hooks = {"request": [guard, pacer]}
@@ -4864,8 +5349,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--with-items",
         action="store_true",
-        help="also run the items area (creates, updates and deletes a catalog product on the test client); without it the "
-        "area is skipped, also under --only items",
+        help="also run the items area (creates, updates and deletes a catalog product on the test client, and creates and deletes "
+        "a bundle that holds it); without it the area is skipped, also under --only items",
     )
     parser.add_argument(
         "--with-custom-assets",
@@ -4899,8 +5384,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--with-invoices",
         action="store_true",
-        help="also run the invoices area (creates and deletes a Draft invoice on the test client, which uses up one invoice "
-        "number); without it the area is skipped, also under --only invoices",
+        help="also run the invoices area (creates and deletes two Draft invoices on the test client: the first uses up one invoice "
+        "number, the second takes a custom number that stays taken and moves no automatic one); without it the area is skipped, "
+        "also under --only invoices",
     )
     parser.add_argument(
         "--with-approved-invoice",

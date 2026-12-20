@@ -101,6 +101,13 @@ MIN_PASSWORD_CHARS = 16
 SUPPORTED_VERSIONS = (("fastmcp", "3.4"), ("fastmcp-slim", "3.4"), ("mcp", "1.30"))
 
 
+# Said whenever the installed packages are not the ones this version was built with (docs/INSTALL.md steps 2.4 and 9.1).
+REBUILD_HINT = (
+    "rebuild them from the lock file with `uv sync --frozen` in the app directory (docs/INSTALL.md step 2.4 or 9.1), "
+    "then restart"
+)
+
+
 class GateError(RuntimeError):
     """The login gate cannot be made safe: the service must refuse to start."""
 
@@ -147,9 +154,15 @@ def limit_idle_sessions(seconds: float, max_body_bytes: int = MCP_MAX_REQUEST_BO
     the guard against a FastMCP that stops using it."""
     import math
 
-    import fastmcp.server.http as fastmcp_http
-    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-    from mcp.server.transport_security import RequestBodyLimitMiddleware
+    try:
+        import fastmcp.server.http as fastmcp_http
+        from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+        from mcp.server.transport_security import RequestBodyLimitMiddleware
+    except (ImportError, AttributeError) as exc:
+        raise GateError(
+            f"the installed fastmcp/mcp packages do not match this version of the server ({type(exc).__name__}: {exc}); "
+            f"{REBUILD_HINT}"
+        ) from None
 
     if not (math.isfinite(seconds) and seconds > 0):
         raise GateError("the idle timeout of MCP sessions must be a positive, finite number of seconds")
@@ -209,7 +222,9 @@ def harden_framework() -> None:
     """Called once by main() before anything is built: turn off FastMCP's update check (the banner asks pypi.org on every
     start; this server has no business there. The documented setting, FASTMCP_CHECK_FOR_UPDATES, set here so it holds
     whatever the environment of the unit says), free idle MCP sessions and set the request body limit of /mcp (see
-    limit_idle_sessions)."""
+    limit_idle_sessions). The framework versions are checked first, so packages that do not match this version end in the
+    one "refusing to start" line and never in an ImportError out of the framework's internals."""
+    check_framework_versions()
     import fastmcp
 
     fastmcp.settings.check_for_updates = "off"
@@ -242,7 +257,9 @@ def check_framework_versions() -> None:
         elif not (found == series or found.startswith(series + ".")):
             problems.append(f"{name} {found} is installed but the gate was checked only against {series}.x")
     if problems:
-        raise VersionGuardError("; ".join(problems) + "; refusing to build the consent gate on an unchecked framework")
+        raise VersionGuardError(
+            "; ".join(problems) + f"; refusing to build the consent gate on an unchecked framework; {REBUILD_HINT}"
+        )
 
 
 def require_password(password: object) -> str:

@@ -17,7 +17,8 @@ Ops used by this module (each tool declares every op it calls, re-read GETs incl
     GET /v1/tickets/sla/policies
 
 list_sla_policies (contract b0850edb962d, 2026-11-05) reads the SLA policies, unpaged, so that a ticket's Sla.PolicyId
-(a field of get_ticket and list_tickets, passed through unchanged with Sla.FirstResponse and Sla.Resolution) can be
+(a field of get_ticket and list_tickets, passed through unchanged with Sla.FirstResponse, Sla.Resolution and, since
+contract 359395fc669e, first seen 2026-12-12, Sla.ResolutionDetails) can be
 turned into a name and its per-priority targets. Policies are managed in the Gorelo app, not through the API.
 
 list_ticket_priorities and list_ticket_sources read the live scales (GET /v1/tickets/priorities and
@@ -44,6 +45,23 @@ Rules this module follows:
 * POST and PATCH answer with only {"Id": ...}. created_id / expect_object refuse any other answer (a shape
   error that says the write may have been applied); then the record is read back with reread_after_write,
   which returns {"Id", "warning"} instead of raising when that read fails (the write already happened).
+* create_ticket always sends POST /v1/tickets through client.post_idempotent with an Idempotency-Key: a fresh uuid4 per
+  call, or the idempotency_key the caller passes (its own, 1 to 255 visible ASCII characters without spaces; passing one
+  on the first call is what lets it repeat a create that got no answer). Measured 2026-12-15 (contract 732a9fee8c84): the
+  same key with the same body answers the first ticket again (same Id, Number and DisplayNumber, response header
+  Idempotent-Replayed: true, no second ticket); the same key with another body is a 400 on Idempotency-Key; a create the
+  MCP client cancelled 1.5 s after sending WAS applied (one case); a create that answered HTTP 500 left no ticket (one
+  case). Published text only, not measured: the 24 hours a key is remembered, the 409 with code 070205 and Retry-After
+  while the first call still runs, the 502 when the key store is down, and that a failed request is not remembered.
+  Nothing is retried by the tool. An unconfirmed create (timeout, lost connection, 5xx, 3xx, unreadable 2xx, a missing
+  or non-GUID Id) says the ticket may or may not exist, tells the model to look for it with search_tickets first and
+  then to repeat with the same arguments and the same key (the key is in that error text on purpose and is never
+  logged); a 409 with code 070205 means the first call with the key still runs; a 400 on Idempotency-Key is mapped to
+  idempotency_key and says to look for the earlier ticket before anything is repeated; a replayed answer
+  (Idempotent-Replayed: true) adds a note to the result. A 409 is a taken number only when it does not carry 070205.
+* update_ticket sends SendEmail (send_email) only with status_id (published text: Gorelo reads it only when the status
+  changes and does not store it; measured 2026-12-15: a PATCH of only SendEmail false is a 400, "The request must contain
+  at least one field to update.") and refuses send_email=true together with closed_on (that close emails nobody).
 * PATCH treats null as "not given" (probe), so nothing can be cleared with null. List fields replace
   outright; [] is only sent through update_ticket's clear_fields. A BillingOverride that names only some of
   its parts may reset the others, so update_ticket reads the ticket first and sends the complete override.
@@ -63,12 +81,15 @@ Rules this module follows:
 
 import dataclasses
 import re
+import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal, get_args
 
 from fastmcp import Context
 from pydantic import Field
+
+from fastmcp.exceptions import ToolError
 
 from gorelo_client import GoreloAPIError, GoreloClient
 from tools._common import (
@@ -83,6 +104,7 @@ from tools._common import (
     csv_ids,
     describe_value,
     expect_object,
+    format_gorelo_error,
     gorelo_tool,
     guids,
     list_result,
@@ -145,6 +167,12 @@ SOURCES_NOTE = (
 BILLABLE_STATUSES: tuple[tuple[int, str], ...] = ((1, "Billable"), (2, "No charge"), (3, "Non-billable"))
 BILLABLE_IDS = tuple(bid for bid, _ in BILLABLE_STATUSES)
 BILLABLE_HELP = ", ".join(f"{bid} {name}" for bid, name in BILLABLE_STATUSES)
+
+# Added to the result when Gorelo answers a create_ticket from its key store (response header Idempotent-Replayed: true).
+REPLAY_NOTE = (
+    "Gorelo replayed the answer of an earlier create_ticket call with this idempotency_key, so this is that ticket "
+    "and no second one was created."
+)
 
 TITLE_MAX_CHARS = 250  # CreateTicketCommand.Title and UpdateTicketCommand.Title: "Maximum 250 characters"
 
@@ -227,6 +255,15 @@ CLIENT_SIDE_FILTERS: tuple[tuple[str, str], ...] = (
     ("exclude_closed", "ClosedOn"),
 )
 
+HTTP_CONFLICT = 409
+HTTP_BAD_REQUEST = 400
+# POST /v1/tickets, published text only (contract 732a9fee8c84, not measured 2026-12-15): a 409 with this code, with a
+# Retry-After header the tool does not read, means the first request with the same Idempotency-Key is still running.
+CODE_KEY_IN_USE = "070205"
+IDEMPOTENCY_PROPERTY = "Idempotency-Key"
+IDEMPOTENCY_KEY_MAX = 255  # 1 to 255 visible ASCII characters, no spaces
+_IDEMPOTENCY_KEY = re.compile(r"[\x21-\x7e]{1,255}")
+
 # Snake_case parameter -> body field of POST /v1/tickets (CreateTicketCommand).
 CREATE_FIELDS: dict[str, str] = {
     "title": "Title",
@@ -250,16 +287,21 @@ CREATE_FIELDS: dict[str, str] = {
     "created_on": "CreatedOn",
     "updated_on": "UpdatedOn",
     "closed_on": "ClosedOn",
+    "number": "Number",
     "created_by_name": "CreatedByName",
     "is_unread": "IsUnread",
     "send_created_email": "SendTicketCreatedEmail",
 }
+
+# The Idempotency-Key header is not a body field: this map only names it in a Gorelo 400 (CREATE_FIELDS stays the body map).
+CREATE_ERROR_FIELDS: dict[str, str] = {**CREATE_FIELDS, "idempotency_key": IDEMPOTENCY_PROPERTY}
 
 # Snake_case parameter -> body field of PATCH /v1/tickets/{ticketId} (UpdateTicketCommand). The four
 # billing_* parameters nest into BillingOverride (never the old ContractServiceId).
 UPDATE_FIELDS: dict[str, str] = {
     "title": "Title",
     "status_id": "StatusId",
+    "send_email": "SendEmail",
     "priority_id": "PriorityId",
     "source_id": "SourceId",
     "type_id": "TypeId",
@@ -313,6 +355,9 @@ CLEARABLE_FIELDS: tuple[str, ...] = get_args(ClearableField)
 
 # update_ticket fields that only stamp the other changes of the same request ("not an update on its own").
 STAMP_FIELDS = ("UpdatedOn", "UpdatedByName")
+# SendEmail is not stored and is no update on its own (measured 2026-12-15: a PATCH of only SendEmail false is a 400, "The
+# request must contain at least one field to update."): a body of only these never reaches Gorelo.
+NOT_AN_UPDATE = STAMP_FIELDS + ("SendEmail",)
 
 _DIGITS = re.compile(r"[0-9]+")
 
@@ -730,8 +775,8 @@ async def list_tickets(
 
     Notable fields: IsWaitingOnThem ("Waiting on them", was IsAwaitingClient), Sla.FirstResponse.ElapsedBusinessMinutes,
     ChecklistSummary, ContactId (null without a primary contact). Description, time and billing are only in get_ticket.
-    Sla: PolicyId (list_sla_policies), FirstResponse {Status, DueOn, AtRiskOn, RespondedOn, TargetBusinessMinutes},
-    Resolution; a status is 1 NotApplicable, 2 Pending, 3 Met, 4 Breached.
+    Sla: PolicyId (list_sla_policies), FirstResponse {Status, DueOn, AtRiskOn, HalfwayOn, RespondedOn, TargetBusinessMinutes},
+    Resolution, ResolutionDetails; a status is 1 NotApplicable, 2 Pending, 3 Met, 4 Breached.
     For status or priority NAMES, or waiting, unassigned, unread or open filters, use search_tickets.
     closed_since and closed_before keep only closed tickets (a never-closed ticket is left out).
     Side effects: None (read-only).
@@ -1026,8 +1071,8 @@ async def get_ticket(
     """Get one ticket in full: the list fields plus Description, Time, Products, BillingOverride, Shipments, Banner and
     linked asset and uptime ids.
 
-    Sla: PolicyId (list_sla_policies), FirstResponse {Status, DueOn, AtRiskOn, RespondedOn, TargetBusinessMinutes},
-    Resolution; a status is 1 NotApplicable, 2 Pending, 3 Met, 4 Breached.
+    Sla: PolicyId (list_sla_policies), FirstResponse {Status, DueOn, AtRiskOn, HalfwayOn, RespondedOn, TargetBusinessMinutes},
+    Resolution, ResolutionDetails {TargetBusinessMinutes, DueOn, AtRiskOn, HalfwayOn, ResolvedOn, pause fields}; a status is 1 NotApplicable, 2 Pending, 3 Met, 4 Breached.
 
     Prefer the GUID or the display number (TCK-1234). A bare number (1234) is searched with Query and can scan several
     pages (capped at 20 pages of 50 tickets); no match or several matches is an error.
@@ -1044,7 +1089,109 @@ async def get_ticket(
 # --------------------------------------------------------------------------
 
 
-@gorelo_tool(toolset="tickets", kind="write", ops=[OP_CREATE, OP_GET], field_map=CREATE_FIELDS)
+def _number_taken_error(err: GoreloAPIError, number: int) -> ToolError:
+    """The error of a create that answered 409 while `number` was given: Gorelo's own text plus what it means.
+
+    Gorelo puts the other ticket's id in DataContext.ExistingId, which GoreloAPIError does not keep, so the
+    message sends the caller to get_ticket by number. A 4xx was not applied, so nothing was created. Never used for a
+    409 that carries code 070205 (the idempotency key is in use): that one is not a taken number."""
+    text = format_gorelo_error(err, "create_ticket", CREATE_ERROR_FIELDS)
+    trace = f" [trace {err.trace_id}]" if err.trace_id else ""
+    head = text[: -len(trace)] if trace and text.endswith(trace) else text
+    return ToolError(
+        f"{head.rstrip('. ')}. number: ticket number {number} is already used by another ticket, so nothing was "
+        f'created; get_ticket(ticket_id="{number}") finds that ticket. Choose a number no ticket has, or omit number '
+        f"for automatic numbering.{trace}"
+    )
+
+
+def _idempotency_key(value: str | None) -> str:
+    """The key of one create_ticket call: the caller's own (checked, never quoted back) or a fresh UUID for every call."""
+    if value is None:
+        return str(uuid.uuid4())
+    if not isinstance(value, str) or not _IDEMPOTENCY_KEY.fullmatch(value):
+        got = f"a text of {len(value)} characters" if isinstance(value, str) else describe_value(value)
+        raise ValueError(
+            f"idempotency_key: must be 1 to {IDEMPOTENCY_KEY_MAX} visible ASCII characters without spaces, got {got}. "
+            "Give a key of that kind or omit idempotency_key"
+        )
+    return value
+
+
+def _has_code(err: GoreloAPIError, code: str) -> bool:
+    return any(str(note.get("code")) == code for note in err.notifications)
+
+
+def _names_idempotency_key(err: GoreloAPIError) -> bool:
+    return any(str(note.get("property") or "").lower() == IDEMPOTENCY_PROPERTY.lower() for note in err.notifications)
+
+
+# The generic advice of format_gorelo_error and of created_id (verify with a read before repeating) is dropped from an
+# unconfirmed create: the key makes the repeat safe, and the message says so in its place.
+_GENERIC_ADVICE = (
+    " Verify with a read before retrying.",
+    "; the write may have been applied, so verify it with a read before repeating it",
+    " The change may or may not have been applied.",
+    " Gorelo may have applied the change before failing.",
+)
+
+
+def _split_trace(err: GoreloAPIError, text: str) -> tuple[str, str]:
+    trace = f" [trace {err.trace_id}]" if err.trace_id else ""
+    if trace and text.endswith(trace):
+        return text[: -len(trace)], trace
+    return text, ""
+
+
+def _create_failed(err: GoreloAPIError, key: str, number: int | None) -> ToolError | GoreloAPIError:
+    """The error a failed create_ticket shows. Returns `err` itself when the plain text is right.
+
+    * write_unconfirmed (timeout, lost connection, 5xx including the published 502 UpstreamUnavailable, 3xx, an unreadable
+      2xx, a missing Id or an Id that is not a GUID): what happened, then to look for the ticket first with search_tickets
+      (a create the MCP client cancelled was applied once, measured 2026-12-15, and one that answered HTTP 500 left no
+      ticket once, so only a look tells), and if it is not there or the caller cannot tell, to repeat the call with
+      the same arguments and this call's idempotency_key (published text: within 24 hours Gorelo then returns the first
+      ticket instead of a second one; measured 2026-12-15: a same key and body answers the first ticket again). The key
+      is in this text on purpose; the tool logs nothing.
+    * 409 with code 070205 (published text, not measured): the first call with this key is still running, nothing new
+      was created.
+    * 400 on Idempotency-Key (measured 2026-12-15 for a key used with another body): Gorelo's own text first, then why
+      the earlier call matters. It may have created its ticket, so the advice is to look for it first, to repeat that
+      call with exactly its arguments and this key, and to give another key (or none) only for a different ticket. It
+      must not read as an invitation to retry with a new key.
+    * 409 without 070205 while number was given: the number is taken."""
+    if err.write_unconfirmed:
+        text, trace = _split_trace(err, format_gorelo_error(err, "create_ticket", CREATE_ERROR_FIELDS))
+        for advice in _GENERIC_ADVICE:
+            text = text.replace(advice, "")
+        return ToolError(
+            f"{text.rstrip('. ;')}. The ticket may or may not have been created. Look for it first with search_tickets "
+            "(this call's client_id, and its title or a distinctive part of it as query). If it is there, use it. If it "
+            "is not there, or you cannot tell, call create_ticket again with exactly the same arguments plus "
+            f'idempotency_key="{key}" within 24 hours: if the first call did create it, Gorelo returns that ticket '
+            f"instead of a second one.{trace}"
+        )
+    if err.status == HTTP_CONFLICT and _has_code(err, CODE_KEY_IN_USE):
+        _, trace = _split_trace(err, format_gorelo_error(err, "create_ticket", CREATE_ERROR_FIELDS))
+        return ToolError(
+            f"Gorelo rejected create_ticket (HTTP 409, code {CODE_KEY_IN_USE}): it is still working on the first call "
+            "with this idempotency_key, so nothing new was created. Call create_ticket again in a few seconds with "
+            f'exactly the same arguments plus idempotency_key="{key}": it then returns that ticket.{trace}'
+        )
+    if err.status == HTTP_BAD_REQUEST and _names_idempotency_key(err):
+        text, trace = _split_trace(err, format_gorelo_error(err, "create_ticket", CREATE_ERROR_FIELDS))
+        return ToolError(
+            f"{text.rstrip('. ')}. This key was already used for a create with other arguments, and that call may have "
+            "created its ticket: look for that ticket first with search_tickets. To repeat that call use exactly its "
+            "arguments with this key; for a different ticket call create_ticket with another idempotency_key or "
+            f"none.{trace}"
+        )
+    if number is not None and err.status == HTTP_CONFLICT:
+        return _number_taken_error(err, number)
+    return err
+
+
+@gorelo_tool(toolset="tickets", kind="write", ops=[OP_CREATE, OP_GET], field_map=CREATE_ERROR_FIELDS)
 async def create_ticket(
     ctx: Context,
     title: Annotated[str, Field(description="Max 250 characters")],
@@ -1080,6 +1227,13 @@ async def create_ticket(
     closed_on: Annotated[
         str | None, Field(description="Imported close date; needs created_on and a closed status_id")
     ] = None,
+    number: Annotated[
+        StrictId | None,
+        Field(
+            description="Keep an imported ticket's old number (Gorelo adds the prefix); needs created_on; must be unused. "
+            "Later tickets number after the highest used, for good: only for real imports."
+        ),
+    ] = None,
     created_by_name: Annotated[str | None, Field(description="Creator name when no contact is resolved")] = None,
     is_unread: Annotated[bool | None, Field(
             description="false creates it read (default unread); not true if backdated. Unread with contact_id also starts the "
@@ -1089,22 +1243,34 @@ async def create_ticket(
         StrictBool,
         Field(
             description=(
-                "True emails the contact a ticket-created message. False (default) suppresses only that email: "
-                "tenant automation rules may still notify contacts"
+                "True emails the contact the ticket-created message (needs contact_id), even if the account turned "
+                "new-ticket emails off. False (default): still sent for source_id 2 or 4 when the account sends them"
             )
         ),
     ] = False,
+    idempotency_key: Annotated[
+        str | None,
+        Field(
+            description="Your own key (UUID or 1-255 visible ASCII, no spaces) on the FIRST call of a create you may repeat: "
+            "only the same key returns the first ticket. Omit it and the tool makes one; a repeat needs the key an error "
+            "text names."
+        ),
+    ] = None,
 ) -> dict:
     """Create a ticket and return its full record. This server cannot delete tickets: fix a wrong one with
     update_ticket.
 
     Resolve every id first, never guess.
-    Side effects: creates the ticket and runs the tenant's ticket automation, which may still notify contacts;
-    send_created_email=true also emails the contact.
-    Backdating: created_on, updated_on, closed_on need an offset, no future times; updated_on and closed_on require created_on. Backdated tickets send no emails or notifications: send_created_email=true and is_unread=true are refused.
-    The record is read back; if that fails the result is {Id, warning}: the ticket WAS created, do not create it again.
+    Side effects: runs the tenant's ticket automation, which may still notify contacts;
+    send_created_email=true also emails the contact, and false still does for source_id 2 or 4 if the account sends it.
+    Backdated (created_on, updated_on, closed_on): no future time; no emails or notifications, so send_created_email=true and is_unread=true are refused.
+    number: a used one is a 409, one not kept gives number_warning; a high one moves the numbering for good.
+    A create that times out or is cancelled may still have created the ticket: look for it first; pass your own idempotency_key on the first call and repeat only with that same key and arguments.
+    If the read-back fails the result is {Id, warning}: the ticket WAS created, do not create it again.
     """
+    key = _idempotency_key(idempotency_key)
     _title("title", title)
+    number_value = _optional(positive_id, "number", number)
     non_empty("description", description)
     created_text, created_at = _instant("created_on", created_on)
     updated_text, updated_at = _instant("updated_on", updated_on)
@@ -1116,6 +1282,11 @@ async def create_ticket(
                     f"{param}: Gorelo only accepts {param} together with created_on (backdating is for importing "
                     f"tickets); give created_on as well or omit {param}"
                 )
+    if number_value is not None and created_at is None:
+        raise ValueError(
+            "number: Gorelo only accepts number together with created_on (it keeps the number of a ticket imported "
+            "from another system); give created_on as well or omit number"
+        )
     for param, text, moment in (
         ("created_on", created_text, created_at),
         ("updated_on", updated_text, updated_at),
@@ -1137,6 +1308,11 @@ async def create_ticket(
                 f"is_unread: Gorelo ignores it when {backdated} is supplied (the ticket is created read); "
                 f"omit is_unread or drop {backdated}"
             )
+    if send_created_email and contact_id is None:
+        raise ValueError(
+            "send_created_email: the ticket-created email goes to the contact of the ticket, so true needs contact_id; "
+            "give contact_id or omit send_created_email"
+        )
     values: dict[str, Any] = {
         "title": title,
         "description": description,
@@ -1159,23 +1335,52 @@ async def create_ticket(
         "created_on": created_text,
         "updated_on": updated_text,
         "closed_on": closed_text,
+        "number": number_value,
         "created_by_name": non_empty("created_by_name", created_by_name),
         "is_unread": is_unread,
         "send_created_email": send_created_email,
     }
     body = build_body(values, CREATE_FIELDS)
-    written = await client_of(ctx).post(OP_CREATE, json_body=body, tool="create_ticket")
-    new_id = created_id(written, OP_CREATE, tool="create_ticket")
-    if not isinstance(new_id, str):  # the ticket Id is a GUID text; a number cannot be read back
-        raise GoreloAPIError(
-            f"{OP_CREATE}: Gorelo reported success but the new ticket's Id is {describe_value(new_id)}, not a GUID; "
-            "the write may have been applied, so verify it with a read before repeating it",
-            status=200, op_key=OP_CREATE, kind="shape", write_unconfirmed=True,
+    try:
+        outcome = await client_of(ctx).post_idempotent(
+            OP_CREATE, json_body=body, idempotency_key=key, tool="create_ticket"
         )
+        written = outcome.data
+        new_id = created_id(written, OP_CREATE, tool="create_ticket")
+        if not isinstance(new_id, str):  # the ticket Id is a GUID text; a number cannot be read back
+            raise GoreloAPIError(
+                f"{OP_CREATE}: Gorelo reported success but the new ticket's Id is {describe_value(new_id)}, not a GUID; "
+                "the write may have been applied, so verify it with a read before repeating it",
+                status=200, op_key=OP_CREATE, kind="shape", write_unconfirmed=True,
+            )
+    except GoreloAPIError as err:
+        failure = _create_failed(err, key, number_value)
+        if failure is err:
+            raise
+        raise failure from err
     new_id = new_id.strip()
-    return await reread_after_write(
+    result = await reread_after_write(
         ctx, OP_GET, path_params={"ticketId": new_id}, tool="create_ticket", written_id=new_id
     )
+    if "warning" in result and set(result) <= {"Id", "warning"}:  # no read-back: keep the number the create answered
+        answered = written if isinstance(written, dict) else {}
+        count = answered.get("Number")
+        if isinstance(count, int) and not isinstance(count, bool):
+            result["Number"] = count
+        shown = answered.get("DisplayNumber")
+        if isinstance(shown, str) and shown.strip():
+            result["DisplayNumber"] = shown
+    if number_value is not None:  # Number is not verified live: say so when the ticket did not get the number that was sent
+        answered = written if isinstance(written, dict) else {}
+        kept = result.get("Number", answered.get("Number"))
+        if isinstance(kept, int) and not isinstance(kept, bool) and kept != number_value:
+            result["number_warning"] = (
+                f"number: {number_value} was sent but Gorelo numbered the ticket {kept}. The ticket WAS created, do not "
+                "create it again; this server cannot change a ticket's number, so fix the import mapping instead"
+            )
+    if outcome.replayed:  # Gorelo answered from the key store: the first call's ticket, no second one
+        result["note"] = REPLAY_NOTE
+    return result
 
 
 async def _current_billing(client: GoreloClient, ticket: str) -> dict[str, int]:
@@ -1241,7 +1446,20 @@ async def update_ticket(
     ctx: Context,
     ticket_id: Annotated[str | StrictId, Field(description="Ticket GUID, display number (TCK-1234) or number (1234)")],
     title: Annotated[str | None, Field(description="New title, max 250 characters")] = None,
-    status_id: Annotated[StrictId | None, Field(description="New status id (list_ticket_statuses)")] = None,
+    status_id: Annotated[
+        StrictId | None,
+        Field(
+            description="New status id (list_ticket_statuses). Emails the contact when the account emails that status "
+            "(Solved and Closed too); see send_email"
+        ),
+    ] = None,
+    send_email: Annotated[
+        StrictBool | None,
+        Field(
+            description="Only with status_id. false skips the status updated email to the contact (automation rules may "
+            "still email); true is the default and is refused with closed_on, a history close that emails nobody"
+        ),
+    ] = None,
     priority_id: Annotated[StrictId | None, Field(description="0 None, 1 Urgent, 2 High, 3 Normal, 4 Low")] = None,
     source_id: Annotated[
         StrictId | None,
@@ -1337,10 +1555,10 @@ async def update_ticket(
     Single-value fields cannot be cleared; unassigning (LeadAssigneeId 0) is not offered yet. List fields
     REPLACE the whole list; to empty one name it in clear_fields.
     Warnings: changing client_id resets the contact, CCs and billing override and unlinks assets and uptime checks (send
-    new ones in the same call). closed_on without updated_on also sets UpdatedOn, and needs a closed status.
-    A technician cannot be lead (or assisting) and watcher at once.
-    Side effects: notifications and timeline entries fire for each changed field; a status change may
-    email the contact and fire automation under the tenant's rules (not for a close with closed_on).
+    new ones in the same call).
+    Side effects: notifications and timeline entries fire for each changed field; a status change may email the contact
+    when the account is set to email that status (send_email=false skips that one email; automation rules still run and
+    may email). A close with closed_on emails nobody and runs no automation.
     The record is read back; if that fails the result is {Id, warning}: the update WAS applied, do not repeat it.
     """
     client = client_of(ctx)
@@ -1349,6 +1567,17 @@ async def update_ticket(
     updated_text, updated_at = _instant("updated_on", updated_on)
     _not_in_future("closed_on", closed_text, closed_at)
     _not_in_future("updated_on", updated_text, updated_at)
+    if send_email is not None:
+        if status_id is None:
+            raise ValueError(
+                "send_email: Gorelo reads it only when status_id changes the status, and it is no update on its own; "
+                "give status_id as well or omit send_email"
+            )
+        if send_email and closed_text is not None:
+            raise ValueError(
+                "send_email: true has no effect with closed_on, because a close that carries closed_on is history and "
+                "emails nobody; omit send_email, or send send_email=false, or drop closed_on"
+            )
     clear: list[str] | None = None
     if clear_fields is not None:
         non_empty("clear_fields", clear_fields)
@@ -1371,6 +1600,7 @@ async def update_ticket(
     values: dict[str, Any] = {
         "title": _title("title", title),
         "status_id": _optional(positive_id, "status_id", status_id),
+        "send_email": send_email,
         "priority_id": _optional(_priority_id, "priority_id", priority_id),
         "source_id": _optional(_source_id, "source_id", source_id),
         "type_id": _optional(positive_id, "type_id", type_id),
@@ -1395,11 +1625,11 @@ async def update_ticket(
         "billable_status_id": _optional(_billable_status_id, "billable_status_id", billable_status_id),
     }
     body = build_body(values, UPDATE_FIELDS, clear=clear, clear_values={param: [] for param in CLEARABLE_FIELDS})
-    if not set(body) - set(STAMP_FIELDS):
+    if not set(body) - set(NOT_AN_UPDATE):
         raise ValueError(
             "update_ticket: nothing to change. Give at least one field to change besides ticket_id (Gorelo rejects "
             "an empty PATCH; updated_on and updated_by_name only stamp the other changes of the same call): "
-            f"{', '.join(param for param in UPDATE_FIELDS if param not in ('updated_on', 'updated_by_name'))} "
+            f"{', '.join(param for param in UPDATE_FIELDS if param not in ('updated_on', 'updated_by_name', 'send_email'))} "
             "or clear_fields"
         )
     # Every local check has passed and the body is built: only now may a number or display number cost lookup requests.
@@ -1467,7 +1697,7 @@ async def list_sla_policies(ctx: Context) -> dict:
 
     Use it to turn a ticket's Sla.PolicyId (from get_ticket or list_tickets) into a policy name and its targets. Order is
     the position in the automatic matching, lower first. Each target has PriorityId (the ticket priority scale: 0 None,
-    1 Urgent, 2 High, 3 Normal, 4 Low), TargetBusinessMinutes (null: no target, that priority gets no SLA tracking) and
-    Is24x7. Policies are managed in the Gorelo app; this server cannot change them.
+    1 Urgent, 2 High, 3 Normal, 4 Low), TargetBusinessMinutes (null: no target, that priority gets no SLA tracking),
+    ResolutionTargetBusinessMinutes (null: no resolution SLA) and Is24x7. Policies are managed in the Gorelo app; this server cannot change them.
     Side effects: None (read-only)."""
     return list_result(await client_of(ctx).get_list(OP_SLA_POLICIES, tool="list_sla_policies"))

@@ -52,7 +52,10 @@ def _quiet_fastmcp_tracebacks():
 # tools carry the line schema, about 1350 bytes each, and the gated one is not even in the default list); the limit is
 # that plus 10 percent, rounded up to the next 100 (1.5.0: 23 tools after update_invoice, approve_invoice, list_payments and
 # get_payment, measured 38327 bytes, so 42200). the budget covers the texts that say a void happens in Gorelo only.
-INVOICES_MODULE_BUDGET_BYTES = 42200
+# 1.7.5 (display_number on three tools, delete_invoice by invoice_id, the display_number sentences of the five invoice tools):
+# measured 41185 bytes; the limit is that plus about 1 percent, rounded up to the next 100. After the second fix round of
+# 1.7.5 (the create_invoice description grew from 876 to 900 characters) it measures 41208 bytes: below the limit, so it stays.
+INVOICES_MODULE_BUDGET_BYTES = 41600
 
 INVOICES = "/v1/invoices"
 INVOICE_ID = uid(5)
@@ -179,7 +182,7 @@ EXPECTED_TOOLS = {
     "create_invoice": ("write", ["POST /v1/invoices", "GET /v1/invoices/{invoiceId}", "GET /v1/taxes"]),
     "create_approved_invoice": ("destructive", ["POST /v1/invoices", "GET /v1/invoices/{invoiceId}", "GET /v1/taxes"]),
     "export_invoice_pdf": ("write", ["GET /v1/invoices/{invoiceId}/pdf"]),
-    "delete_invoice": ("destructive", ["GET /v1/invoices", "DELETE /v1/invoices/{invoiceId}"]),
+    "delete_invoice": ("destructive", ["GET /v1/invoices", "GET /v1/invoices/{invoiceId}", "DELETE /v1/invoices/{invoiceId}"]),
     "update_invoice": ("write", ["GET /v1/invoices/{invoiceId}", "PATCH /v1/invoices/{invoiceId}", "GET /v1/taxes"]),
     "approve_invoice": ("destructive", ["GET /v1/invoices/{invoiceId}", "PATCH /v1/invoices/{invoiceId}"]),
     "list_payments": ("read", ["GET /v1/payments"]),
@@ -925,8 +928,8 @@ def lookup(mock, rows, number=1042, **page):
 # to the accounting system; the spec says a void is sent there too, one void reached Xero (2026-10-31) and one did not within
 # minutes (2026-10-04), so its refusal says to check the accounting system and a Draft's does not: a Draft was never pushed.
 DRAFT_DELETE_EFFECT = (
-    "A Draft invoice is deleted (no longer listed); an Approved invoice is voided (status Void, still listed). "
-    "Nothing has been sent to Gorelo."
+    "A Draft invoice is deleted (no longer listed; a custom display_number stays taken); an Approved invoice "
+    "is voided (status Void, still listed). Nothing has been sent to Gorelo."
 )
 APPROVED_DELETE_EFFECT = (
     "An Approved invoice is voided (status Void, still listed). Gorelo's spec says the void is sent to the "
@@ -962,6 +965,10 @@ async def test_the_refusal_for_an_approved_invoice_says_to_check_the_accounting_
     assert "should check the accounting system" in approved and "stays open" not in approved and "ONLY" not in approved
     assert "one reached Xero on 2026-10-31" in approved
     assert "ONLY" not in draft and "accounting system" not in draft  # a Draft was never pushed
+    # published text of DisplayNumber: no other invoice may have a number that a Draft held, Void and Deleted included, so the
+    # user hears BEFORE confirming that deleting a Draft with a custom display_number does not free the number (without the words
+    # "for good": no text of delete_invoice may say that a delete is permanent, see the scan below)
+    assert "a custom display_number stays taken)" in draft and "display_number" not in approved and "for good" not in draft
     assert mock_gorelo.requests == []  # both are refusals: nothing was sent
 
 
@@ -1230,8 +1237,12 @@ async def test_no_matching_invoice_refuses(server, mock_gorelo):
     text = await call_tool_error(server, "delete_invoice", {"invoice_number": 1042, "expected_status": "Draft", "confirm": True})
     assert text == (
         "invoice_number: no invoice has the number 1042 (deleted invoices are not listed); nothing was deleted "
-        "or voided. Check it with list_invoices(number=1042)."
+        "or voided. Check it with list_invoices(number=1042). An invoice with a custom display_number has no Number: "
+        "find it with list_invoices(query=...) and delete it with invoice_id."
     )
+    # the invoice that was not found may be one with a custom display_number (it has no Number, published text), which
+    # list_invoices(number=) never finds: the text says where to look and which parameter deletes it
+    assert "list_invoices(query=...)" in text and "delete it with invoice_id" in text
     assert mock_gorelo.calls("DELETE") == []
 
 
@@ -1354,7 +1365,7 @@ async def test_a_missing_or_unknown_value_is_refused_with_the_param_name(server,
 async def test_calling_delete_invoice_directly_without_a_valid_status_or_number_is_refused(client_factory, mock_gorelo):
     with pytest.raises(ToolError, match="expected_status: must be 'Draft' or 'Approved'"):
         await call_directly(client_factory, invoices.delete_invoice, invoice_number=1042, expected_status="Paid", confirm=True)
-    for bad in (None, True, "1042", 0, 2**63):  # a direct call skips the schema: the helper still refuses
+    for bad in (True, "1042", 0, 2**63):  # a direct call skips the schema: the helper still refuses
         with pytest.raises(ToolError, match="invoice_number: expected a positive whole number such as 123, got "):
             await call_directly(client_factory, invoices.delete_invoice, invoice_number=bad, expected_status="Draft", confirm=True)
     with pytest.raises(ToolError) as info:  # what was given is described, never quoted
@@ -1520,8 +1531,8 @@ LINE_PARAMS = [
     "item_id", "quantity", "description", "unit_price", "unit_cost", "discount_percent", "tax_id", "no_tax", "coa_code",
     "billable_status_id",
 ]
-CREATE_PARAMS = ["client_id", "line_items", "invoice_date", "due_date", "reference"]
-APPROVED_PARAMS = [*CREATE_PARAMS, "recipient_emails", "confirm"]
+CREATE_PARAMS = ["client_id", "line_items", "invoice_date", "due_date", "reference", "display_number"]
+APPROVED_PARAMS = [*CREATE_PARAMS[:-1], "recipient_emails", "display_number", "confirm"]
 
 
 def test_both_create_tools_share_one_request_and_the_field_maps_differ_only_by_the_recipients(spec_index):
@@ -1529,7 +1540,7 @@ def test_both_create_tools_share_one_request_and_the_field_maps_differ_only_by_t
     approved = next(s for s in REGISTRY.specs if s.name == "create_approved_invoice")
     assert draft.field_map == invoices.CREATE_FIELDS == {
         "client_id": "ClientId", "line_items": "LineItems", "invoice_date": "InvoiceDate", "due_date": "DueDate",
-        "reference": "Reference",
+        "reference": "Reference", "display_number": "DisplayNumber",
     }
     assert approved.field_map == invoices.APPROVED_FIELDS == {**draft.field_map, "recipient_emails": "RecipientEmails"}
     assert "StatusId" not in set(draft.field_map.values()) | set(approved.field_map.values())  # not a parameter
@@ -1610,17 +1621,37 @@ def test_the_create_invoice_docstring_states_the_facts_the_model_must_know():
     doc = flat(inspect.getdoc(invoices.create_invoice))
     assert doc.startswith("Create a DRAFT invoice for a client from catalog items and return it with its lines and totals.")
     assert "A Draft is not pushed to accounting or sent to anyone" in doc
-    assert "nothing here makes it Approved" in doc and "create_approved_invoice, when enabled" in doc
-    assert "client_id -> list_clients, item_id -> list_items, tax_id -> list_taxes" in doc
+    # the pointer to the approving tool was shortened in the second fix round of 1.7.5 to make room for the update_invoice advice
+    assert "(approve: create_approved_invoice, when enabled)" in doc
+    # the ids line ("client_id -> list_clients, ...") left the description in the 1.7.5 fix round: the parameter texts carry
+    # the source of each id (see the parameter test below) and the 900 character cap leaves no room for both
+    assert "client_id -> list_clients" not in doc
+    # the 900 character cap leaves no room for the no_tax advice here any more (1.7.5, display_number): the no_tax parameter
+    # text carries it and the read-back of a no_tax line that still shows tax adds a warning
     assert (
         "Unset price, cost and COA code use the item's; unset tax is Gorelo's default (item's, else tenant's; client's first "
-        "with advanced tax). For no tax use no_tax or tax_id; a no_tax line that still shows tax gets a warning."
+        "with advanced tax)."
     ) in doc
+    # the display_number facts as plain sentences (published text of the current spec, contract 732a9fee8c84; DisplayNumber
+    # itself arrived with contract 359395fc669e; not measured)
+    assert (
+        "display_number: omitted, the next automatic number is used; blank, outer spaces or over 100 characters are refused "
+        "before any request."
+    ) in doc
+    assert "An invoice with one has no Number: find it with list_invoices(query=), not number=." in doc
+    # a Draft is fixed with update_invoice, said BEFORE the way to delete one, and a deleted custom number stays taken (published text
+    # of DisplayNumber: no other invoice may have it, Void and Deleted included); the condition follows the name of the delete tool
+    assert (
+        "Fix a Draft with update_invoice; deleting one (delete_invoice, when deletes are enabled, by invoice_id) leaves a custom "
+        "display_number taken for good."
+    ) in doc
+    assert doc.index("update_invoice") < doc.index("delete_invoice")
+    assert "To remove a mistaken Draft" not in doc  # the old sentence, replaced in the second fix round of 1.7.5
     assert "the item's tax" not in doc  # since the 2026-10-29 spec the tax of a line left without tax_id is not simply the item's
     assert "fall back to the item's own values" not in doc
-    assert "creates a real invoice that gets a number" in doc
-    assert "to remove a mistaken Draft use delete_invoice, when deletes are enabled" in doc
-    assert "If the result is {Id, warning} the draft exists: do not create it again (read it with get_invoice)" in doc
+    assert "gets a number" not in doc  # an invoice with a display_number has no Number: the old "creates a real invoice that gets a number"
+    assert "; creates a real invoice" not in doc and "number; to remove" not in doc  # the garbled run-on sentence of the merge
+    assert "If the result is {Id, warning} the draft exists: do not create it again (get_invoice)" in doc
     assert 'After a "did not confirm" error check list_invoices for the client (newest first) before creating it again' in doc
     assert "recipient" not in doc.lower() and "email" not in doc.lower()  # nobody is emailed by a draft
     assert 40 < len(inspect.getdoc(invoices.create_invoice)) <= 900
@@ -1629,7 +1660,8 @@ def test_the_create_invoice_docstring_states_the_facts_the_model_must_know():
 def test_the_create_approved_invoice_docstring_states_the_facts_the_model_must_know():
     doc = flat(inspect.getdoc(invoices.create_approved_invoice))
     assert doc.startswith("Create an APPROVED invoice for a client and return it.")
-    assert "Arguments work as in create_invoice (no_tax too; a no_tax line that still shows tax gets a loud warning)." in doc
+    assert "Arguments work as in create_invoice." in doc  # no_tax and display_number included; the cap leaves no room to list them
+    assert "a display_number already held there still saves, and the sync reports the clash" in doc  # published text, not measured
     assert "no_tax is refused" not in doc and "not accepted" not in doc
     assert "Side effects: approving on create pushes the invoice to the connected accounting system at once" in doc
     # the old "cannot be undone except by voiding it" is gone; the spec says a void is sent to the accounting system too,
@@ -3501,9 +3533,9 @@ async def test_the_read_back_of_update_invoice_must_show_the_exempt_rate_on_a_no
 async def test_the_texts_name_the_new_rule():
     assert "Tax Exempt rate" in invoices.NO_TAX_TEXT
     approved = flat(inspect.getdoc(invoices.create_approved_invoice))
-    assert "no_tax too" in approved and "loud warning" in approved
-    assert "For no tax use no_tax or tax_id" in flat(inspect.getdoc(invoices.create_invoice))
-    assert "a no_tax line that still shows tax gets a warning" in flat(inspect.getdoc(invoices.create_invoice))
+    assert "Arguments work as in create_invoice" in approved  # no_tax too: the loud warning is in the result, see below
+    assert invoices._no_tax_warning(["line_items[0]"], 7, approved=True).startswith("WARNING:")
+    assert "not both" in invoices.NO_TAX_TEXT or "Not with tax_id" in invoices.NO_TAX_TEXT
 
 
 # ---- the lookup of the Tax Exempt rate: ONE rate, refused locally otherwise, before any write --------------------------
@@ -3815,3 +3847,439 @@ async def test_removing_down_to_the_limit_is_still_sent_when_the_caller_names_th
 def test_approve_invoice_and_list_payments_say_what_to_resolve_first():
     assert "Resolve ids first: invoice_id -> list_invoices." in flat(inspect.getdoc(invoices.approve_invoice))
     assert "Resolve ids first: client_ids -> list_clients, invoice_ids -> list_invoices." in flat(inspect.getdoc(invoices.list_payments))
+
+
+# --------------------------------------------------------------------------
+# 1.7.5 (built against contract 732a9fee8c84): display_number (DisplayNumber arrived on the invoice bodies with contract
+# 359395fc669e, first seen 2026-12-12) and delete_invoice by invoice_id. Every DisplayNumber rule here is published text of the
+# current spec; none was measured 2026-12-15 (the index and the field maps are what the offline tests can pin)
+# --------------------------------------------------------------------------
+
+CUSTOM = "INV-2026-AC-017"
+MARK = "WARNING"
+
+
+@pytest.mark.parametrize("tool", BOTH)
+async def test_display_number_goes_out_as_display_number_and_only_when_given(server, mock_gorelo, tool):
+    route_create(mock_gorelo, invoice_detail(Number=None, DisplayNumber=CUSTOM))
+    result = await call_tool(server, tool, args_for(tool, display_number=CUSTOM))
+    assert "warning" not in result and result["DisplayNumber"] == CUSTOM
+    status = 1 if tool == "create_invoice" else 5
+    assert mock_gorelo.calls("POST")[0].json == {
+        "ClientId": CLIENT, "StatusId": status, "LineItems": [{"ItemId": ITEM_A, "Quantity": 2}], "DisplayNumber": CUSTOM,
+    }
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("POST", INVOICES), ("GET", NEW_PATH)]
+
+
+@pytest.mark.parametrize("tool", BOTH)
+async def test_without_display_number_the_body_has_no_display_number_and_a_different_read_back_is_not_checked(
+    server, mock_gorelo, tool
+):
+    route_create(mock_gorelo, invoice_detail(DisplayNumber="INV-7"))
+    result = await call_tool(server, tool, args_for(tool))
+    assert "DisplayNumber" not in mock_gorelo.calls("POST")[0].json and "warning" not in result
+
+
+async def test_both_create_tools_accept_the_same_display_number_in_the_one_shared_request():
+    one = invoices._invoice_request(
+        client_id=CLIENT, line_items=GOOD["line_items"], invoice_date=None, due_date=None, reference=None,
+        display_number=CUSTOM,
+    )
+    assert one["DisplayNumber"] == CUSTOM and "StatusId" not in one
+    assert "DisplayNumber" not in invoices._invoice_request(
+        client_id=CLIENT, line_items=GOOD["line_items"], invoice_date=None, due_date=None, reference=None
+    )
+
+
+async def test_a_display_number_of_exactly_100_characters_is_sent_as_it_is(server, mock_gorelo):
+    number = "N" * 100
+    route_create(mock_gorelo, invoice_detail(DisplayNumber=number))
+    result = await call_tool(server, "create_invoice", {**GOOD, "display_number": number})
+    assert mock_gorelo.calls("POST")[0].json["DisplayNumber"] == number and "warning" not in result
+
+
+DISPLAY_NUMBER_REFUSALS = [
+    pytest.param("", "display_number: must not be blank; omit it to take the next automatic invoice number", id="empty"),
+    pytest.param("   ", "display_number: must not be blank; omit it", id="spaces"),
+    pytest.param("\t\n", "display_number: must not be blank; omit it", id="whitespace"),
+    pytest.param(" INV-1", "display_number: must not start or end with spaces (Gorelo trims them)", id="leading-space"),
+    pytest.param("INV-1 ", "display_number: must not start or end with spaces (Gorelo trims them)", id="trailing-space"),
+    pytest.param("INV-1\n", "display_number: must not start or end with spaces (Gorelo trims them)", id="trailing-newline"),
+    pytest.param("N" * 101, "display_number: at most 100 characters (21 while QuickBooks is connected), got 101", id="101-chars"),
+    pytest.param(12, "display_number: must be text, got a number", id="number"),
+    pytest.param(True, "display_number: must be text, got", id="bool"),
+]
+
+
+@pytest.mark.parametrize("bad, fragment", DISPLAY_NUMBER_REFUSALS)
+@pytest.mark.parametrize("tool", BOTH)
+async def test_a_bad_display_number_is_refused_locally_with_zero_http_calls(client_factory, mock_gorelo, tool, bad, fragment):
+    kwargs = {**GOOD, "display_number": bad, **({"confirm": True} if tool == "create_approved_invoice" else {})}
+    with pytest.raises(ToolError) as info:
+        await call_create_directly(client_factory, tool, **kwargs)
+    assert fragment in str(info.value)
+    assert mock_gorelo.requests == []
+
+
+async def test_a_blank_display_number_is_refused_through_the_server_too_before_the_confirm_rule(server, mock_gorelo):
+    text = await call_tool_error(server, "create_approved_invoice", {**GOOD, "display_number": " "})
+    assert text.startswith("display_number: must not be blank")
+    assert mock_gorelo.requests == []
+
+
+@pytest.mark.parametrize("tool", BOTH)
+async def test_a_read_back_with_another_display_number_warns_and_the_invoice_is_still_reported_as_created(
+    server, mock_gorelo, tool
+):
+    detail = invoice_detail(DisplayNumber="INV-1043")
+    route_create(mock_gorelo, detail)
+    result = await call_tool(server, tool, args_for(tool, display_number=CUSTOM))
+    assert {k: v for k, v in result.items() if k != "warning"} == detail  # the full invoice, nothing hidden
+    warning = result["warning"]
+    assert "display_number was sent but the invoice reads a different DisplayNumber" in warning
+    assert "The invoice WAS created: do not create it again" in warning
+    assert CUSTOM not in warning and "INV-1043" not in warning  # numbers are in the result, never quoted
+    assert ("APPROVED and already pushed" in warning) == (tool == "create_approved_invoice")
+    assert len(mock_gorelo.calls("POST")) == 1
+
+
+async def test_a_read_back_without_a_display_number_warns_and_says_none(server, mock_gorelo):
+    route_create(mock_gorelo, invoice_detail(DisplayNumber=None))
+    result = await call_tool(server, "create_invoice", {**GOOD, "display_number": CUSTOM})
+    assert "(none)" in result["warning"]
+
+
+async def test_the_display_number_warning_and_the_no_tax_warning_share_one_result(server, mock_gorelo):
+    taxed = line_row(TaxAmount=13.5)
+    route_create(mock_gorelo, invoice_detail(DisplayNumber="INV-1", LineItems=[taxed]))
+    route_taxes(mock_gorelo)
+    args = {**GOOD, "line_items": [line(no_tax=True)], "display_number": CUSTOM}
+    result = await call_tool(server, "create_invoice", args)
+    assert "no_tax was asked for" in result["warning"]
+    assert "display_number was sent but the invoice reads a different DisplayNumber" in result["warning"]
+
+
+async def test_a_failed_read_back_keeps_its_own_warning_and_adds_no_display_number_claim(server, mock_gorelo):
+    mock_gorelo.on("POST", INVOICES, envelope({"Id": NEW_ID}))
+    mock_gorelo.on("GET", NEW_PATH, error_envelope(500, [("070500", "boom")]))
+    result = await call_tool(server, "create_invoice", {**GOOD, "display_number": CUSTOM})
+    assert set(result) == {"Id", "warning"} and "display_number was sent" not in result["warning"]
+    assert "Do not repeat the write" in result["warning"]
+
+
+@pytest.mark.parametrize("tool", BOTH)
+async def test_a_gorelo_400_on_display_number_names_the_snake_case_param(server, mock_gorelo, tool):
+    mock_gorelo.on("POST", INVOICES, error_envelope(400, [("070101", "That number is in use.", "DisplayNumber")]))
+    text = await call_tool_error(server, tool, args_for(tool, display_number=CUSTOM))
+    assert text == trace("Gorelo rejected " + tool + " (HTTP 400, code 070101): display_number: That number is in use.")
+
+
+def test_the_display_number_texts_say_what_the_published_text_says():
+    params = {s.name: Tool.from_function(s.fn).parameters["properties"] for s in module_specs()}
+    for tool in ("create_invoice", "create_approved_invoice", "update_invoice"):
+        text = params[tool]["display_number"]["description"]
+        assert "ax 100 characters (21 with QuickBooks)" in text and "never used by another invoice (removed ones too)" in text
+    assert "Omit: next number" in params["create_invoice"]["display_number"]["description"]
+    assert "only on a Draft" in params["update_invoice"]["display_number"]["description"]
+    assert "Not clearable" in params["update_invoice"]["display_number"]["description"]
+    approved = " ".join(inspect.getdoc(invoices.create_approved_invoice).split())
+    assert "a display_number already held there still saves, and the sync reports the clash" in approved
+    update = " ".join(inspect.getdoc(invoices.update_invoice).split())
+    assert (
+        "display_number: only a Draft changes its number, which cannot be cleared; blank, outer spaces or over 100 characters "
+        "are refused before any request. The invoice then has no Number: find it by query, not number=."
+    ) in update
+    listing = params["list_invoices"]
+    assert "not DisplayNumber" in listing["number"]["description"] and "use query" in listing["number"]["description"]
+    assert (
+        "number= matches only the bare sequential Number; a custom display_number is found with query."
+    ) in " ".join(inspect.getdoc(invoices.list_invoices).split())
+    delete = " ".join(inspect.getdoc(invoices.delete_invoice).split())
+    assert "Give invoice_number or invoice_id, exactly one (an invoice with a custom display_number has no Number)." in delete
+
+
+# ---- update_invoice: display_number ---------------------------------------------------------------------------------------
+
+
+async def test_update_invoice_renames_a_draft_and_checks_the_read_back(server, mock_gorelo):
+    after = open_invoice(Number=None, DisplayNumber=CUSTOM)
+    route_update(mock_gorelo, after=after)
+    result = await call_tool(server, "update_invoice", {"invoice_id": INVOICE_ID, "display_number": CUSTOM})
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", PATCH_PATH), ("PATCH", PATCH_PATH), ("GET", PATCH_PATH)]
+    assert sent_patch(mock_gorelo) == {"DisplayNumber": CUSTOM}
+    assert result == after
+
+
+async def test_update_invoice_display_number_goes_with_other_header_fields(server, mock_gorelo):
+    route_update(mock_gorelo, after=open_invoice(DisplayNumber=CUSTOM, Reference="PO-1"))
+    await call_tool(server, "update_invoice", {"invoice_id": INVOICE_ID, "display_number": CUSTOM, "reference": "PO-1"})
+    assert sent_patch(mock_gorelo) == {"DisplayNumber": CUSTOM, "Reference": "PO-1"}
+
+
+async def test_update_invoice_refuses_display_number_on_a_submitted_invoice_naming_the_status_it_read(server, mock_gorelo):
+    mock_gorelo.on("GET", PATCH_PATH, envelope(open_invoice(status=(2, "Submitted"))))
+    text = await call_tool_error(server, "update_invoice", {"invoice_id": INVOICE_ID, "display_number": CUSTOM})
+    assert text.startswith("display_number: invoice INV-1042 has status Submitted (id 2); Gorelo changes the invoice number only while the invoice is a Draft.")
+    assert "Omit display_number to change the other fields. Nothing was changed." in text
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", PATCH_PATH)]  # one read, no PATCH
+
+
+async def test_update_invoice_still_changes_other_fields_of_a_submitted_invoice_without_display_number(server, mock_gorelo):
+    route_update(mock_gorelo, before=open_invoice(status=(2, "Submitted")), after=open_invoice(status=(2, "Submitted"), Reference="r"))
+    await call_tool(server, "update_invoice", {"invoice_id": INVOICE_ID, "reference": "r"})
+    assert sent_patch(mock_gorelo) == {"Reference": "r"}
+
+
+async def test_update_invoice_display_number_not_equal_to_the_read_back_is_a_write_unconfirmed_error(server, mock_gorelo):
+    route_update(mock_gorelo, after=open_invoice(DisplayNumber="INV-1042"), patch=open_invoice(DisplayNumber="INV-1042"))
+    text = await call_tool_error(server, "update_invoice", {"invoice_id": INVOICE_ID, "display_number": CUSTOM})
+    assert "the invoice does not show the change (DisplayNumber is not the text that was sent (text not shown))" in text
+    assert "the write may have been applied" in text and CUSTOM not in text
+    assert len(mock_gorelo.calls("PATCH")) == 1
+
+
+@pytest.mark.parametrize("bad, fragment", DISPLAY_NUMBER_REFUSALS)
+async def test_update_invoice_refuses_a_bad_display_number_before_any_read(client_factory, mock_gorelo, bad, fragment):
+    with pytest.raises(ToolError) as info:
+        await call_directly(client_factory, invoices.update_invoice, invoice_id=INVOICE_ID, display_number=bad)
+    assert fragment in str(info.value)
+    assert mock_gorelo.requests == []
+
+
+async def test_display_number_cannot_be_cleared_and_is_not_a_clearable_field(server, mock_gorelo):
+    assert "display_number" not in invoices.UPDATE_CLEARABLE
+    text = await call_tool_error(server, "update_invoice", {"invoice_id": INVOICE_ID, "clear_fields": ["display_number"]})
+    assert "clear_fields" in text
+    assert mock_gorelo.requests == []
+
+
+@pytest.mark.parametrize("status", [400, 409])
+async def test_update_invoice_a_gorelo_400_or_409_on_display_number_is_mapped_to_the_param(server, mock_gorelo, status):
+    # the published text does not say which status or code a number that is taken gets, so both are tried: the error text maps
+    # Gorelo's PropertyName to the parameter whatever the status (the code and the message here are invented test data)
+    route_update(mock_gorelo, patch=error_envelope(status, [("070101", "That number is in use.", "DisplayNumber")]))
+    text = await call_tool_error(server, "update_invoice", {"invoice_id": INVOICE_ID, "display_number": CUSTOM})
+    assert text == trace(f"Gorelo rejected update_invoice (HTTP {status}, code 070101): display_number: That number is in use.")
+    assert len(mock_gorelo.calls("PATCH")) == 1  # a refusal is final: the write is not repeated
+
+
+async def test_update_invoice_nothing_to_change_names_display_number(server, mock_gorelo):
+    text = await call_tool_error(server, "update_invoice", {"invoice_id": INVOICE_ID})
+    assert "display_number" in text and mock_gorelo.requests == []
+
+
+def test_display_number_is_in_the_update_field_map():
+    assert invoices.UPDATE_FIELDS["display_number"] == "DisplayNumber"
+    assert invoices.CREATE_FIELDS["display_number"] == "DisplayNumber" == invoices.APPROVED_FIELDS["display_number"]
+
+
+def test_the_index_carries_display_number_on_both_invoice_bodies_and_the_tools_send_it_there(spec_index):
+    # contract 359395fc669e (first seen 2026-12-12) added DisplayNumber (string, nullable) to POST /v1/invoices and to
+    # PATCH /v1/invoices/{invoiceId}
+    display = {"nullable": True, "type": "string"}
+    for key, schema in (("POST /v1/invoices", "CreateInvoiceCommand"), ("PATCH /v1/invoices/{invoiceId}", "UpdateInvoiceCommand")):
+        op = spec_index.op(key)
+        assert op.body["schema"] == schema and op.body["fields"]["DisplayNumber"] == display, key
+        assert spec_index.schema(schema)["fields"]["DisplayNumber"] == display, key
+    assert invoices.CREATE_FIELDS["display_number"] in spec_index.op("POST /v1/invoices").body["fields"]
+    assert invoices.UPDATE_FIELDS["display_number"] in spec_index.op("PATCH /v1/invoices/{invoiceId}").body["fields"]
+
+
+async def test_the_create_tools_name_where_each_id_comes_from_in_their_parameter_texts(server):
+    # the ids line of the create_invoice description made room for the display_number facts: the parameters carry the sources
+    tools = await list_tools(server)
+    for name in ("create_invoice", "create_approved_invoice"):
+        schema = tool_def(name, tools).inputSchema
+        line = schema["properties"]["line_items"]["items"]["properties"]
+        assert "list_clients" in schema["properties"]["client_id"]["description"], name
+        assert "list_items" in line["item_id"]["description"] and "list_taxes" in line["tax_id"]["description"], name
+
+
+def test_the_docstrings_of_the_five_display_number_tools_say_the_facts_that_apply_in_at_most_900_characters():
+    for name in ("list_invoices", "create_invoice", "create_approved_invoice", "update_invoice", "delete_invoice"):
+        doc = inspect.getdoc(getattr(invoices, name))
+        assert len(doc) <= 900, f"{name}: {len(doc)} characters"
+        assert "display_number" in doc, name
+    create = " ".join(inspect.getdoc(invoices.create_invoice).split())
+    update = " ".join(inspect.getdoc(invoices.update_invoice).split())
+    for text in (create, update):  # the three refusals that happen before any request
+        assert "blank, outer spaces or over 100 characters are refused before any request" in text
+    assert "omitted, the next automatic number is used" in create
+    assert "only a Draft changes its number" in update and "cannot be cleared" in update
+    for text in (create, update):  # a custom number is found with query; number= matches only the bare sequential Number
+        assert "query" in text and "number=" in text
+
+
+# ---- delete_invoice by invoice_id -----------------------------------------------------------------------------------------
+
+
+def route_delete_read(mock, row=None):
+    """GET /v1/invoices/{id} answers the invoice (Number null, a custom DisplayNumber, as such an invoice reads)."""
+    mock.on("GET", DELETE_PATH, envelope(row if row is not None else invoice_detail(None, (1, "Draft"), INVOICE_ID, DisplayNumber=CUSTOM)))
+
+
+async def test_a_draft_is_deleted_by_invoice_id_after_the_read_and_the_status_check(server, mock_gorelo):
+    route_delete_read(mock_gorelo)
+    mock_gorelo.on("DELETE", DELETE_PATH, envelope({"Id": INVOICE_ID, "StatusId": 6}))
+    result = await call_tool(
+        server, "delete_invoice", {"invoice_id": INVOICE_ID.upper(), "expected_status": "Draft", "confirm": True}
+    )
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", DELETE_PATH), ("DELETE", DELETE_PATH)]
+    assert mock_gorelo.requests[0].query == {} and mock_gorelo.requests[1].json is None
+    assert result == {
+        "Id": INVOICE_ID,
+        "StatusId": 6,
+        "invoice_id": INVOICE_ID,
+        "previous_status": "Draft",
+        "outcome": "deleted (StatusId 6 Deleted, no longer listed)",
+    }
+    assert "invoice_number" not in result
+
+
+async def test_an_approved_invoice_is_voided_by_invoice_id(server, mock_gorelo):
+    route_delete_read(mock_gorelo, invoice_detail(None, (5, "Approved"), INVOICE_ID, DisplayNumber=CUSTOM))
+    mock_gorelo.on("DELETE", DELETE_PATH, envelope({"Id": INVOICE_ID, "StatusId": 4}))
+    result = await call_tool(
+        server, "delete_invoice", {"invoice_id": INVOICE_ID, "expected_status": "Approved", "confirm": True}
+    )
+    assert result["previous_status"] == "Approved" and result["outcome"] == "voided (status Void, still listed)"
+    assert result["invoice_id"] == INVOICE_ID and len(mock_gorelo.calls("DELETE")) == 1
+
+
+async def test_the_outcome_by_invoice_id_is_read_from_the_answer_and_not_from_expected_status(server, mock_gorelo):
+    route_delete_read(mock_gorelo)  # read as a Draft, expected Draft ...
+    mock_gorelo.on("DELETE", DELETE_PATH, envelope({"Id": INVOICE_ID, "StatusId": 4}))  # ... but Gorelo voided it
+    result = await call_tool(server, "delete_invoice", {"invoice_id": INVOICE_ID, "expected_status": "Draft", "confirm": True})
+    assert result["previous_status"] == "Approved" and result["outcome"].startswith("voided")
+    assert "the invoice changed after it was looked up" in result["note"]
+
+
+@pytest.mark.parametrize("answer", [{"Id": INVOICE_ID}, {"Id": INVOICE_ID, "StatusId": 1}, {"Id": INVOICE_ID, "StatusId": "6"}])
+async def test_an_answer_without_status_6_or_4_by_invoice_id_is_unconfirmed_and_points_to_get_invoice(server, mock_gorelo, answer):
+    route_delete_read(mock_gorelo)
+    mock_gorelo.on("DELETE", DELETE_PATH, envelope(answer))
+    text = await call_tool_error(server, "delete_invoice", {"invoice_id": INVOICE_ID, "expected_status": "Draft", "confirm": True})
+    assert "the delete may have been applied" in text and f"get_invoice(invoice_id={INVOICE_ID})" in text
+    assert "list_invoices(number=" not in text
+
+
+async def test_both_invoice_number_and_invoice_id_is_refused_with_zero_http_calls_even_without_confirm(server, mock_gorelo):
+    for confirm in (True, False):
+        text = await call_tool_error(
+            server, "delete_invoice",
+            {"invoice_number": 1042, "invoice_id": INVOICE_ID, "expected_status": "Draft", "confirm": confirm},
+        )
+        assert text.startswith("invoice_number: give invoice_number or invoice_id, not both")
+    assert mock_gorelo.requests == []
+
+
+async def test_neither_invoice_number_nor_invoice_id_is_refused_with_zero_http_calls(server, mock_gorelo):
+    text = await call_tool_error(server, "delete_invoice", {"expected_status": "Draft", "confirm": True})
+    assert text.startswith("invoice_number: give invoice_number (the bare Number") and "invoice_id" in text
+    assert "custom display_number has no Number" in text
+    text = await call_tool_error(server, "delete_invoice", {"expected_status": "Draft"})
+    assert text.startswith("invoice_number: give invoice_number")
+    assert mock_gorelo.requests == []
+
+
+async def test_neither_given_when_called_directly_is_refused_too(client_factory, mock_gorelo):
+    with pytest.raises(ToolError, match="invoice_number: give invoice_number"):
+        await call_directly(client_factory, invoices.delete_invoice, invoice_number=None, invoice_id=None, expected_status="Draft", confirm=True)
+    assert mock_gorelo.requests == []
+
+
+async def test_confirm_is_still_required_first_for_invoice_id_with_zero_http_calls(server, mock_gorelo):
+    for status, effect in (("Draft", DRAFT_DELETE_EFFECT), ("Approved", APPROVED_DELETE_EFFECT)):
+        text = await call_tool_error(server, "delete_invoice", {"invoice_id": INVOICE_ID, "expected_status": status})
+        assert text.startswith(
+            f"confirm: refusing to delete or void invoice {INVOICE_ID} (expected status {status}) without confirm=true."
+        )
+        assert effect in text
+        assert f"Call again with confirm=true if you really want to delete or void invoice {INVOICE_ID}" in text
+    assert mock_gorelo.requests == []
+
+
+@pytest.mark.parametrize("bad", ["nope", "", 5, "1042"])
+async def test_a_bad_invoice_id_is_refused_before_the_confirm_rule_with_zero_http_calls(client_factory, mock_gorelo, bad):
+    with pytest.raises(ToolError, match="invoice_id: expected a GUID"):
+        await call_directly(client_factory, invoices.delete_invoice, invoice_id=bad, expected_status="Draft")
+    assert mock_gorelo.requests == []
+
+
+@pytest.mark.parametrize(
+    "row, expected, actual",
+    [
+        pytest.param(invoice_detail(None, (3, "Paid"), INVOICE_ID), "Draft", "Paid", id="paid"),
+        pytest.param(invoice_detail(None, (2, "Submitted"), INVOICE_ID), "Approved", "Submitted", id="submitted"),
+        pytest.param(invoice_detail(None, (5, "Approved"), INVOICE_ID), "Draft", "Approved", id="approved-expected-draft"),
+        pytest.param(invoice_detail(None, (1, "Draft"), INVOICE_ID), "Approved", "Draft", id="draft-expected-approved"),
+        pytest.param(invoice_detail(None, (4, "Void"), INVOICE_ID), "Approved", "Void", id="void"),
+    ],
+)
+async def test_a_status_other_than_the_expected_one_refuses_by_invoice_id_and_deletes_nothing(server, mock_gorelo, row, expected, actual):
+    route_delete_read(mock_gorelo, row)
+    text = await call_tool_error(server, "delete_invoice", {"invoice_id": INVOICE_ID, "expected_status": expected, "confirm": True})
+    assert text.startswith(f"expected_status: invoice {INVOICE_ID} has status {actual} (id ")
+    assert f", not {expected}; nothing was deleted or voided." in text
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", DELETE_PATH)]  # one read, no DELETE
+
+
+async def test_the_status_is_matched_on_its_id_not_its_name_by_invoice_id(server, mock_gorelo):
+    route_delete_read(mock_gorelo, invoice_detail(None, (3, "Draft"), INVOICE_ID))
+    text = await call_tool_error(server, "delete_invoice", {"invoice_id": INVOICE_ID, "expected_status": "Draft", "confirm": True})
+    assert "has status Draft (id 3), not Draft" in text
+    assert mock_gorelo.calls("DELETE") == []
+
+
+@pytest.mark.parametrize(
+    "data, fragment",
+    [
+        pytest.param("a string", "the read of the invoice is not an object", id="not-an-object"),
+        pytest.param([], "the read of the invoice is not an object", id="a-list"),
+        pytest.param(invoice_detail(None, (1, "Draft"), INVOICE_ID, Status=None), "the invoice row has no readable Status.Id", id="no-status"),
+        pytest.param(invoice_detail(None, (1, "Draft"), INVOICE_ID, Status={"Id": "1", "Name": "Draft"}), "no readable Status.Id", id="status-id-text"),
+        pytest.param(invoice_detail(None, (1, "Draft"), INVOICE_ID, Id=None), "the invoice has no usable Id", id="no-id"),
+        pytest.param(invoice_detail(None, (1, "Draft"), INVOICE_ID, Id="not-a-guid"), "the invoice has no usable Id", id="bad-id"),
+        pytest.param(invoice_detail(None, (1, "Draft"), uid(6)), "asked for one invoice but Gorelo returned a different one", id="another-invoice"),
+    ],
+)
+async def test_an_unusable_read_is_a_shape_error_and_nothing_is_deleted(server, mock_gorelo, data, fragment):
+    route_delete_read(mock_gorelo, data)
+    text = await call_tool_error(server, "delete_invoice", {"invoice_id": INVOICE_ID, "expected_status": "Draft", "confirm": True})
+    assert text.startswith("Gorelo returned an unexpected response for delete_invoice: GET /v1/invoices/{invoiceId}:")
+    assert fragment in text and "refusing to delete or void anything" in text
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", DELETE_PATH)]
+
+
+async def test_a_404_on_the_read_by_invoice_id_names_invoice_id_and_deletes_nothing(server, mock_gorelo):
+    mock_gorelo.on("GET", DELETE_PATH, error_envelope(404, [("070401", "Invoice not found.", "invoiceId")]))
+    text = await call_tool_error(server, "delete_invoice", {"invoice_id": INVOICE_ID, "expected_status": "Draft", "confirm": True})
+    assert "invoice_id" in text and "Invoice not found." in text
+    assert mock_gorelo.calls("DELETE") == []
+
+
+async def test_a_delete_that_times_out_by_invoice_id_is_not_retried(server, mock_gorelo):
+    route_delete_read(mock_gorelo)
+    mock_gorelo.on("DELETE", DELETE_PATH, httpx.ReadTimeout("slow"))
+    text = await call_tool_error(server, "delete_invoice", {"invoice_id": INVOICE_ID, "expected_status": "Draft", "confirm": True})
+    assert text.startswith("Gorelo did not confirm delete_invoice") and len(mock_gorelo.calls("DELETE")) == 1
+
+
+async def test_the_number_path_of_delete_invoice_does_not_read_the_invoice_by_id(server, mock_gorelo):
+    lookup(mock_gorelo, [invoice(1042, (1, "Draft"))])
+    mock_gorelo.on("DELETE", DELETE_PATH, envelope({"Id": INVOICE_ID, "StatusId": 6}))
+    result = await call_tool(server, "delete_invoice", {"invoice_number": 1042, "expected_status": "Draft", "confirm": True})
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", INVOICES), ("DELETE", DELETE_PATH)]
+    assert result["invoice_number"] == 1042 and "invoice_id" not in result
+
+
+async def test_the_delete_invoice_schema_takes_the_number_or_the_id_and_describes_both(server):
+    tool = tool_def("delete_invoice", await list_tools(server))
+    props = tool.inputSchema["properties"]
+    assert set(props) == {"expected_status", "invoice_number", "invoice_id", "confirm"}
+    assert tool.inputSchema["required"] == ["expected_status"]
+    assert "This or invoice_id" in props["invoice_number"]["description"] and "no Number" in props["invoice_number"]["description"]
+    assert "This or invoice_number" not in props["invoice_id"]["description"]
+    assert "Give this or invoice_number" in props["invoice_id"]["description"] and "list_invoices row (GUID)" in props["invoice_id"]["description"]
+    assert "Give invoice_number or invoice_id, exactly one" in " ".join(tool.description.split())
+    assert "(one of them)" not in tool.description

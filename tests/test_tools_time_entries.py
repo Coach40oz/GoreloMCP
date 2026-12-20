@@ -322,9 +322,10 @@ async def test_the_descriptions_carry_what_the_documentation_requires(server_fac
     # a task id comes from a projects tool, which exists only when the projects toolset is on
     assert param("create_time_entry", "task_id") == "Task GUID (list_project_tasks, projects toolset)."
     assert param("list_time_entries", "task_ids") == "Task GUIDs (list_project_tasks, projects toolset)."
-    # the attachments are the name and url upload_attachment returned, nothing else
+    # the attachments are the id upload_attachment returned (name optional), name and url together only as a fallback
     attachments = param("create_time_entry", "attachments")
-    assert "Pass only the name and url from upload_attachment, unchanged." in attachments
+    assert '[{"id": "<id from upload_attachment>"}] (name optional, renames the file)' in attachments
+    assert "Fallback: name and url together." in attachments and "ticket or task" in attachments
     assert "Use only links the user gave you" not in attachments  # the old rule is replaced, not stacked
     update = text["update_time_entry"]
     for fragment in (
@@ -808,6 +809,8 @@ async def test_get_time_entry_refuses_an_answer_that_is_not_a_record(server, moc
 # create_time_entry
 # --------------------------------------------------------------------------
 
+UPLOAD_ID = uid(61)  # the Id of an upload (upload_attachment)
+
 CREATE_BASE = {
     "user_id": 9201,
     "ticket_id": uid(1),
@@ -1017,15 +1020,21 @@ async def test_an_explicit_service_line_is_sent_as_its_id(server, mock_gorelo):
         ({"attachments": []}, "attachments: expected a non-empty list of objects"),
         ({"attachments": [{"name": "a.txt"}]}, "attachments[0].url: required, and must be non-empty text"),
         ({"attachments": [{"url": "https://x.example.test/a"}]}, "attachments[0].name: required, and must be non-empty text"),
-        ({"attachments": [{"name": " ", "url": "https://x.example.test/a"}]}, "attachments[0].name: required"),
+        ({"attachments": [{"name": " ", "url": "https://x.example.test/a"}]}, "attachments[0].name: must not be empty or whitespace only"),
         (
             {"attachments": [{"name": "a", "url": "https://x.example.test/a"}, {"name": "b", "url": ""}]},
-            "attachments[1].url: required",
+            "attachments[1].url: must not be empty or whitespace only",
         ),
         (
             {"attachments": [{"name": "a", "url": "https://x.example.test/a", "size": "5"}]},
-            'attachments[0]: unknown key(s) size; only "name" and "url" are accepted',
+            'attachments[0]: unknown key(s) size; only "id", "name" and "url" are accepted',
         ),
+        ({"attachments": [{}]}, "attachments[0]: needs an id (or name and url together)"),
+        ({"attachments": [{"id": "nope"}]}, "attachments[0].id: expected a GUID"),
+        ({"attachments": [{"id": UPLOAD_ID}, {"id": UPLOAD_ID.upper()}]}, "attachments[1]: repeats attachments[0] (same id)"),
+        ({"attachments": [{"id": UPLOAD_ID, "name": " "}]}, "attachments[0].name: must not be empty or whitespace only"),
+        ({"attachments": [{"id": UPLOAD_ID, "url": ""}]}, "attachments[0].url: must not be empty or whitespace only"),
+        ({"attachments": [{"id": UPLOAD_ID, "name": "n" * 5000}]}, "attachments: the serialised list is"),
         (
             {"attachments": [{"name": "n" * 5000, "url": "https://x.example.test/a"}]},
             "attachments: the serialised list is",
@@ -1051,6 +1060,57 @@ async def test_create_time_entry_refuses_a_parameter_it_does_not_have(server, mo
     text = await call_tool_error(server, "create_time_entry", {**CREATE_BASE, **unknown})
     assert next(iter(unknown)) in text
     assert mock_gorelo.requests == []
+
+
+@pytest.mark.parametrize(
+    "entry, wire",
+    [
+        pytest.param({"id": UPLOAD_ID}, {"Id": UPLOAD_ID}, id="id-only"),
+        pytest.param({"id": UPLOAD_ID.upper(), "name": "renamed.txt"}, {"Id": UPLOAD_ID, "Name": "renamed.txt"}, id="id-and-name"),
+        pytest.param(
+            {"id": UPLOAD_ID, "name": "notes.txt", "url": "https://files.example.test/n?sig=1"},
+            {"Id": UPLOAD_ID, "Name": "notes.txt"},
+            id="full-result-of-upload_attachment",
+        ),
+        pytest.param(
+            {"name": "notes.txt", "url": "https://files.example.test/n?sig=1"},
+            {"Name": "notes.txt", "Url": "https://files.example.test/n?sig=1"},
+            id="legacy-name-and-url",
+        ),
+    ],
+)
+async def test_create_time_entry_sends_each_attachment_form_as_gorelo_takes_it(server, mock_gorelo, entry, wire):
+    on_create(mock_gorelo)
+    await call_tool(server, "create_time_entry", make_args(CREATE_BASE, attachments=[entry]))
+    assert mock_gorelo.requests[0].json["Attachments"] == [wire]
+
+
+async def test_create_time_entry_mixes_id_and_legacy_entries_in_order(server, mock_gorelo):
+    on_create(mock_gorelo)
+    attachments = [{"name": "a.txt", "url": "https://x.example.test/a"}, {"id": UPLOAD_ID}]
+    await call_tool(server, "create_time_entry", make_args(CREATE_BASE, attachments=attachments))
+    assert mock_gorelo.requests[0].json["Attachments"] == [{"Name": "a.txt", "Url": "https://x.example.test/a"}, {"Id": UPLOAD_ID}]
+
+
+async def test_the_attachment_size_limit_counts_what_is_sent_not_the_url_that_was_dropped(server, mock_gorelo):
+    on_create(mock_gorelo)
+    # the url of the full upload result is not sent when an id is, so a long one does not count against the 5000
+    attachments = [{"id": UPLOAD_ID, "name": "n", "url": "u" * 6000}]
+    await call_tool(server, "create_time_entry", make_args(CREATE_BASE, attachments=attachments))
+    assert mock_gorelo.requests[0].json["Attachments"] == [{"Id": UPLOAD_ID, "Name": "n"}]
+
+
+def test_the_attachments_helper_refuses_an_id_that_is_not_text_with_the_parameter_path():
+    for bad in (5, True, "", " ", "not-a-guid", "{" + UPLOAD_ID + "}", 1.5, ["x"]):
+        with pytest.raises(ValueError, match=r"attachments\[0\]\.id: expected a GUID"):
+            time_entries._attachments("attachments", [{"id": bad}])
+    with pytest.raises(ValueError, match=r"attachments\[1\]\.id: expected a GUID"):
+        time_entries._attachments("attachments", [{"id": UPLOAD_ID}, {"id": 5}])
+
+
+def test_update_time_entry_still_has_no_attachments_in_the_spec_or_the_tool(spec_index):
+    assert "Attachments" not in spec_index.schemas["UpdateTimeEntryCommand"]["fields"]
+    assert "attachments" not in time_entries.UPDATE_FIELDS
 
 
 async def test_the_attachment_size_check_accepts_a_list_just_under_the_limit(server, mock_gorelo):

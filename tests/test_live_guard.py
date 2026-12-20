@@ -3142,7 +3142,8 @@ def test_the_rule_table_names_a_rule_for_every_operation_of_the_spec(guard):
     # an invoice is created as a Draft for the test client only, and deleted or exported only when the run created it
     assert table["POST /v1/invoices"] == (
         "ClientId is the test client; StatusId is exactly 1 (a Draft: 5, Approved, pushes the invoice to the accounting system); "
-        "RecipientEmails absent, null or empty; LineItems a non-empty list of objects, each ItemId a UUID string"
+        "RecipientEmails absent, null or empty; LineItems a non-empty list of objects, each ItemId a UUID string; DisplayNumber, "
+        "if present, text that starts with the run id (a display number stays taken for good)"
     )
     assert table["DELETE /v1/invoices/{invoiceId}"].startswith("path ids run-created: invoiceId; its manifest details hold status_id 1")
     assert table["GET /v1/invoices/{invoiceId}/pdf"] == (
@@ -5246,3 +5247,752 @@ def test_the_guard_docs_name_the_one_asset_delete_and_do_not_claim_a_draft_tax_c
     doc = " ".join(guard_module._is_custom_asset_write.__doc__.split())
     assert "DELETE under /assets/ and every" not in doc and "_is_asset_type_write" in doc
     assert "never: this harness never deletes a custom asset" in text
+
+
+# --------------------------------------------------------------------------
+# release 1.7.5 (contracts 359395fc669e and 732a9fee8c84): the ticket comment edit, SendEmail and the sources that email
+# (732a9fee8c84), DisplayNumber and Manufacturer (359395fc669e)
+# --------------------------------------------------------------------------
+
+EDIT_OPERATOR_COMMENT = uid(232)  # a comment the run recorded under TICKET_OPERATOR (COMMENT is recorded under TICKET_NONE)
+EDIT_NO_TICKET_COMMENT = uid(233)  # recorded without a ticket_id
+EDIT_BAD_TICKET_COMMENT = uid(234)  # recorded with a ticket_id that is not a UUID
+EDIT_PUBLIC_COMMENT = uid(235)  # recorded as a public comment (private false) under TICKET_NONE
+NEW_COMMENT = uid(242)  # the Id a mocked Gorelo answers to a comment create
+NEW_TICKET = uid(241)  # the Id a mocked Gorelo answers to a ticket create
+# the arguments of the plain ticket the matrix creates (source 6, Api), for the tool tests of this section
+TICKET_ARGUMENTS = {
+    "title": f"{RUN} ticket",
+    "description": "<p>x</p>",
+    "client_id": TEST_CLIENT,
+    "status_id": 1,
+    "type_id": 7101,
+    "priority_id": 3,
+    "source_id": 6,
+    "group_id": 7201,
+}
+
+
+@pytest.fixture
+def edit_manifest(manifest) -> Manifest:
+    """The manifest of a run that recorded ticket comments in the ways the edit rule tells apart."""
+    label = manifest.label
+    manifest.created("comment", EDIT_OPERATOR_COMMENT, label("comment"), {"ticket_id": TICKET_OPERATOR, "private": True})
+    manifest.created("comment", EDIT_NO_TICKET_COMMENT, label("comment without a ticket"), {"private": True})
+    manifest.created("comment", EDIT_BAD_TICKET_COMMENT, label("comment of a bad ticket"), {"ticket_id": "not-a-uuid", "private": True})
+    manifest.created("comment", EDIT_PUBLIC_COMMENT, label("public comment"), {"ticket_id": TICKET_NONE, "private": False})
+    return manifest
+
+
+def ticket_comment_edit(body, ticket=TICKET_NONE, comment_id=COMMENT):
+    """PATCH /tickets/{ticketId}/comments/{commentId}: the edit update_ticket_comment sends."""
+    return build("PATCH", f"/tickets/{ticket}/comments/{comment_id}", body)
+
+
+# -- the edit of a ticket comment ----------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"Body": f"<p>{RUN} edited</p>"},
+        {"Body": "<p>a &lt;b&gt; c</p>"},
+        {"Body": "<p>x</p>", "Attachments": []},
+        {"Body": "<p>x</p>", "Attachments": None},
+        {"Body": "<p>write to ops@example.com or mcptest@example.invalid</p>"},
+    ],
+)
+def test_a_ticket_comment_this_run_made_may_be_edited_under_its_own_ticket(guard, cleanup_guard, body):
+    for subject in (guard, cleanup_guard):  # no area opens it, so a cleanup guard needs none either
+        subject.check(ticket_comment_edit(body))
+        assert subject.allowed_count == 1 and not subject.tripped
+
+
+def test_a_ticket_comment_edit_does_not_depend_on_how_the_ids_are_spelled(guard):
+    guard.check(ticket_comment_edit({"Body": "<p>x</p>"}, TICKET_NONE.upper(), COMMENT.upper()))
+
+
+def test_a_ticket_comment_edit_is_refused_in_read_mode(read_guard):
+    refused(read_guard, ticket_comment_edit({"Body": "<p>x</p>"}), "read mode allows only GET")
+
+
+@pytest.mark.parametrize(
+    "ticket, comment_id, match",
+    [
+        (FOREIGN, COMMENT, "path ticketId .* is not a ticket created by this run"),  # a customer's ticket
+        (ITEM, COMMENT, "path ticketId .* is not a ticket created by this run"),  # another kind's id
+        ("statuses", COMMENT, "is not a valid ticket id"),
+        (TICKET_NONE, FOREIGN, "path commentId .* is not a ticket comment created by this run"),  # a customer's comment
+        (TICKET_NONE, PROJECT_COMMENT, "path commentId .* is not a ticket comment created by this run"),  # a project comment of this run
+        (TICKET_NONE, ITEM, "path commentId .* is not a ticket comment created by this run"),
+        (TICKET_NONE, "not-an-id", "is not a valid ticket comment id"),
+        (TICKET_NONE, "7", "is not a valid ticket comment id"),
+    ],
+)
+def test_a_ticket_comment_edit_needs_a_ticket_and_a_comment_this_run_created(guard, ticket, comment_id, match):
+    refused(guard, ticket_comment_edit({"Body": "<p>x</p>"}, ticket, comment_id), match)
+
+
+def test_a_ticket_comment_is_edited_only_under_the_ticket_the_manifest_recorded_it_under(guard, edit_manifest):
+    body = {"Body": "<p>x</p>"}
+    guard.check(ticket_comment_edit(body, TICKET_NONE, COMMENT))
+    guard.check(ticket_comment_edit(body, TICKET_OPERATOR, EDIT_OPERATOR_COMMENT))
+    wrong = "the manifest does not record this ticket comment under the ticketId of the path"
+    for ticket, comment_id in (
+        (TICKET_OPERATOR, COMMENT),  # recorded under another run ticket
+        (TICKET_CC, COMMENT),
+        (TICKET_NONE, EDIT_OPERATOR_COMMENT),
+        (TICKET_NONE, EDIT_NO_TICKET_COMMENT),  # recorded without a ticket_id
+        (TICKET_NONE, EDIT_BAD_TICKET_COMMENT),  # recorded with a ticket_id that is not a UUID
+    ):
+        refused(guard, ticket_comment_edit(body, ticket, comment_id), wrong)
+    assert guard.allowed_count == 2 and len(guard.violations) == 5
+
+
+def test_the_guard_leaves_the_privacy_of_an_edited_ticket_comment_to_gorelo(guard, edit_manifest):
+    # Gorelo edits only a private note: it answered 409 (code 070206, nothing changed) for a public comment (measured 2026-12-15),
+    # so the guard does not read the recorded privacy and a step that wants to see that 409 can send the request
+    guard.check(ticket_comment_edit({"Body": "<p>x</p>"}, TICKET_NONE, EDIT_PUBLIC_COMMENT))
+
+
+@pytest.mark.parametrize(
+    "body, match",
+    [
+        ({}, "the body names nothing to change"),
+        ({"Body": "<img src='data:image/png;base64,AAA'>"}, "Body embeds an image as a data: URL, which Gorelo does not accept"),
+        ({"Body": 5}, "Body must be text"),
+        ({"Body": None}, "Body must be text"),
+        ({"Body": ["x"]}, "Body must be text"),
+        ({"Body": "x", "Attachments": [{"Name": "a", "Url": "https://x"}]}, "Attachments must be absent, null or an empty list"),
+        ({"Body": "x", "Attachments": [{"Id": uid(5)}]}, "Attachments must be absent, null or an empty list"),
+        ({"Body": "x", "Attachments": "none"}, "Attachments must be absent, null or an empty list"),
+        ({"Body": "x", "Attachments": {}}, "Attachments must be absent, null or an empty list"),
+        ({"Body": "x", "Attachments": False}, "Attachments must be absent, null or an empty list"),
+        ({"Attachments": [{"Id": uid(5)}]}, "Attachments must be absent, null or an empty list"),
+        ({"Body": "x", "UpdatedByName": "MCPTEST"}, "field the spec does not define for this operation: UpdatedByName"),
+        ({"Body": "x", "ConversationTypeId": 2}, "field the spec does not define for this operation: ConversationTypeId"),
+        ({"Body": "x", "SendEmail": False}, "field the spec does not define for this operation: SendEmail"),
+        ({"Body": "x", "body": "y"}, "same key twice"),
+        ({"Body": "write to bob@customer.example"}, "email address that is not allowed"),
+    ],
+)
+def test_a_ticket_comment_edit_outside_the_rules_is_refused(guard, cleanup_guard, body, match):
+    for subject in (guard, cleanup_guard):
+        refused(subject, ticket_comment_edit(body), match)
+
+
+def test_a_ticket_comment_edit_needs_a_json_body_without_a_repeated_key(guard):
+    refused(guard, ticket_comment_edit(None), "the request has no JSON body")
+    refused(guard, raw("PATCH", f"/tickets/{TICKET_NONE}/comments/{COMMENT}", '{"Body": "a", "BODY": "b"}'), "same key twice")
+
+
+def test_the_ticket_comment_edit_rule_is_in_the_rule_table_with_its_path_kinds(guard):
+    key = "PATCH /v1/tickets/{ticketId}/comments/{commentId}"
+    assert guard_module._PATH_KINDS[key] == (("ticket", "ticketId"), ("comment", "commentId"))
+    text = guard.rule_table()[key]
+    assert text.startswith(
+        "path ids run-created: ticketId, commentId; the comment is a run-created TICKET comment recorded under that ticket "
+        "(manifest details ticket_id)"
+    )
+    for said in (
+        "the body names something to change",
+        "Body, if present, is text without a data: image",
+        "Attachments absent, null or an empty list",
+        "no other field",
+        "no area opens it",
+        "Gorelo edits only a private note and answers 409 for any other comment",
+    ):
+        assert said in text, said
+    # the project edits it is modelled on keep their own rules
+    table = guard.rule_table()
+    assert table["PATCH /v1/projects/{projectId}/comments/{commentId}"].startswith("path ids run-created: projectId, commentId")
+    assert table["PATCH /v1/projects/{projectId}/tasks/{taskId}/comments/{commentId}"].startswith("path ids run-created: projectId, taskId, commentId")
+
+
+async def test_the_update_ticket_comment_tool_sends_exactly_the_body_the_edit_rule_allows(server_factory, mock_gorelo, guard):
+    path = f"/v1/tickets/{TICKET_NONE}/comments/{COMMENT}"
+    mock_gorelo.on("PATCH", path, envelope({"Id": COMMENT}))
+    mock_gorelo.on("GET", path, envelope({"Id": COMMENT, "BodyHtml": f"<p>{RUN} edited</p>"}))
+    server = server_factory(event_hooks={"request": [guard]}, destructive=True)
+    result = await call_tool(server, "update_ticket_comment", {"ticket_id": TICKET_NONE, "comment_id": COMMENT, "body": f"<p>{RUN} edited</p>"})
+    assert result["Id"] == COMMENT
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("PATCH", path), ("GET", path)]
+    assert mock_gorelo.requests[0].json == {"Body": f"<p>{RUN} edited</p>"}  # no Attachments key: the tool sends it only when files change
+    assert guard.writes_allowed == 1 and not guard.tripped
+
+
+@pytest.mark.parametrize(
+    "ticket, comment_id, said",
+    [
+        (FOREIGN, COMMENT, "is not a ticket created by this run"),
+        (TICKET_NONE, FOREIGN, "is not a ticket comment created by this run"),
+        (TICKET_OPERATOR, COMMENT, "does not record this ticket comment under the ticketId of the path"),
+    ],
+)
+async def test_the_update_ticket_comment_tool_is_stopped_before_a_request_leaves_for_a_comment_that_is_not_the_runs(
+    server_factory, mock_gorelo, guard, ticket, comment_id, said
+):
+    mock_gorelo.on("PATCH", f"/v1/tickets/{ticket}/comments/{comment_id}", envelope({"Id": comment_id}))
+    server = server_factory(event_hooks={"request": [guard]}, destructive=True)
+    text = await call_tool_error(server, "update_ticket_comment", {"ticket_id": ticket, "comment_id": comment_id, "body": "<p>x</p>"})
+    assert said in text
+    assert mock_gorelo.requests == [] and guard.tripped
+
+
+# -- SendEmail on a ticket comment and a ticket update: a JSON boolean, and it relaxes nothing ---------------------------------------
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_send_email_as_a_boolean_is_allowed_on_a_comment_and_on_a_ticket_update(guard, flag):
+    guard.check(build("POST", f"/tickets/{TICKET_NONE}/comments", comment(2, SendEmail=flag)))
+    guard.check(build("POST", f"/tickets/{TICKET_NONE}/comments", comment(1, SendEmail=flag)))  # no contact: nobody to email
+    guard.check(build("PATCH", f"/tickets/{TICKET_NONE}", {"StatusId": 2, "SendEmail": flag}))
+    guard.check(build("PATCH", f"/tickets/{TICKET_OPERATOR}", {"StatusId": 3, "ClientId": SECOND, "SendEmail": flag}))
+
+
+@pytest.mark.parametrize(
+    "value, shown",
+    [
+        ("false", "text"),
+        ("true", "text"),
+        ("", "text"),
+        (0, "0"),
+        (1, "1"),
+        (None, "null"),
+        (1.0, "a decimal number"),
+        ([], "a list"),
+        ([False], "a list"),
+        ({}, "an object"),
+        ({"value": False}, "an object"),
+    ],
+)
+def test_send_email_that_is_not_a_json_boolean_is_refused_on_both_operations(guard, value, shown):
+    match = "SendEmail must be true or false \\(a JSON boolean\\), not " + shown
+    for kind in (1, 2):
+        refused(guard, build("POST", f"/tickets/{TICKET_NONE}/comments", comment(kind, SendEmail=value)), match)
+    refused(guard, build("PATCH", f"/tickets/{TICKET_NONE}", {"StatusId": 2, "SendEmail": value}), match)
+    refused(guard, build("PATCH", f"/tickets/{TICKET_NONE}", {"SendEmail": value}), match)
+
+
+@pytest.mark.parametrize(
+    "ticket, match",
+    [
+        (TICKET_RUN_CONTACT, "a public comment would email contact"),
+        (TICKET_CC, "a public comment would email contact"),
+        (TICKET_UNKNOWN, "manifest has no contact_id"),
+    ],
+)
+@pytest.mark.parametrize("flag", [True, False])
+def test_send_email_does_not_make_a_public_comment_safe(guard, ticket, match, flag):
+    # the guard never trusts a flag to hold an email back: a public comment keeps its operator audience rule whatever SendEmail says
+    refused(guard, build("POST", f"/tickets/{ticket}/comments", comment(1, SendEmail=flag)), match)
+    refused(guard, build("POST", f"/tickets/{ticket}/comments", comment(1, SendEmail=flag, CreatedOn="2026-09-01T10:00:00Z")), match)
+
+
+@pytest.mark.parametrize("ticket", [TICKET_OPERATOR, TICKET_NONE])
+@pytest.mark.parametrize("flag", [DROP, True, False])
+def test_a_public_comment_to_the_operator_or_nobody_is_allowed_with_or_without_send_email(guard, ticket, flag):
+    guard.check(build("POST", f"/tickets/{ticket}/comments", make(comment(1), SendEmail=flag)))
+
+
+@pytest.mark.parametrize("kind", [3, 4])
+def test_send_email_does_not_let_a_side_conversation_or_approval_comment_skip_its_conversation_rule(guard, kind):
+    path = f"/tickets/{TICKET_OPERATOR}/comments"
+    refused(guard, build("POST", path, comment(kind, SendEmail=False)), "ConversationId is required for this comment")
+    refused(guard, build("POST", path, comment(kind, SendEmail=False, ConversationId=uid(80))), "is not one of the")
+    refused(guard, build("POST", path, comment(kind, SendEmail=False, ConversationId=conversation_of(TICKET_NONE, kind))), "belongs to ticket")
+    guard.check(build("POST", path, comment(kind, SendEmail=False, ConversationId=conversation_of(TICKET_OPERATOR, kind))))
+
+
+@pytest.mark.parametrize(
+    "path, body, match",
+    [
+        (f"/tickets/{FOREIGN}", {"StatusId": 2, "SendEmail": False}, "path ticketId .* is not a ticket created by this run"),
+        (f"/tickets/{TICKET_NONE}", {"ClientId": 5555, "SendEmail": False}, "ClientId 5555 is not allowed"),
+        (f"/tickets/{TICKET_NONE}", {"ContactId": 5, "SendEmail": False}, "ContactId holds contact 5"),
+        (f"/tickets/{TICKET_NONE}", {"CcContactIds": [5], "SendEmail": True}, "CcContactIds holds contact 5"),
+        (f"/tickets/{TICKET_NONE}", {"LeadAssigneeId": OTHER_USER, "SendEmail": False}, "LeadAssigneeId"),
+        (f"/tickets/{TICKET_NONE}", {"AgentAssetIds": [uid(70)], "SendEmail": False}, "AgentAssetIds must be empty"),
+        (f"/tickets/{TICKET_NONE}", {"Title": "mail bob@example.com", "SendEmail": False}, "email address that is not allowed"),
+        (f"/tickets/{TICKET_NONE}", {"SendTicketCreatedEmail": False, "SendEmail": False}, "field the spec does not define"),
+    ],
+)
+def test_send_email_on_a_ticket_update_relaxes_no_other_rule(guard, path, body, match):
+    refused(guard, build("PATCH", path, body), match)
+
+
+def test_a_contact_set_by_a_ticket_update_that_says_send_email_false_still_stops_public_comments(guard):
+    path = f"/tickets/{TICKET_NONE}/comments"
+    guard.check(build("PATCH", f"/tickets/{TICKET_NONE}", {"StatusId": 2, "ContactId": RUN_CONTACT, "SendEmail": False}))
+    refused(guard, build("POST", path, comment(1, SendEmail=False)), "a public comment would email contact")
+    guard.check(build("POST", path, comment(2, SendEmail=False)))  # private is still fine
+
+
+def test_a_ticket_update_with_a_send_email_that_is_not_a_boolean_does_not_change_what_the_guard_remembers(guard):
+    refused(guard, build("PATCH", f"/tickets/{TICKET_NONE}", {"ContactId": RUN_CONTACT, "SendEmail": "false"}), "SendEmail must be true or false")
+    guard.check(build("POST", f"/tickets/{TICKET_NONE}/comments", comment(1)))
+
+
+def test_send_email_is_a_field_of_the_comment_create_and_the_ticket_update_only(guard):
+    refused(guard, build("POST", "/tickets", make(TICKET_BODY, SendEmail=False)), "field the spec does not define")
+    refused(guard, build("PATCH", f"/projects/{PROJECT}/comments/{PROJECT_COMMENT}", {"Body": "x", "SendEmail": False}), "field the spec does not define")
+    refused(guard, build("POST", f"/projects/{PROJECT}/comments", {"Body": "x", "Private": True, "SendEmail": False}), "field the spec does not define")
+
+
+def test_the_rule_texts_say_that_send_email_relaxes_nothing(guard):
+    table = guard.rule_table()
+    assert (
+        "SendEmail, if present, a JSON boolean, and it relaxes nothing: the guard never trusts a flag to hold an email back, so a public "
+        "comment needs the operator audience whatever SendEmail says"
+    ) in table["POST /v1/tickets/{ticketId}/comments"]
+    assert table["PATCH /v1/tickets/{ticketId}"].endswith(
+        "SendEmail, if present, a JSON boolean, and it relaxes nothing (the guard never trusts a flag to hold the status email back)"
+    )
+    # the pinned parts of both texts are still there
+    assert "ConversationId of a side conversation or approval this run created on that ticket" in table["POST /v1/tickets/{ticketId}/comments"]
+    assert table["PATCH /v1/tickets/{ticketId}"].startswith("path ids run-created: ticketId; ClientId")
+
+
+async def test_a_public_comment_with_send_email_false_is_stopped_for_a_run_contact_and_goes_through_when_nobody_is_emailed(
+    server_factory, mock_gorelo, guard
+):
+    server = server_factory(event_hooks={"request": [guard]}, destructive=True)
+    public = {"body": "<p>x</p>", "conversation_type": "public", "send_email": False}
+    mock_gorelo.on("POST", f"/v1/tickets/{TICKET_RUN_CONTACT}/comments", envelope({"Id": NEW_COMMENT}))
+    text = await call_tool_error(server, "create_ticket_comment", {"ticket_id": TICKET_RUN_CONTACT, **public})
+    assert "a public comment would email contact" in text and mock_gorelo.requests == []
+    mock_gorelo.on("POST", f"/v1/tickets/{TICKET_NONE}/comments", envelope({"Id": NEW_COMMENT}))
+    mock_gorelo.on("GET", f"/v1/tickets/{TICKET_NONE}/comments/{NEW_COMMENT}", envelope({"Id": NEW_COMMENT}))
+    await call_tool(server, "create_ticket_comment", {"ticket_id": TICKET_NONE, **public})
+    sent = mock_gorelo.calls("POST")[0].json
+    assert sent["SendEmail"] is False and sent["ConversationTypeId"] == 1
+
+
+async def test_the_update_ticket_tool_sends_send_email_as_a_boolean_the_guard_allows(server_factory, mock_gorelo, guard):
+    path = f"/v1/tickets/{TICKET_NONE}"
+    mock_gorelo.on("PATCH", path, envelope({"Id": TICKET_NONE}))
+    mock_gorelo.on("GET", path, envelope({"Id": TICKET_NONE}))
+    server = server_factory(event_hooks={"request": [guard]}, destructive=True)
+    await call_tool(server, "update_ticket", {"ticket_id": TICKET_NONE, "status_id": 2, "send_email": False})
+    assert mock_gorelo.calls("PATCH")[0].json == {"StatusId": 2, "SendEmail": False} and not guard.tripped
+
+
+# -- SourceId 2 (Email) and 4 (Chat): Gorelo sends the ticket created email even when SendTicketCreatedEmail is false -------------------
+
+EMAILING_SOURCES = [(2, "Email"), (4, "Chat")]
+
+
+@pytest.mark.parametrize("source", [2, 4])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},  # no contact and no CC: nobody is emailed
+        {"ContactId": None},
+        {"CcContactIds": []},
+        {"CcContactIds": None},
+        {"ContactId": OPERATOR_CONTACT},
+        {"ContactId": OPERATOR_CONTACT, "CcContactIds": [OPERATOR_CONTACT]},
+        {"CcContactIds": [OPERATOR_CONTACT]},
+        {"ContactId": OPERATOR_CONTACT, "SendTicketCreatedEmail": True},
+        {"ContactId": OPERATOR_CONTACT, "SendTicketCreatedEmail": False},
+        {"ContactId": OPERATOR_CONTACT, "SendTicketCreatedEmail": None},
+        {"ClientId": SECOND, "ContactId": OPERATOR_CONTACT},
+        {"ContactId": None, "SendTicketCreatedEmail": False},
+        {"CreatedOn": "2026-09-01T10:00:00Z", "ClosedOn": "2026-09-01T11:00:00Z", "StatusId": 4},
+    ],
+)
+def test_a_ticket_from_a_source_that_emails_is_allowed_with_no_contact_or_only_the_operator(guard, cleanup_guard, source, overrides):
+    for subject in (guard, cleanup_guard):
+        subject.check(build("POST", "/tickets", make(TICKET_BODY, SourceId=source, **overrides)))
+
+
+@pytest.mark.parametrize("source, name", EMAILING_SOURCES)
+@pytest.mark.parametrize("flag", [DROP, None, False])
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        (
+            {"ContactId": RUN_CONTACT},
+            f"so ContactId may be only the operator contact {OPERATOR_CONTACT} \\(a contact this run created is not enough\\) or absent",
+        ),
+        ({"ContactId": RUN_CONTACT, "CcContactIds": [OPERATOR_CONTACT]}, f"so ContactId may be only the operator contact {OPERATOR_CONTACT}"),
+        ({"CcContactIds": [RUN_CONTACT]}, "and it would email the CC contacts; only the operator contact may be a CC"),
+        ({"ContactId": OPERATOR_CONTACT, "CcContactIds": [OPERATOR_CONTACT, RUN_CONTACT]}, "only the operator contact may be a CC"),
+        ({"ContactId": None, "CcContactIds": [RUN_CONTACT, OPERATOR_CONTACT]}, "only the operator contact may be a CC"),
+    ],
+)
+def test_a_ticket_from_a_source_that_emails_is_blocked_with_a_run_created_contact_or_cc_whatever_the_flag_says(
+    guard, source, name, flag, overrides, match
+):
+    request = build("POST", "/tickets", make(TICKET_BODY, SourceId=source, SendTicketCreatedEmail=flag, **overrides))
+    error = refused(guard, request, match)
+    assert f"SourceId {source} ({name}) makes Gorelo send the ticket created email even when SendTicketCreatedEmail is false" in str(error)
+
+
+@pytest.mark.parametrize("source", [2, 4])
+def test_the_flag_that_says_true_keeps_its_own_message_for_a_source_that_emails(guard, source):
+    request = build("POST", "/tickets", make(TICKET_BODY, SourceId=source, ContactId=RUN_CONTACT, SendTicketCreatedEmail=True))
+    refused(guard, request, "may be true only when ContactId is the operator contact")
+
+
+@pytest.mark.parametrize("source", [2, 4])
+def test_the_dates_of_an_import_do_not_relax_the_rule_for_a_source_that_emails(guard, source):
+    # Gorelo's published text says an imported ticket emails no one, but the guard trusts neither a flag nor a date to hold an email back
+    body = make(TICKET_BODY, SourceId=source, ContactId=RUN_CONTACT, CreatedOn="2026-09-01T10:00:00Z", ClosedOn="2026-09-01T11:00:00Z", StatusId=4)
+    refused(guard, build("POST", "/tickets", body), "makes Gorelo send the ticket created email")
+
+
+@pytest.mark.parametrize("source", ["2", "4", "Email", "", True, False, 2.0, 4.5, None, [2], {"Id": 2}])
+@pytest.mark.parametrize("overrides", [{}, {"ContactId": OPERATOR_CONTACT}, {"ContactId": RUN_CONTACT}])
+def test_a_source_id_that_is_not_a_json_integer_is_blocked(guard, source, overrides):
+    refused(guard, build("POST", "/tickets", make(TICKET_BODY, SourceId=source, **overrides)), "SourceId must be a JSON integer")
+
+
+@pytest.mark.parametrize("source", [1, 3, 5, 6])
+def test_the_other_ticket_sources_keep_the_contact_rules_they_had(guard, source):
+    guard.check(build("POST", "/tickets", make(TICKET_BODY, SourceId=source, ContactId=RUN_CONTACT)))
+    guard.check(build("POST", "/tickets", make(TICKET_BODY, SourceId=source, ContactId=RUN_CONTACT, CcContactIds=[RUN_CONTACT])))
+    guard.check(build("POST", "/tickets", make(TICKET_BODY, SourceId=source, ContactId=RUN_CONTACT, SendTicketCreatedEmail=False)))
+    refused(
+        guard,
+        build("POST", "/tickets", make(TICKET_BODY, SourceId=source, ContactId=RUN_CONTACT, SendTicketCreatedEmail=True)),
+        "may be true only when ContactId is the operator contact",
+    )
+
+
+@pytest.mark.parametrize("source", [2, 4])
+def test_a_ticket_update_may_still_change_the_source_of_a_ticket_with_a_run_contact(guard, source):
+    # the published text of PATCH /tickets/{ticketId} names the "status updated" email as the only email it sends the contact,
+    # so only POST /tickets judges the source (the matrix changes the source of its plain ticket with a PATCH)
+    guard.check(build("PATCH", f"/tickets/{TICKET_RUN_CONTACT}", {"SourceId": source}))
+    guard.check(build("PATCH", f"/tickets/{TICKET_NONE}", {"ContactId": RUN_CONTACT, "SourceId": source}))
+
+
+def test_the_rule_text_of_the_ticket_create_names_the_sources_that_email(guard):
+    text = guard.rule_table()["POST /v1/tickets"]
+    for said in (
+        "ClientId in the allowed clients; contacts only operator or run-created; SendTicketCreatedEmail only with the operator contact",
+        "SourceId, if present, a JSON integer",
+        "with SourceId 2 (Email) or 4 (Chat) the contact is absent or the operator contact and every CC is the operator contact",
+        "whatever SendTicketCreatedEmail says (Gorelo sends the ticket created email for those sources even when the flag is false)",
+    ):
+        assert said in text, said
+    assert guard_module.EMAILING_TICKET_SOURCES == {2: "Email", 4: "Chat"}
+
+
+@pytest.mark.parametrize("source", [2, 4])
+async def test_the_create_ticket_tool_with_a_source_that_emails_and_a_run_contact_is_stopped_before_a_request_leaves(
+    server_factory, mock_gorelo, guard, source
+):
+    server = server_factory(event_hooks={"request": [guard]}, destructive=True)
+    mock_gorelo.on("POST", "/v1/tickets", envelope({"Id": NEW_TICKET}))
+    arguments = {**TICKET_ARGUMENTS, "source_id": source, "contact_id": RUN_CONTACT}  # send_created_email is left at its default, false
+    text = await call_tool_error(server, "create_ticket", arguments)
+    assert "makes Gorelo send the ticket created email even when SendTicketCreatedEmail is false" in text
+    assert "a contact this run created is not enough" in text
+    assert mock_gorelo.requests == [] and guard.tripped
+
+
+@pytest.mark.parametrize("source", [2, 4])
+async def test_the_create_ticket_tool_with_a_source_that_emails_goes_through_for_the_operator_contact(server_factory, mock_gorelo, guard, source):
+    server = server_factory(event_hooks={"request": [guard]}, destructive=True)
+    mock_gorelo.on("POST", "/v1/tickets", envelope({"Id": NEW_TICKET}))
+    mock_gorelo.on("GET", f"/v1/tickets/{NEW_TICKET}", envelope({"Id": NEW_TICKET}))
+    await call_tool(server, "create_ticket", {**TICKET_ARGUMENTS, "source_id": source, "contact_id": OPERATOR_CONTACT})
+    sent = mock_gorelo.calls("POST")[0].json
+    assert sent["SourceId"] == source and sent["ContactId"] == OPERATOR_CONTACT and sent["SendTicketCreatedEmail"] is False
+    assert not guard.tripped
+
+
+# -- DisplayNumber of an invoice: text that starts with the run id, because a display number stays taken for good ---------------------
+
+NOT_THE_RUNS = f"DisplayNumber must be text that starts with the run id {RUN}"
+TAKEN_FOR_GOOD = "a display number stays taken for good"
+
+
+@pytest.mark.parametrize("number", [f"{RUN}-1", RUN, f"{RUN} 7", f"{RUN}INV-3"])
+def test_post_invoices_allows_a_display_number_that_starts_with_the_run_id(guard, cleanup_guard, number):
+    for subject in (guard, cleanup_guard):
+        subject.check(build("POST", "/invoices", make(INVOICE_BODY, DisplayNumber=number)))
+
+
+@pytest.mark.parametrize(
+    "number",
+    [
+        "INV-1042",
+        "1042",
+        "MCPTEST-20000101000000-1",  # the id of another run
+        RUN.lower(),
+        RUN[:-1],
+        f" {RUN}",
+        f"x{RUN}",
+        "",
+        " ",
+        None,
+        5,
+        1042,
+        True,
+        1.5,
+        [RUN],
+        {"Number": RUN},
+    ],
+)
+def test_post_invoices_blocks_every_display_number_that_does_not_start_with_the_run_id(guard, cleanup_guard, number):
+    for subject in (guard, cleanup_guard):
+        error = refused(subject, build("POST", "/invoices", make(INVOICE_BODY, DisplayNumber=number)), NOT_THE_RUNS)
+        assert TAKEN_FOR_GOOD in str(error) and "Void and Deleted invoices included" in str(error)
+
+
+def test_a_display_number_that_starts_with_the_run_id_changes_no_other_rule_of_the_invoice_create(guard):
+    number = {"DisplayNumber": f"{RUN}-1"}
+    refused(guard, build("POST", "/invoices", make(INVOICE_BODY, StatusId=5, **number)), "StatusId 5 \\(Approved\\) is not allowed")
+    refused(guard, build("POST", "/invoices", make(INVOICE_BODY, StatusId=DROP, **number)), "StatusId is required")
+    refused(guard, build("POST", "/invoices", make(INVOICE_BODY, ClientId=SECOND, **number)), "ClientId must be 9501")
+    refused(guard, build("POST", "/invoices", make(INVOICE_BODY, RecipientEmails=["ops@example.com"], **number)), "RecipientEmails must be absent, null or empty")
+    refused(guard, build("POST", "/invoices", make(INVOICE_BODY, LineItems=[], **number)), "LineItems must be a non-empty list")
+    refused(guard, build("POST", "/invoices", make(INVOICE_BODY, Reference="write bob@customer.example", **number)), "email address that is not allowed")
+
+
+def test_the_approved_invoice_takes_a_display_number_only_when_it_starts_with_the_run_id(approved_guard):
+    for number in ("INV-9", "", None, 7, RUN.lower()):
+        error = refused(approved_guard, approved_request(DisplayNumber=number), NOT_THE_RUNS)
+        assert TAKEN_FOR_GOOD in str(error)
+    assert approved_guard.allowed_count == 0
+    approved_guard.check(approved_request(DisplayNumber=f"{RUN}-5"))  # the refusals did not use up the one approved invoice
+    assert approved_guard.allowed_count == 1
+    refused(approved_guard, approved_request(DisplayNumber=f"{RUN}-6"), "this run already created an Approved invoice")
+
+
+def test_a_display_number_that_starts_with_the_run_id_does_not_open_the_approved_status(approved_manifest):
+    plain = LiveGuard("write", approved_manifest)
+    refused(plain, approved_request(DisplayNumber=f"{RUN}-5"), "StatusId 5 \\(Approved\\) is not allowed")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"DisplayNumber": f"{RUN}-2"},
+        {"DisplayNumber": RUN},
+        {"Reference": f"{RUN} reference", "DisplayNumber": f"{RUN}-2", "InvoiceDate": "2026-10-02", "DueDate": "2026-10-20"},
+        {"DisplayNumber": f"{RUN}-2", "LineItems": [{"Id": uid(31)}]},
+    ],
+)
+def test_an_invoice_update_may_set_a_display_number_that_starts_with_the_run_id(full_guard, body):
+    full_guard.check(build("PATCH", f"/invoices/{INVOICE_OTHER_DRAFT}", body))
+
+
+@pytest.mark.parametrize("number", ["INV-1042", "", " ", None, 7, True, [RUN], f" {RUN}", RUN.lower(), RUN[:-1]])
+def test_an_invoice_update_blocks_every_display_number_that_does_not_start_with_the_run_id(full_guard, number):
+    error = refused(full_guard, build("PATCH", f"/invoices/{INVOICE_OTHER_DRAFT}", {"DisplayNumber": number}), NOT_THE_RUNS)
+    assert TAKEN_FOR_GOOD in str(error) and "Void and Deleted invoices included" in str(error)
+
+
+def test_a_display_number_update_keeps_the_area_and_the_run_created_draft_rules(closed_guard, area_cleanup_guard, full_guard):
+    body = {"DisplayNumber": f"{RUN}-2"}
+    for subject in (closed_guard, area_cleanup_guard):  # no area, or a cleanup, never opens an invoice update
+        refused(subject, build("PATCH", f"/invoices/{INVOICE_OTHER_DRAFT}", body), "an invoice update is closed unless the run enabled the invoice_update area")
+    refused(full_guard, build("PATCH", f"/invoices/{INVOICE_APPROVED}", body), "is not recorded as a Draft")
+    refused(full_guard, build("PATCH", f"/invoices/{INVOICE_NO_STATUS}", body), "is not recorded as a Draft")
+    refused(full_guard, build("PATCH", f"/invoices/{FOREIGN}", body), "is not a test invoice created by this run")
+
+
+def test_a_display_number_cannot_ride_along_with_a_status_change(area_manifest):
+    body = {"StatusId": 5, "DisplayNumber": f"{RUN}-2"}
+    refused(area_guard(area_manifest, *ALL_AREAS), build("PATCH", f"/invoices/{INVOICE_TO_APPROVE}", body), "StatusId 5 \\(Approved\\) is not allowed: approving pushes")
+    option = area_guard(area_manifest, *ALL_AREAS, allow_approved_invoice=True)
+    refused(option, build("PATCH", f"/invoices/{INVOICE_TO_APPROVE}", body), "an approval by update is the body")
+
+
+def test_the_message_for_an_invoice_key_that_may_not_be_updated_names_the_display_number(full_guard):
+    refused(
+        full_guard,
+        build("PATCH", f"/invoices/{INVOICE_OTHER_DRAFT}", {"InvoiceTemplateId": 5}),
+        "the live harness updates InvoiceDate, DueDate, Reference, DisplayNumber and LineItems only",
+    )
+
+
+def test_the_rule_texts_say_what_a_display_number_may_be(guard):
+    table = guard.rule_table()
+    assert table["POST /v1/invoices"].endswith("DisplayNumber, if present, text that starts with the run id (a display number stays taken for good)")
+    update = table["PATCH /v1/invoices/{invoiceId}"]
+    assert "DisplayNumber (text that starts with the run id; a display number stays taken for good)" in update
+    assert "StatusId 5" not in update  # the plain guard does not mention the approval; the option adds it
+
+
+async def test_the_create_invoice_tool_sends_a_display_number_the_guard_allows(server_factory, mock_gorelo, guard):
+    new = uid(70)
+    number = f"{RUN}-1"
+    mock_gorelo.on("POST", "/v1/invoices", envelope({"Id": new}))
+    mock_gorelo.on("GET", f"/v1/invoices/{new}", envelope(invoice_record(new, DisplayNumber=number)))
+    server = server_factory(event_hooks={"request": [guard]}, destructive=True)
+    result = await call_tool(server, "create_invoice", {**INVOICE_ARGUMENTS, "display_number": number})
+    assert mock_gorelo.calls("POST")[0].json == {**INVOICE_BODY, "DisplayNumber": number}
+    assert result["DisplayNumber"] == number and "warning" not in result and not guard.tripped
+
+
+async def test_a_display_number_without_the_run_id_is_stopped_before_the_create_invoice_request_leaves(server_factory, mock_gorelo, guard):
+    mock_gorelo.on("POST", "/v1/invoices", envelope({"Id": uid(70)}))
+    server = server_factory(event_hooks={"request": [guard]}, destructive=True)
+    text = await call_tool_error(server, "create_invoice", {**INVOICE_ARGUMENTS, "display_number": "INV-9001"})
+    assert NOT_THE_RUNS in text and TAKEN_FOR_GOOD in text
+    assert mock_gorelo.requests == [] and guard.tripped
+
+
+async def test_update_invoice_with_a_display_number_goes_through_for_the_run_id_and_is_stopped_for_any_other(server_factory, mock_gorelo, full_guard):
+    number = f"{RUN}-2"
+    path = f"/v1/invoices/{INVOICE_OTHER_DRAFT}"
+    changed = invoice_record(INVOICE_OTHER_DRAFT, DisplayNumber=number)
+    mock_gorelo.on("GET", path, envelope(changed))
+    mock_gorelo.on("PATCH", path, envelope(changed))
+    server = server_factory(event_hooks={"request": [full_guard]}, destructive=True)
+    await call_tool(server, "update_invoice", {"invoice_id": INVOICE_OTHER_DRAFT, "display_number": number})
+    assert next(r.json for r in mock_gorelo.requests if r.method == "PATCH") == {"DisplayNumber": number}
+    assert not full_guard.tripped
+    patches = len(mock_gorelo.calls("PATCH"))
+    text = await call_tool_error(server, "update_invoice", {"invoice_id": INVOICE_OTHER_DRAFT, "display_number": "INV-9001"})
+    assert NOT_THE_RUNS in text and TAKEN_FOR_GOOD in text and full_guard.tripped
+    assert len(mock_gorelo.calls("PATCH")) == patches  # the second PATCH never left
+
+
+# -- the Idempotency-Key header of POST /tickets: the guard allowlists no request header, so it has no rule --------------------------
+
+
+@pytest.mark.parametrize("header", ["Idempotency-Key", "idempotency-key", "X-Anything-Else"])
+def test_a_request_header_that_is_not_the_host_or_a_method_override_changes_no_verdict(guard, read_guard, header):
+    headers = {header: "key-175"}
+    assert "idempotency-key" not in guard_module._METHOD_OVERRIDE_HEADERS
+    guard.check(build("POST", "/tickets", TICKET_BODY, headers=headers))
+    guard.check(build("POST", "/tickets", TICKET_BODY))
+    refused(guard, build("POST", "/tickets", make(TICKET_BODY, ClientId=5555), headers=headers), "ClientId 5555 is not allowed")
+    refused(
+        guard,
+        build("POST", "/tickets", make(TICKET_BODY, SourceId=2, ContactId=RUN_CONTACT), headers=headers),
+        "makes Gorelo send the ticket created email",
+    )
+    refused(read_guard, build("POST", "/tickets", TICKET_BODY, headers=headers), "read mode allows only GET")
+
+
+async def test_the_create_ticket_tool_sends_its_idempotency_key_header_through_the_guard(server_factory, mock_gorelo, guard):
+    mock_gorelo.on("POST", "/v1/tickets", envelope({"Id": NEW_TICKET}))
+    mock_gorelo.on("GET", f"/v1/tickets/{NEW_TICKET}", envelope({"Id": NEW_TICKET}))
+    server = server_factory(event_hooks={"request": [guard]}, destructive=True)
+    await call_tool(server, "create_ticket", {**TICKET_ARGUMENTS, "idempotency_key": "key-175"})
+    post = mock_gorelo.calls("POST")[0]
+    assert post.headers["Idempotency-Key"] == "key-175" and post.json["SourceId"] == 6
+    assert guard.writes_allowed == 1 and not guard.tripped
+
+
+# -- Manufacturer of an item: absent or null, because a name that is not in the Manufacturers list is added to it for good -----------
+
+NEW_ITEM = uid(243)  # the Id a mocked Gorelo answers to an item create
+ITEM_ARGUMENTS = {"type": "product", "name": f"{RUN} item", "client_id": TEST_CLIENT, "unit_price": 1.5, "sku": f"{RUN}-sku"}
+NO_MANUFACTURER = "Manufacturer must be absent or null"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{}, {"Manufacturer": None}, {"Sku": f"{RUN}-sku"}, {"Sku": "ABC-1", "PartNumber": "PN-7"}, {"Sku": None, "Manufacturer": None}],
+)
+def test_post_items_allows_no_manufacturer_and_a_free_sku(guard, cleanup_guard, overrides):
+    for subject in (guard, cleanup_guard):
+        subject.check(build("POST", "/items", make(ITEM_BODY, **overrides)))
+
+
+@pytest.mark.parametrize("manufacturer", ["Acme", "Ubiquiti", "", " ", 5, True, 1.5, ["Acme"], {"Name": "Acme"}])
+def test_post_items_blocks_every_manufacturer_that_is_not_null(guard, cleanup_guard, manufacturer):
+    for subject in (guard, cleanup_guard):
+        error = refused(subject, build("POST", "/items", make(ITEM_BODY, Manufacturer=manufacturer)), NO_MANUFACTURER)
+        assert "the live harness never sends one" in str(error)
+        assert "added to that list (published text, not measured)" in str(error) and "no operation to remove one" in str(error)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"Description": "new"}, {"Manufacturer": None}, {"Description": "new", "Manufacturer": None}, {"Sku": f"{RUN}-sku"}, {"Sku": None, "PartNumber": "PN-7"}],
+)
+def test_patch_items_allows_no_manufacturer_and_a_free_sku(guard, cleanup_guard, body):
+    for subject in (guard, cleanup_guard):
+        subject.check(build("PATCH", f"/items/{ITEM}", body))
+
+
+@pytest.mark.parametrize("manufacturer", ["Acme", "Ubiquiti", "", " ", 5, True, 1.5, ["Acme"], {"Name": "Acme"}])
+def test_patch_items_blocks_every_manufacturer_that_is_not_null(guard, cleanup_guard, manufacturer):
+    for subject in (guard, cleanup_guard):
+        error = refused(subject, build("PATCH", f"/items/{ITEM}", {"Description": "new", "Manufacturer": manufacturer}), NO_MANUFACTURER)
+        assert "the live harness never sends one" in str(error) and "no operation to remove one" in str(error)
+
+
+def test_a_null_manufacturer_changes_no_other_rule_of_the_item_operations(guard):
+    refused(guard, build("POST", "/items", make(ITEM_BODY, ClientId=SECOND, Manufacturer=None)), "ClientId must be 9501")
+    refused(guard, build("POST", "/items", make(ITEM_BODY, ClientId=DROP, Manufacturer=None)), "ClientId is required")
+    refused(guard, build("PATCH", f"/items/{ITEM}", {"ClientId": SECOND, "Manufacturer": None}), "ClientId must be 9501")
+    refused(guard, build("PATCH", f"/items/{FOREIGN}", {"Manufacturer": None}), "is not a .* created by this run")
+
+
+def test_the_rule_texts_say_what_an_item_may_name_as_its_manufacturer(guard):
+    table = guard.rule_table()
+    assert table["POST /v1/items"] == (
+        "ClientId is the test client; Manufacturer absent or null (a name that is not in the account's Manufacturers list is added to it for good)"
+    )
+    assert table["PATCH /v1/items/{itemId}"] == (
+        "path ids run-created: itemId; ClientId, if present, is the test client; Manufacturer absent or null (a name that is not in the "
+        "account's Manufacturers list is added to it for good)"
+    )
+
+
+async def test_the_create_item_tool_sends_a_sku_and_no_manufacturer_through_the_guard(server_factory, mock_gorelo, guard):
+    mock_gorelo.on("POST", "/v1/items", envelope({"Id": NEW_ITEM}))
+    mock_gorelo.on("GET", f"/v1/items/{NEW_ITEM}", envelope({"Id": NEW_ITEM}))
+    server = server_factory(event_hooks={"request": [guard]}, destructive=True)
+    await call_tool(server, "create_item", ITEM_ARGUMENTS)
+    sent = mock_gorelo.calls("POST")[0].json
+    assert sent["Sku"] == f"{RUN}-sku" and "Manufacturer" not in sent
+    assert guard.writes_allowed == 1 and not guard.tripped
+
+
+async def test_the_create_item_tool_is_stopped_before_a_request_leaves_when_it_names_a_manufacturer(server_factory, mock_gorelo, guard):
+    mock_gorelo.on("POST", "/v1/items", envelope({"Id": NEW_ITEM}))
+    server = server_factory(event_hooks={"request": [guard]}, destructive=True)
+    text = await call_tool_error(server, "create_item", {**ITEM_ARGUMENTS, "manufacturer": "Acme"})
+    assert NO_MANUFACTURER in text and mock_gorelo.requests == [] and guard.tripped
+
+
+async def test_the_update_item_tool_is_stopped_before_the_patch_leaves_when_it_names_or_clears_a_manufacturer(server_factory, mock_gorelo, guard):
+    mock_gorelo.on("PATCH", f"/v1/items/{ITEM}", envelope({"Id": ITEM}))
+    server = server_factory(event_hooks={"request": [guard]}, destructive=True)
+    # clear_fields=["manufacturer"] sends an empty string, which only clears the link on a PATCH (published text); the harness
+    # never sets a manufacturer, so it has none to clear and the guard refuses that too
+    for arguments in ({"manufacturer": "Acme"}, {"clear_fields": ["manufacturer"]}):
+        text = await call_tool_error(server, "update_item", {"item_id": ITEM, **arguments})
+        assert NO_MANUFACTURER in text
+    assert mock_gorelo.requests == []
+
+
+# -- the module docstring ---------------------------------------------------------------------------------------------------------
+
+
+def test_the_guard_docstring_describes_the_1_7_5_rules():
+    text = " ".join(guard_module.__doc__.split())
+    for said in (
+        "no header is allowlisted, so the Idempotency-Key header of POST /tickets (a header, not a body field: published text of "
+        "contract 732a9fee8c84) needs no rule and changes no verdict",
+        "SourceId, if present, a JSON integer (not a boolean, not text), and with SourceId 2 (Email) or 4 (Chat) the same audience rule "
+        "WHATEVER SendTicketCreatedEmail says, because Gorelo sends the ticket created email for those two sources even when the flag is false",
+        "a run-created contact is not enough",
+        "a ticket with no contact and no CC emails nobody and stays allowed",
+        "SendEmail, if present, a JSON boolean, and it relaxes nothing: the guard never trusts a flag to hold an email back, so a public "
+        "comment needs the operator audience whatever SendEmail says, and a side conversation or approval comment keeps its ConversationId rule",
+        "PATCH /tickets/{ticketId}/comments/{commentId} run-created ticket and a comment THIS RUN created, recorded under that ticket "
+        "(manifest kind comment, details ticket_id: a comment recorded under another ticket is refused)",
+        "Attachments absent, null or an empty list (no file is attached to an edited comment); no other field. No area opens it.",
+        "Gorelo edits only a private note: for a public comment it answered 409, code 070206, and changed nothing (measured 2026-12-15), "
+        "and the published text says the same of a side conversation or approval comment",
+        "DisplayNumber, if present, text that starts with the run id and nothing else (null, an empty string, a non-string and other text "
+        "are refused): a display number must be unused among ALL invoices of the account, Void and Deleted ones included",
+        "POST /items, PATCH /items/{itemId} Manufacturer absent or null, never any text",
+        "the API has no operation to remove one",
+        "Sku stays free",
+    ):
+        assert said in text, said
+    assert "the live harness updates InvoiceDate, DueDate, Reference, DisplayNumber" not in text  # that wording is a message, not documentation
+    assert "DisplayNumber (text that starts with the run id, never null or blank: a display number stays taken for good)" in text

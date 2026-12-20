@@ -11,7 +11,7 @@ uv run --frozen python scripts/gen_tool_catalog.py
 
 `tests/test_tool_catalog.py` fails when the committed file differs from a fresh generation.
 
-The registry holds 165 tools in 8 toolsets. A server started with the default settings (toolsets core, tickets, time, billing, uptime; GORELO_ENABLE_DESTRUCTIVE off, so no gated tool: no delete or void tool, no `remove_document_related_item`, no `create_approved_invoice`, no `approve_invoice`, no `create_contract`, no `update_contract` and no `share_document`) registers 102 of them.
+The registry holds 166 tools in 8 toolsets. A server started with the default settings (toolsets core, tickets, time, billing, uptime; GORELO_ENABLE_DESTRUCTIVE off, so no gated tool: no delete or void tool, no `remove_document_related_item`, no `create_approved_invoice`, no `approve_invoice`, no `create_contract`, no `update_contract` and no `share_document`) registers 103 of them.
 
 How to read it:
 
@@ -26,14 +26,14 @@ How to read it:
 | Toolset | Default | Tools | read | write | destructive |
 |---|---|---|---|---|---|
 | core | yes | 56 | 35 | 17 | 4 |
-| tickets | yes | 21 | 13 | 7 | 1 |
+| tickets | yes | 22 | 13 | 8 | 1 |
 | time | yes | 7 | 4 | 2 | 1 |
 | billing | yes | 26 | 12 | 7 | 7 |
 | uptime | yes | 6 | 2 | 3 | 1 |
 | projects | no | 25 | 12 | 11 | 2 |
 | forms | no | 3 | 2 | 1 | 0 |
 | documents | no | 21 | 10 | 9 | 2 |
-| Total | | 165 | 90 | 57 | 18 |
+| Total | | 166 | 90 | 58 | 18 |
 
 ## core
 
@@ -86,7 +86,7 @@ In the default set.
 | `list_org_users` | read | `GET /v1/organization/users` | none | List users (technicians); without status_ids Gorelo lists Pending and Active. |
 | `list_policies` | read | `GET /v1/assets/policies` | none | List the monitoring policies one page per call, highest Priority first (the app's order); returns {items, has_more, next_cursor, total_count, ...}. |
 | `list_scripts` | read | `GET /v1/scripts` | none | List the active scripts in the provider's library, one page per call; returns {items, has_more, next_cursor, ...}. |
-| `post_alert` | write | `POST /v1/alerts` | `name`, `client_id`, `resource`, `severity` | Post an external alert for a client's resource; returns {"ok": true} when Gorelo accepts it. |
+| `post_alert` | write | `POST /v1/alerts`, `GET /v1/alerts/{alertId}` | `name`, `client_id`, `resource`, `severity` | Post an external alert for a client's resource; returns the new alert, read back by its Id. |
 | `search_agents` | read | `GET /v1/assets/agents` | none | Find agents (managed devices) by failing security posture, time offline or operating system, scanning all pages. |
 | `set_alert_status` | write (overwrites data) | `PATCH /v1/alerts`, `GET /v1/tickets` | `alert_ids`, `status` | Set the status of 1 to 100 alerts at once (also one alert); returns Gorelo's {UpdatedIds}: the alerts named, in order, then the rest of their stacks. |
 | `update_agent` | write (overwrites data) | `PATCH /v1/assets/agents/{agentAssetId}`, `GET /v1/assets/agents/{agentAssetId}` | `agent_id` | Change fields of one agent (managed device); returns the updated record (read back by id), or {Id, warning} if the read-back fails. |
@@ -124,7 +124,8 @@ In the default set.
 | `search_tickets` | read | `GET /v1/tickets`, `GET /v1/tickets/statuses`, `GET /v1/tickets/types` | none | Find tickets by client, status, priority, type, source, text, dates, lead, contact, tag, group, device or state. |
 | `update_ticket` | write (overwrites data) | `PATCH /v1/tickets/{ticketId}`, `GET /v1/tickets/{ticketId}`, `GET /v1/tickets` | `ticket_id` | Change fields of a ticket and return its full record. |
 | `update_ticket_approval` | write (overwrites data) | `PATCH /v1/tickets/{ticketId}/approvals/{approvalId}`, `GET /v1/tickets/{ticketId}/approvals/{approvalId}`, `GET /v1/tickets` | `ticket_id`, `approval_id`, `name` | Rename an approval on a ticket and return the stored approval. |
-| `upload_attachment` | write | `POST /v1/attachments` | `item_type`, `item_id`, `filename` | Upload a file to a ticket, task, project or document; returns name and url to pass, together and unchanged, in a comment's attachments (update_document's for a document; the result's note names the tool). |
+| `update_ticket_comment` | write (overwrites data) | `PATCH /v1/tickets/{ticketId}/comments/{commentId}`, `GET /v1/tickets/{ticketId}/comments/{commentId}`, `GET /v1/tickets` | `ticket_id`, `comment_id` | Edit a PRIVATE note on a ticket and return the stored comment. |
+| `upload_attachment` | write | `POST /v1/attachments` | `item_type`, `item_id`, `filename` | Upload a file to a ticket, task, project or document; returns id, name and url: pass {"id": id} (name optional, renames the file) as an entry of a comment's attachments (update_document's for a document; the result's note names the tool), name and url only as a fallback. |
 
 ## time
 
@@ -152,7 +153,7 @@ In the default set.
 | `create_invoice` | write | `POST /v1/invoices`, `GET /v1/invoices/{invoiceId}`, `GET /v1/taxes` | `client_id`, `line_items` | Create a DRAFT invoice for a client from catalog items and return it with its lines and totals. |
 | `create_item` | write | `POST /v1/items`, `GET /v1/items/{itemId}` | `type`, `name` | Create a product or a bundle and return it. |
 | `create_product_charge` | write | `POST /v1/product-charges`, `GET /v1/product-charges/{productChargeId}`, `GET /v1/tickets` | `item_id`, `quantity` | Charge a catalog product or bundle to ONE ticket or ONE project task and return the created charge. |
-| `delete_invoice` | destructive (only when GORELO_ENABLE_DESTRUCTIVE=1 or lists it by name) | `GET /v1/invoices`, `DELETE /v1/invoices/{invoiceId}` | `invoice_number`, `expected_status` | Delete a Draft invoice or void an Approved one, by invoice number, only on the user's request. |
+| `delete_invoice` | destructive (only when GORELO_ENABLE_DESTRUCTIVE=1 or lists it by name) | `GET /v1/invoices`, `GET /v1/invoices/{invoiceId}`, `DELETE /v1/invoices/{invoiceId}` | `expected_status` | Delete a Draft invoice or void an Approved one, only on the user's request. |
 | `delete_item` | destructive (only when GORELO_ENABLE_DESTRUCTIVE=1 or lists it by name) | `DELETE /v1/items/{itemId}` | `item_id` | Delete one catalog item by Id. |
 | `delete_product_charge` | destructive (only when GORELO_ENABLE_DESTRUCTIVE=1 or lists it by name) | `DELETE /v1/product-charges/{productChargeId}` | `product_charge_id` | Remove one product charge from its ticket or task and return {Id}. |
 | `export_invoice_pdf` | write | `GET /v1/invoices/{invoiceId}/pdf` | `invoice_id` | Download one invoice PDF (5 MB cap): a short summary plus the PDF as an embedded file. |

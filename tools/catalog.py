@@ -27,7 +27,14 @@ is created: update_item never sends TypeId, because Gorelo answers 400 if that f
 POST and PATCH answer with only the item Id, so create_item and update_item read the record back with
 reread_after_write. update_item is the one tool here that can clear stored data: free text and ids only
 through clear_fields (an empty string or 0 on the wire), a bundle's sub-items only through clear_fields
-too, and name, number, unit_cost, unit_price and status never.
+too, and name, unit_cost, unit_price and status never.
+
+Number and Sku (published text of 2026-12-12, contract 359395fc669e, not probed live): Gorelo no longer writes a product
+number. A Number sent on create or update silently becomes the SKU (or is dropped when the item has a SKU or a Sku is sent),
+so the tools offer no number parameter: sku is the field to set, for a product or a bundle (unique in the catalog or among
+the items of one client, ignoring case). Reads still show the Number an old item was saved with. Manufacturer is matched by
+Gorelo to its Manufacturers list ignoring case, spaces and punctuation and read back in the list's spelling; these tools
+compare no sent value with the read-back, so that spelling never raises a false error.
 
 Money (contract e15cb5a18ec2): a unit price may be negative, for a discount or credit line, on create and on update,
 so unit_price accepts any finite number. A unit cost may not: the update text says a negative UnitCost is a 400 and the
@@ -114,7 +121,6 @@ LIST_FIELD_MAP = {**FILTER_FIELDS, "page_size": "PageSize", "cursor": "Cursor"}
 # Body fields that CreateItemCommand and UpdateItemCommand share.
 ITEM_BODY = {
     "name": "Name",
-    "number": "Number",
     "description": "Description",
     "category_id": "CategoryId",
     "subcategory_id": "SubcategoryId",
@@ -136,7 +142,7 @@ CREATE_FIELDS = {"type": "TypeId", **ITEM_BODY}
 # There is deliberately no TypeId here: a PATCH that carries it, even as null, is a 400.
 UPDATE_FIELDS = {**ITEM_BODY, "status": "StatusId"}
 
-PRODUCT_ONLY = ("sku", "part_number", "manufacturer", "unit_cost")
+PRODUCT_ONLY = ("part_number", "manufacturer", "unit_cost")
 BUNDLE_ONLY = ("sub_items", "show_sub_items_on_invoice", "show_sub_item_descriptions_on_invoice")
 
 # What update_item may clear, and what Gorelo expects on the wire for each: "" for free text (the
@@ -272,7 +278,7 @@ def _required_text(param: str, value: Any) -> str:
 
 
 def _fixed_text(param: str, value: Any) -> Any:
-    """Name and number: Gorelo cannot clear them, so a blank is an error whatever the tool offers."""
+    """The name: Gorelo cannot clear it, so a blank is an error whatever the tool offers."""
     if isinstance(value, str) and not value.strip():
         raise ValueError(f"{param}: must not be blank; Gorelo cannot clear it, omit it to keep the current value")
     return value
@@ -496,7 +502,6 @@ async def create_item(
     ctx: Context,
     type: Annotated[Literal["product", "bundle"], Field(description="Cannot be changed later.")],
     name: Annotated[str, Field(description="Display name.")],
-    number: Annotated[str | None, Field(description="Product number.")] = None,
     description: Annotated[str | None, Field(description="Free text.")] = None,
     category_id: Annotated[StrictId | None, Field(description="From list_item_categories.")] = None,
     subcategory_id: Annotated[
@@ -512,9 +517,15 @@ async def create_item(
     ] = None,
     tax_id: Annotated[StrictId | None, Field(description="From list_taxes.")] = None,
     external_product_id: Annotated[str | None, Field(description="Accounting system id.")] = None,
-    sku: Annotated[str | None, Field(description="Products only.")] = None,
+    sku: Annotated[str | None, Field(description="SKU of a product or bundle, unique in the catalog or among one client's items, ignoring case. The old Number is no longer writable: set sku.")] = None,
     part_number: Annotated[str | None, Field(description="Products only.")] = None,
-    manufacturer: Annotated[str | None, Field(description="Products only.")] = None,
+    manufacturer: Annotated[
+        str | None,
+        Field(
+            description="Products only. Matched to the Manufacturers list ignoring case, spaces and punctuation, "
+            "taking its spelling; an unknown name is added to the list."
+        ),
+    ] = None,
     unit_cost: Annotated[float | None, Strict(), Field(description="Products only, 0 or more.")] = None,
     sub_items: Annotated[
         list[SubItem] | None,
@@ -534,7 +545,6 @@ async def create_item(
     if type not in ITEM_TYPE_IDS:
         raise ValueError(f"type: must be one of {', '.join(repr(name) for name in ITEM_TYPE_IDS)}, got {type!r}")
     given = {
-        "sku": sku,
         "part_number": part_number,
         "manufacturer": manufacturer,
         "unit_cost": unit_cost,
@@ -550,7 +560,6 @@ async def create_item(
         {
             "type": ITEM_TYPE_IDS[type],
             "name": _required_text("name", name),
-            "number": non_empty("number", number),
             "description": non_empty("description", description),
             "category_id": _opt_id("category_id", category_id),
             "subcategory_id": _opt_id("subcategory_id", subcategory_id),
@@ -601,11 +610,16 @@ async def update_item(
     ctx: Context,
     item_id: Annotated[str, Field(description="GUID (list_items).")],
     name: Annotated[str | None, Field(description="New name.")] = None,
-    number: Annotated[str | None, Field(description="New product number.")] = None,
     description: Annotated[str | None, Field(description="New description.")] = None,
-    sku: Annotated[str | None, Field(description="Products only.")] = None,
+    sku: Annotated[str | None, Field(description="SKU of a product or bundle, unique in the catalog or one client's items, ignoring case. To clear use clear_fields. Old Number is not writable: set sku.")] = None,
     part_number: Annotated[str | None, Field(description="Products only.")] = None,
-    manufacturer: Annotated[str | None, Field(description="Products only.")] = None,
+    manufacturer: Annotated[
+        str | None,
+        Field(
+            description="Products only. Matched to the Manufacturers list ignoring case, spaces and punctuation, "
+            "taking its spelling; an unknown name is added to the list."
+        ),
+    ] = None,
     vendor: Annotated[str | None, Field(description="New vendor.")] = None,
     external_product_id: Annotated[str | None, Field(description="Accounting system id.")] = None,
     category_id: Annotated[StrictId | None, Field(description="From list_item_categories.")] = None,
@@ -661,7 +675,6 @@ async def update_item(
     removing = guids("remove_sub_item_ids", non_empty("remove_sub_item_ids", remove_sub_item_ids))
     values = {
         "name": _fixed_text("name", name),
-        "number": _fixed_text("number", number),
         "unit_cost": _amount("unit_cost", unit_cost),
         "unit_price": _amount("unit_price", unit_price, may_be_negative=True),
         "status": _pick("status", status, ITEM_STATUS_IDS),

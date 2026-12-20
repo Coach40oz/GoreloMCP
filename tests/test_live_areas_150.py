@@ -322,7 +322,7 @@ class Fake150(FakeGorelo):
     # -- items with a tax, invoices with taxes and the PATCH
 
     def post_item(self, q):
-        answer = self.post_thing(q, self.items, "Item")
+        answer = FakeGorelo.post_item(self, q)  # the Sku, the null Number, the type and the sub-items
         self.items[answer["Data"]["Id"]]["TaxId"] = q.json.get("TaxId")
         return answer
 
@@ -374,6 +374,10 @@ class Fake150(FakeGorelo):
             if status == 1:
                 self.retotal(invoice)
                 invoice["Status"] = {"Id": 3 if invoice["Total"] == 0 else 5, "Name": "Paid" if invoice["Total"] == 0 else "Approved"}
+        if body.get("DisplayNumber") is not None:  # the invoices area renames its second Draft; a taken number is refused
+            refused = self.rename_invoice(invoice, body["DisplayNumber"])
+            if refused is not None:
+                return refused
         for key in ("InvoiceDate", "DueDate"):
             if body.get(key) is not None:
                 invoice[key] = body[key][:10]

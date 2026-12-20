@@ -37,7 +37,7 @@ gated tools (`GORELO_ENABLE_DESTRUCTIVE`, off by default, and each call also nee
 the delete and void tools (`delete_contact` among them), `create_approved_invoice`, `approve_invoice`, `create_contract` and `update_contract` (a contract can make Gorelo approve and email recurring invoices on its own), `remove_document_related_item`, which removes
 a related item from a document, and `share_document`, which makes a document readable outside Gorelo. You can enable them one by one by listing their names. Scope the key
 minimally: give it only the areas you use, and do not grant Project, Forms or Documents unless you
-enable those toolsets. Some operations can never be called whatever the key allows (client,
+enable those toolsets. Optional: Gorelo's published API description lists `AllowedIpRanges` for API keys, the IP addresses and CIDR ranges a key may be used from (empty means any IP). If Gorelo lets you set it when you create the key, limiting the key to the address your server reaches Gorelo from is one more limit on a leaked key. This server never creates or changes keys, so it is something you do in Gorelo, and a wrong range locks the server out: every tool call fails until the key is replaced. Some operations can never be called whatever the key allows (client,
 ticket, asset and contract deletes, and creating or revoking API keys (`POST /v1/api-keys`
 and `DELETE /v1/api-keys/{apiKeyId}`); see `docs/why/03-forbidden-and-gated-operations.txt`).
 Deleting a contact is possible only through the gated `delete_contact`.

@@ -382,7 +382,7 @@ async def list_clients(
     cursor: Annotated[str | None, Field(description="next_cursor from the previous call.")] = None,
 ) -> dict:
     """List clients one page per call; returns {items, has_more, next_cursor, total_count, ...}.
-    Archived clients are left out unless status_ids asks for status 4; deleted clients are never listed. Rows carry GroupIds but leave out CustomProperties: get_client has them. Paging: pass next_cursor as cursor, same filters, until has_more is false.
+    Archived clients are left out unless status_ids asks for status 4; deleted clients are never listed. Rows carry GroupIds and the main phone (Phone, PhoneCountryCode, PhoneExt: the phone of the default location, null when it has none) but leave out CustomProperties: get_client has them. Paging: pass next_cursor as cursor, same filters, until has_more is false.
     """
     keyword = non_empty("query", query)
     ids = csv_ids("status_ids", _statuses("status_ids", status_ids))
@@ -428,7 +428,7 @@ async def get_client(
     client_id: Annotated[StrictId, Field(description="Client id (list_clients).")],
 ) -> dict:
     """Get one client by id; returns Gorelo's client record.
-    The record includes GroupIds (the groups the client is subscribed to) and CustomProperties (each client custom field: Id, Name, Type, Value, IsSet true when a value is saved, IsHidden true when the Value is hidden from the API and always null). A deleted client is a 404 like an unknown id; an Archived client is returned.
+    The record includes GroupIds (the groups the client is subscribed to), the main phone (Phone, PhoneCountryCode, PhoneExt: the phone of the default location, null when it has none) and CustomProperties (each client custom field: Id, Name, Type, Value, IsSet true when a value is saved, IsHidden true when the Value is hidden from the API and always null). A deleted client is a 404 like an unknown id; an Archived client is returned.
     """
     cid = positive_id("client_id", client_id)
     record = await client_of(ctx).get_one(GET_OP, path_params={"clientId": cid}, tool="get_client")
