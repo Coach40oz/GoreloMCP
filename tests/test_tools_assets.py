@@ -50,6 +50,11 @@ TOOLS = {
         ["client_ids", "status_ids", "query", "posture_failing", "offline_days", "os", "limit", "view"],
         [],
     ),
+    "client_device_report": (
+        ["GET /v1/assets/agents", "GET /v1/assets/agents/{agentAssetId}/patches/available"],
+        ["client_id", "offline_days", "include_pending_updates"],
+        ["client_id"],
+    ),
     "get_agent": (["GET /v1/assets/agents/{agentAssetId}"], ["agent_id"], ["agent_id"]),
     **{
         name: ([f"GET /v1/assets/agents/{{agentAssetId}}{suffix}"], ["agent_id"], ["agent_id"])
@@ -1068,11 +1073,49 @@ async def test_search_agents_with_no_match_is_an_empty_answer_with_its_scan(serv
     assert result["truncated"] is False and result["complete_scan"] is True
 
 
-async def test_search_agents_needs_at_least_one_row_condition(server, mock_gorelo, clock):
-    for arguments in ({}, {"client_ids": [9101], "status_ids": [2], "query": "HOST", "limit": 5, "view": "full"}):
+async def test_search_agents_refuses_only_when_nothing_narrows_the_scan(server, mock_gorelo, clock):
+    for arguments in ({}, {"status_ids": [2], "limit": 5, "view": "full"}):
         text = await call_tool_error(server, "search_agents", arguments)
-        assert text == "posture_failing, offline_days and os: give at least one of them (without a row condition use list_agents)"
+        assert text == (
+            "nothing narrows the search: give a row condition (posture_failing, offline_days or os), or client_ids or "
+            "query to list one client's or one name's devices; for a plain page of devices use list_agents"
+        )
     assert mock_gorelo.requests == [] and clock == []
+
+
+async def test_search_agents_with_only_client_ids_returns_every_device_of_the_client_in_the_summary_view(
+    server, mock_gorelo, clock
+):
+    pages = [[full_row(1), offline_row(2, ago(days=30))], [full_row(3, Os="MacOS")]]
+    mock_gorelo.on("GET", AGENTS, paged_responder(pages, total_count=3))
+    result = await call_tool(server, "search_agents", {"client_ids": [9101]})
+    assert [r.query for r in mock_gorelo.requests] == [
+        {"ClientIds": "9101", "PageSize": "200"}, {"ClientIds": "9101", "PageSize": "200", "Cursor": "c1"}
+    ]
+    assert ids_of(result) == [uid(1), uid(2), uid(3)]
+    assert (result["matched"], result["scanned"], result["count"], result["total_count"]) == (3, 3, 3, 3)
+    assert (result["truncated"], result["complete_scan"]) == (False, True) and "note" not in result
+    assert "Cpu" not in result["items"][0] and "SecurityPosture" in result["items"][0]  # the summary view
+    assert result["filters"] == {"client_ids": [9101], "limit": 100}
+
+
+async def test_search_agents_with_only_query_returns_every_matching_device_and_still_honours_limit(
+    server, mock_gorelo, clock
+):
+    mock_gorelo.on("GET", AGENTS, paged_envelope([full_row(1), full_row(2), full_row(3)]))
+    result = await call_tool(server, "search_agents", {"query": "HOST", "limit": 2})
+    assert mock_gorelo.last.query == {"Query": "HOST", "PageSize": "200"}
+    assert ids_of(result) == [uid(1), uid(2)]
+    assert (result["matched"], result["count"], result["truncated"]) == (3, 2, True)
+    assert "3 agents matched and 2 are returned" in result["note"]
+    assert clock == []  # no offline_days, so the clock is never read
+
+
+async def test_search_agents_with_an_empty_client_ids_list_is_still_refused_by_name(server, mock_gorelo, clock):
+    assert "client_ids: expected at least one id, got an empty list" in await call_tool_error(
+        server, "search_agents", {"client_ids": []}
+    )
+    assert mock_gorelo.requests == []
 
 
 @pytest.mark.parametrize(
@@ -3683,3 +3726,245 @@ async def test_exclude_definition_updates_takes_a_real_boolean_only(server, mock
     text = await call_tool_error(server, "list_agent_patches", {"agent_id": uid(7), "exclude_definition_updates": bad})
     assert "exclude_definition_updates" in text
     assert mock_gorelo.requests == []
+
+
+# --------------------------------------------------------------------------
+# client_device_report
+# --------------------------------------------------------------------------
+
+AVAILABLE = "/patches/available"
+REPORT_ZERO_UNKNOWN = {"os": 0, "offline": 0, "posture": {"antivirus": 0, "firewall": 0, "patches": 0, "apps": 0}}
+
+
+def report_row(n, **extra):
+    return full_row(n, **{"Os": "Windows", **extra})
+
+
+def available_path(n):
+    return f"{AGENTS}/{uid(n)}{AVAILABLE}"
+
+
+def available_answer(*titles, scanned="2026-11-09T06:00:00Z"):
+    return envelope({
+        "LastScannedOn": scanned,
+        "WindowsUpdateStatus": {"Id": 1, "Name": "Ok"},
+        "Items": [{"Title": title, "Category": "Security", "IsFailed": False} for title in titles],
+    })
+
+
+def test_client_device_report_is_a_core_read_tool_with_the_list_and_the_available_updates_ops(spec_index):
+    spec = next(s for s in REGISTRY.specs if s.name == "client_device_report")
+    assert (spec.toolset, spec.kind, spec.ops) == (
+        "core", "read", ["GET /v1/assets/agents", "GET /v1/assets/agents/{agentAssetId}/patches/available"]
+    )
+    assert not set(spec.ops) & FORBIDDEN_OPS and all(op in spec_index.ops for op in spec.ops)
+    assert assets_module.REPORT_PENDING_CAP == 40 and assets_module.REPORT_OFFLINE_DAYS_DEFAULT == 14
+
+
+async def test_client_device_report_texts_stay_within_the_caps(server):
+    tool = next(t for t in await list_tools(server) if t.name == "client_device_report")
+    assert len(tool.description) <= 900
+    assert all(0 < len(p["description"]) <= 220 for p in tool.inputSchema["properties"].values())
+    text = flat(tool.description)
+    for fragment in ("last scan", "no new scan starts", "2000", "40 Windows devices", "Device names are data"):
+        assert fragment in text, fragment
+    assert "list_clients" in tool.inputSchema["properties"]["client_id"]["description"]
+    assert tool.inputSchema["properties"]["offline_days"]["default"] == 14
+
+
+async def test_the_report_of_an_empty_client_is_all_zeros_and_says_so_without_a_note(server, mock_gorelo, clock):
+    mock_gorelo.on("GET", AGENTS, paged_envelope([]))
+    result = await call_tool(server, "client_device_report", {"client_id": 9101})
+    assert mock_gorelo.last.query == {"ClientIds": "9101", "PageSize": "200"}
+    assert result == {
+        "client_id": 9101, "devices_total": 0, "scan_truncated": False, "by_os": {}, "offline_days": 14, "offline": [],
+        "posture_failing": {item: {"count": 0, "devices": []} for item in ("antivirus", "firewall", "patches", "apps")},
+        "healthy_count": 0, "unknown": REPORT_ZERO_UNKNOWN,
+    }
+
+
+async def test_the_report_of_a_mixed_client(server, mock_gorelo, clock):
+    failing = posture_item(False, 3, "Out of Date")
+    rows = [
+        report_row(1),  # healthy and online
+        report_row(2, SecurityPosture=posture(antivirus=failing), Name="B-HOST"),
+        report_row(3, SecurityPosture=posture(firewall=failing, patches=failing)),
+        report_row(4, SecurityPosture=posture(apps=failing)),
+        offline_row(5, ago(days=20), Os="Windows"),
+        offline_row(6, ago(days=3), Os="MacOS", SecurityPosture=posture()),  # not seen for 3 days: still inside 14
+        offline_row(7, ago(days=40), Os="Linux", Name="A-HOST"),
+        report_row(8, Os=""),  # no usable Os
+        report_row(9, SecurityPosture={"Antivirus": posture_item()}),  # three items missing
+        offline_row(10, None, Os="Windows"),  # not Online and no disconnect time
+    ]
+    mock_gorelo.on("GET", AGENTS, paged_envelope(rows))
+    result = await call_tool(server, "client_device_report", {"client_id": 9101})
+    assert (result["devices_total"], result["scan_truncated"], result["offline_days"]) == (10, False, 14)
+    assert result["by_os"] == {"Linux": 1, "MacOS": 1, "Windows": 7}
+    assert result["offline"] == [
+        {"id": uid(7), "name": "A-HOST", "last_seen": ago(days=40), "days_offline": 40},
+        {"id": uid(5), "name": "HOST-05", "last_seen": ago(days=20), "days_offline": 20},
+    ]
+    posture_out = result["posture_failing"]
+    ref = lambda n, name=None: {"id": uid(n), "name": name or f"HOST-{n:02d}"}  # noqa: E731
+    assert posture_out["antivirus"] == {"count": 1, "devices": [ref(2, "B-HOST")]}
+    assert posture_out["firewall"] == {"count": 1, "devices": [ref(3)]}
+    assert posture_out["patches"] == {"count": 1, "devices": [ref(3)]}
+    assert posture_out["apps"] == {"count": 1, "devices": [ref(4)]}
+    # healthy: 1, 6 and 8 (online or seen inside the window, no failing item, nothing unreadable; 8 only lacks an Os)
+    assert result["healthy_count"] == 3
+    assert result["unknown"] == {"os": 1, "offline": 1, "posture": {"antivirus": 0, "firewall": 1, "patches": 1, "apps": 1}}
+    assert "unknown counts the devices whose row lacks a usable field" in result["note"]
+    assert "pending_updates" not in result
+    assert [r.path for r in mock_gorelo.requests] == [AGENTS]
+
+
+async def test_the_offline_window_follows_offline_days_and_a_row_without_status_is_unknown(server, mock_gorelo, clock):
+    rows = [offline_row(1, ago(days=10)), offline_row(2, ago(days=2)), report_row(3, Status=None)]
+    mock_gorelo.on("GET", AGENTS, paged_envelope(rows))
+    result = await call_tool(server, "client_device_report", {"client_id": 9101, "offline_days": 7})
+    assert [d["id"] for d in result["offline"]] == [uid(1)] and result["offline_days"] == 7
+    assert result["healthy_count"] == 1 and result["unknown"]["offline"] == 1
+
+
+async def test_a_cut_scan_is_said_loudly_in_the_flag_and_the_note(server, mock_gorelo, clock):
+    def page(start):
+        return [report_row(start + i) for i in range(200)]
+
+    pages = [page(1 + 200 * index) for index in range(11)]
+    mock_gorelo.on("GET", AGENTS, paged_responder(pages, total_count=2200))
+    result = await call_tool(server, "client_device_report", {"client_id": 9101})
+    assert (result["devices_total"], result["scan_truncated"]) == (2000, True)
+    assert result["note"].startswith("SCAN CUT: only the first 2000 agents of 2200 were read (cap 2000)")
+    assert result["healthy_count"] == 2000
+
+
+async def test_a_total_that_differs_from_the_rows_read_is_reported_by_the_report(server, mock_gorelo, clock):
+    mock_gorelo.on("GET", AGENTS, paged_envelope([report_row(1)], total_count=3))
+    result = await call_tool(server, "client_device_report", {"client_id": 9101})
+    assert "Gorelo reported 3 agents but 1 rows were read" in result["note"]
+
+
+@pytest.mark.parametrize(
+    "arguments, fragment",
+    [
+        ({}, "client_id"),
+        ({"client_id": 0}, "client_id"),
+        ({"client_id": True}, "client_id"),
+        ({"client_id": [9101]}, "client_id"),
+        ({"client_id": "9101"}, "client_id"),
+        ({"client_id": 9101, "offline_days": 0}, "offline_days: must be a whole number from 1 to 3650"),
+        ({"client_id": 9101, "offline_days": 3651}, "offline_days: must be a whole number from 1 to 3650"),
+        ({"client_id": 9101, "offline_days": "7"}, "offline_days"),
+        ({"client_id": 9101, "include_pending_updates": "true"}, "include_pending_updates"),
+    ],
+)
+async def test_client_device_report_local_errors_name_the_parameter_and_send_nothing(
+    server, mock_gorelo, clock, arguments, fragment
+):
+    assert fragment in await call_tool_error(server, "client_device_report", arguments)
+    assert mock_gorelo.requests == []
+
+
+async def test_a_gorelo_error_of_the_scan_names_client_id(server, mock_gorelo, clock):
+    mock_gorelo.on("GET", AGENTS, error_envelope(400, [("070101", "Invalid client.", "ClientIds")]))
+    text = await call_tool_error(server, "client_device_report", {"client_id": 9101})
+    assert "client_id" in text and "Invalid client." in text
+
+
+async def test_pending_updates_are_read_one_get_per_device_online_first_then_by_name(server, mock_gorelo, clock):
+    rows = [
+        report_row(1, Name="ZED"),
+        offline_row(2, ago(days=1), Os="Windows", Name="ALPHA"),  # not Online: after the online ones
+        report_row(3, Name="MID"),
+    ]
+    mock_gorelo.on("GET", AGENTS, paged_envelope(rows))
+    mock_gorelo.on("GET", available_path(1), available_answer("KB1", "KB2"))
+    mock_gorelo.on("GET", available_path(2), available_answer())
+    mock_gorelo.on("GET", available_path(3), available_answer("KB3", scanned=None))
+    result = await call_tool(server, "client_device_report", {"client_id": 9101, "include_pending_updates": True})
+    assert [r.path for r in mock_gorelo.requests] == [AGENTS, available_path(3), available_path(1), available_path(2)]
+    assert result["pending_updates"] == [
+        {"id": uid(3), "name": "MID", "last_scanned_on": None, "count": 1, "titles": ["KB3"]},
+        {"id": uid(1), "name": "ZED", "last_scanned_on": "2026-11-09T06:00:00Z", "count": 2, "titles": ["KB1", "KB2"]},
+        {"id": uid(2), "name": "ALPHA", "last_scanned_on": "2026-11-09T06:00:00Z", "count": 0, "titles": []},
+    ]
+    assert result["pending_updates_skipped"] == [] and result["pending_updates_unsupported"] == []
+    assert "note" not in result
+
+
+async def test_pending_updates_stop_at_40_devices_and_name_the_rest(server, mock_gorelo, clock):
+    rows = [report_row(n, Name=f"D{n:03d}") for n in range(1, 43)]
+    mock_gorelo.on("GET", AGENTS, paged_envelope(rows))
+    for n in range(1, 43):
+        mock_gorelo.on("GET", available_path(n), available_answer(f"KB{n}"))
+    result = await call_tool(server, "client_device_report", {"client_id": 9101, "include_pending_updates": True})
+    assert len(mock_gorelo.requests) == 1 + 40
+    assert [d["name"] for d in result["pending_updates"]] == [f"D{n:03d}" for n in range(1, 41)]
+    assert result["pending_updates_skipped"] == [{"id": uid(41), "name": "D041"}, {"id": uid(42), "name": "D042"}]
+    assert "40 devices (cap 40); 2 are listed in pending_updates_skipped and were NOT read" in result["note"]
+
+
+async def test_exactly_40_devices_skip_nothing(server, mock_gorelo, clock):
+    rows = [report_row(n) for n in range(1, 41)]
+    mock_gorelo.on("GET", AGENTS, paged_envelope(rows))
+    for n in range(1, 41):
+        mock_gorelo.on("GET", available_path(n), available_answer())
+    result = await call_tool(server, "client_device_report", {"client_id": 9101, "include_pending_updates": True})
+    assert len(result["pending_updates"]) == 40 and result["pending_updates_skipped"] == []
+
+
+async def test_online_devices_use_the_cap_before_offline_ones(server, mock_gorelo, clock):
+    rows = [offline_row(n, ago(days=1), Os="Windows", Name=f"A{n:03d}") for n in range(1, 4)]
+    rows += [report_row(n, Name=f"Z{n:03d}") for n in range(4, 44)]
+    mock_gorelo.on("GET", AGENTS, paged_envelope(rows))
+    for n in range(4, 44):
+        mock_gorelo.on("GET", available_path(n), available_answer())
+    result = await call_tool(server, "client_device_report", {"client_id": 9101, "include_pending_updates": True})
+    assert {d["id"] for d in result["pending_updates"]} == {uid(n) for n in range(4, 44)}
+    assert [d["id"] for d in result["pending_updates_skipped"]] == [uid(1), uid(2), uid(3)]
+
+
+async def test_a_device_that_is_not_windows_is_not_asked_and_is_listed(server, mock_gorelo, clock):
+    rows = [report_row(1), report_row(2, Os="MacOS", OsName="macOS", OsType="MacOS Workstation")]
+    mock_gorelo.on("GET", AGENTS, paged_envelope(rows))
+    mock_gorelo.on("GET", available_path(1), available_answer())
+    result = await call_tool(server, "client_device_report", {"client_id": 9101, "include_pending_updates": True})
+    assert [r.path for r in mock_gorelo.requests] == [AGENTS, available_path(1)]
+    assert result["pending_updates_unsupported"] == [{"id": uid(2), "name": "HOST-02", "os": "MacOS"}]
+    assert "1 devices are not Windows and were not asked" in result["note"]
+
+
+async def test_a_device_whose_os_fields_are_all_blank_is_unknown_and_is_read_not_called_not_windows(server, mock_gorelo, clock):
+    rows = [
+        report_row(1, Name="BLANK", Os="", OsName="  ", OsType=""),  # blank text is no OS text: unknown for by_os, so it is read
+        report_row(2, Name="NONE", Os=None, OsName=None, OsType=None),
+        report_row(3, Name="MAC", Os="MacOS", OsName="macOS", OsType="MacOS Workstation"),
+    ]
+    mock_gorelo.on("GET", AGENTS, paged_envelope(rows))
+    mock_gorelo.on("GET", available_path(1), available_answer("KB1"))
+    mock_gorelo.on("GET", available_path(2), available_answer("KB2"))
+    result = await call_tool(server, "client_device_report", {"client_id": 9101, "include_pending_updates": True})
+    assert result["unknown"]["os"] == 2 and result["by_os"] == {"MacOS": 1}
+    assert {d["id"] for d in result["pending_updates"]} == {uid(1), uid(2)}  # blank is read like null
+    assert [d["id"] for d in result["pending_updates_unsupported"]] == [uid(3)]
+    assert sorted(r.path for r in mock_gorelo.requests) == sorted([AGENTS, available_path(1), available_path(2)])
+
+
+async def test_a_failed_per_device_read_fails_the_call_and_names_the_device(server, mock_gorelo, clock):
+    rows = [report_row(1, Name="FIRST"), report_row(2, Name="SECOND")]
+    mock_gorelo.on("GET", AGENTS, paged_envelope(rows))
+    mock_gorelo.on("GET", available_path(1), available_answer("KB1"))
+    mock_gorelo.on("GET", available_path(2), error_envelope(400, [("070101", "Not supported for this device.", "DeviceId")]))
+    text = await call_tool_error(server, "client_device_report", {"client_id": 9101, "include_pending_updates": True})
+    assert f"'SECOND' ({uid(2)})" in text and "no report is returned" in text
+    assert "Not supported for this device." in text and "reported as zero" in text
+
+
+async def test_a_pending_updates_answer_without_an_item_list_fails_the_call_instead_of_reporting_zero(
+    server, mock_gorelo, clock
+):
+    mock_gorelo.on("GET", AGENTS, paged_envelope([report_row(1, Name="ONLY")]))
+    mock_gorelo.on("GET", available_path(1), envelope({"LastScannedOn": None}))
+    text = await call_tool_error(server, "client_device_report", {"client_id": 9101, "include_pending_updates": True})
+    assert f"'ONLY' ({uid(1)})" in text and "Items" in text

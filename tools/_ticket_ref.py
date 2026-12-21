@@ -12,6 +12,13 @@ is looked up with GET /v1/tickets and the Query filter: the rows whose Number or
 LOOKUP_MAX_PAGES pages of LOOKUP_PAGE_SIZE tickets. No match, several matches and an inconclusive walk are ValueErrors that
 name `param` and say which ticket GUID, number or display number to pass instead.
 
+Since 2.0.0 a number or display number that resolved to exactly one ticket is remembered in process for 24 hours (at most 2000
+entries, the oldest dropped; never a miss or an ambiguous result; one process serves one Gorelo account, so the key is the
+normalised reference alone). resolve_ticket_id answers from it with no request. A tool that sends its first request with the GUID
+goes through call_with_ticket: a 404 on a GUID that came from the cache forgets that reference and resolves once more through
+the list (forget_ticket_reference); a second 404 is reported as it is. A tool that only calls resolve_ticket_id gets the cache hit
+and reports a 404 as before.
+
 Whitespace around the reference is trimmed on purpose (a pasted " TCK-1234 " or a GUID copied with a trailing newline is
 the same reference), so a GUID with spaces around it is a GUID. The shared guid() helper trims nothing; this module does
 it first.
@@ -38,7 +45,9 @@ refused locally never spends a lookup request.
 """
 
 import re
-from typing import Any
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any, TypeVar
 
 from gorelo_client import GoreloAPIError, GoreloClient
 from tools._common import GUID_EXAMPLE, guid, positive_id
@@ -51,6 +60,57 @@ QUERY_MAX_CHARS = 200  # GET /v1/tickets Query: "Up to 200 characters"
 # match; this bounds the walk for a short number that matches many tickets.
 LOOKUP_PAGE_SIZE = 50
 LOOKUP_MAX_PAGES = 20
+
+
+# In-process memory of what a number or display number resolved to (requests are scarce: Gorelo limits the whole API key to
+# about one per second, and a ticket reference is looked up again for every tool call of a chat). One process serves ONE Gorelo
+# account, so the key is the normalised reference alone, with no account part. Only a unique match is stored, never a miss or an
+# ambiguous result; an entry lives CACHE_TTL_SECONDS and the oldest is dropped beyond CACHE_MAX_ENTRIES. The cache must not hide a
+# wrong mapping: a tool that gets a 404 on a GUID that came from the cache calls forget_ticket_reference and resolves once more
+# (call_with_ticket). `_clock` is looked up at call time so a test can replace it.
+CACHE_MAX_ENTRIES = 2000
+CACHE_TTL_SECONDS = 24 * 60 * 60
+_clock: Callable[[], float] = time.monotonic
+_cache: dict[str, tuple[str, float]] = {}  # reference.casefold() -> (ticket GUID, moment stored); insertion order = age
+
+
+def _cache_key(value: Any) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    text = str(value).strip().casefold()
+    return text or None
+
+
+def _cache_get(reference: str) -> str | None:
+    key = _cache_key(reference)
+    entry = _cache.get(key) if key is not None else None
+    if entry is None:
+        return None
+    if _clock() - entry[1] >= CACHE_TTL_SECONDS:
+        _cache.pop(key, None)
+        return None
+    return entry[0]
+
+
+def _cache_put(reference: str, ticket_id: str) -> None:
+    key = _cache_key(reference)
+    if key is None:
+        return
+    _cache.pop(key, None)  # a repeated key becomes the newest
+    while len(_cache) >= CACHE_MAX_ENTRIES:
+        del _cache[next(iter(_cache))]
+    _cache[key] = (ticket_id, _clock())
+
+
+def forget_ticket_reference(value: Any) -> bool:
+    """Drop the remembered GUID of a ticket reference (a number or display number); True when there was one. Never raises."""
+    key = _cache_key(value)
+    return key is not None and _cache.pop(key, None) is not None
+
+
+def clear_ticket_cache() -> None:
+    """Forget every remembered reference (for tests)."""
+    _cache.clear()
 
 
 def _shape_error(detail: str) -> GoreloAPIError:
@@ -171,7 +231,9 @@ async def _find_ticket_id(client: GoreloClient, reference: str, *, tool: str, pa
             raise _shape_error("Gorelo returned a cursor it had already served; refusing to loop")
         seen_cursors.add(cursor)
     if len(matches) == 1:
-        return next(iter(matches))
+        found_id = next(iter(matches))
+        _cache_put(reference, found_id)
+        return found_id
     if matches:
         listing = "; ".join(_label(row) for row in matches.values())
         raise ValueError(
@@ -196,15 +258,53 @@ async def _find_ticket_id(client: GoreloClient, reference: str, *, tool: str, pa
     )
 
 
-async def resolve_ticket_id(client: GoreloClient, value: Any, *, tool: str, param: str = "ticket_id") -> str:
-    """The ticket GUID for a ticket reference: a GUID (any case, hyphens optional; no request is made), a number (1234 or
-    the int 1234) or a display number (TCK-1234). `tool` is the calling tool (it must declare TICKET_LIST_OP); `param` is
-    the parameter name the messages use. Surrounding whitespace is trimmed on purpose. Raises ValueError for a bad, malformed
-    (GUID-like but invalid), unknown, ambiguous or inconclusive reference, and GoreloAPIError when Gorelo fails or answers a
-    shape the lookup cannot use. Ambiguity is only detected within the page where the first match is found (see
-    _find_ticket_id)."""
+async def _resolve(client: GoreloClient, value: Any, *, tool: str, param: str) -> tuple[str, bool]:
+    """(the ticket GUID, True when it came from the cache)."""
     reference = check_ticket_reference(param, value)
     try:
-        return guid(param, reference)
-    except ValueError:  # not a GUID (check_ticket_reference refused a malformed one): a number or a display number, found with one search
-        return await _find_ticket_id(client, reference, tool=tool, param=param)
+        return guid(param, reference), False
+    except ValueError:  # not a GUID (check_ticket_reference refused a malformed one): a number or a display number
+        remembered = _cache_get(reference)
+        if remembered is not None:
+            return remembered, True
+        return await _find_ticket_id(client, reference, tool=tool, param=param), False
+
+
+async def resolve_ticket_id(client: GoreloClient, value: Any, *, tool: str, param: str = "ticket_id") -> str:
+    """The ticket GUID for a ticket reference: a GUID (any case, hyphens optional; no request is made), a number (1234 or
+    the int 1234) or a display number (TCK-1234). A number or display number that an earlier call resolved to exactly one
+    ticket is answered from the in-process cache with no request (see CACHE_TTL_SECONDS). `tool` is the calling tool (it must
+    declare TICKET_LIST_OP); `param` is the parameter name the messages use. Surrounding whitespace is trimmed on purpose. Raises
+    ValueError for a bad, malformed (GUID-like but invalid), unknown, ambiguous or inconclusive reference, and GoreloAPIError
+    when Gorelo fails or answers a shape the lookup cannot use. Ambiguity is only detected within the page where the first match
+    is found (see _find_ticket_id)."""
+    return (await _resolve(client, value, tool=tool, param=param))[0]
+
+
+_T = TypeVar("_T")
+NOT_FOUND = 404
+
+
+async def call_with_ticket(
+    client: GoreloClient,
+    value: Any,
+    call: Callable[[str], Awaitable[_T]],
+    *,
+    tool: str,
+    param: str = "ticket_id",
+) -> tuple[str, _T]:
+    """(the GUID that worked, what `await call(guid)` returned): resolve_ticket_id, then the call. When the GUID came from the cache and `call` answers HTTP 404, the
+    remembered reference is forgotten and resolved ONCE more through the list; the call is repeated only when that gives
+    another GUID (the same GUID would answer 404 again). A second 404 is raised as it is. Use it for the first request that
+    carries the GUID; a 404 means Gorelo applied nothing, so repeating even a write is safe."""
+    ticket, cached = await _resolve(client, value, tool=tool, param=param)
+    try:
+        return ticket, await call(ticket)
+    except GoreloAPIError as err:
+        if not cached or err.status != NOT_FOUND:
+            raise
+        forget_ticket_reference(value)
+        fresh, _ = await _resolve(client, value, tool=tool, param=param)
+        if fresh == ticket:
+            raise
+        return fresh, await call(fresh)

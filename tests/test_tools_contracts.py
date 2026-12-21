@@ -418,13 +418,39 @@ async def test_list_contracts_maps_a_gorelo_400_to_the_snake_case_parameter(serv
         ({"cursor": ""}, "cursor: must not be empty or whitespace only"),
         ({"cursor": "  "}, "cursor: must not be empty or whitespace only"),
         ({"page_size": "lots"}, "page_size"),
-        ({"status": "Active"}, "status"),
-        ({"client_id": 9101}, "client_id"),
     ],
 )
 async def test_list_contracts_rejects_bad_input_before_any_http_call(server, mock_gorelo, args, fragment):
     text = await call_tool_error(server, "list_contracts", args)
     assert fragment in text
+    assert mock_gorelo.requests == []
+
+
+async def test_list_contracts_refuses_a_name_that_is_still_unknown_with_the_plain_message_and_sends_nothing(server, mock_gorelo):
+    """`status` is no parameter and no rename of it exists (the list is status_ids): the alias layer (tools/_aliases.py) names it, offers
+    the close spelling and lists the tool's own parameters, before the framework or Gorelo see the call."""
+    text = await call_tool_error(server, "list_contracts", {"status": "Active"})
+    schema = next(t for t in await list_tools(server) if t.name == "list_contracts").input_schema
+    listing = ", ".join(schema["properties"])  # list_contracts has no required parameter
+    assert text == f"list_contracts: unknown parameter 'status'. Did you mean 'status_ids'? Parameters: {listing}"
+    assert mock_gorelo.requests == []
+
+
+async def test_a_single_client_id_on_the_read_tool_list_contracts_is_renamed_to_client_ids_and_reaches_gorelo_as_that_one_filter(server, mock_gorelo):
+    """The alias layer renames an unknown `x_id` to `x_ids=[value]` on a READ tool whose list parameter is `x_ids` (never on a write):
+    the request is the one `client_ids=[9101]` makes, and the answer's filters say so."""
+    mock_gorelo.on("GET", "/v1/contracts", paged_envelope([contract(9)]))
+    renamed = await call_tool(server, "list_contracts", {"client_id": 9101})
+    assert len(mock_gorelo.requests) == 1 and mock_gorelo.last.query == {"ClientIds": "9101", "PageSize": "50"}
+    assert renamed["filters"] == {"client_ids": [9101]}
+    mock_gorelo.reset()
+    mock_gorelo.on("GET", "/v1/contracts", paged_envelope([contract(9)]))
+    assert await call_tool(server, "list_contracts", {"client_ids": [9101]}) == renamed  # the same request, the same answer
+
+
+async def test_a_client_id_beside_client_ids_on_list_contracts_is_refused_naming_both_and_sends_nothing(server, mock_gorelo):
+    text = await call_tool_error(server, "list_contracts", {"client_id": 9101, "client_ids": [9102]})
+    assert text == "list_contracts: both 'client_id' and 'client_ids' were sent; send only 'client_ids'."
     assert mock_gorelo.requests == []
 
 

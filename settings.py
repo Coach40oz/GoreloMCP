@@ -47,6 +47,11 @@ Variables:
                               global.consent.azure-apim.net). An entry also admits its subdomains. Each entry is a
                               bare DNS name with at least one dot: no scheme, path, port, wildcard, IP address or
                               localhost. Unset, blank or only commas adds nothing. Anything else is an error.
+    GORELO_SKILLS_DIR         optional. The operator's own skills folder (see skills_serving.py): a folder holding one folder per
+                              skill, each with a SKILL.md. Skills there are served next to the ones shipped in skills/, and a
+                              skill of the same name replaces the shipped one as a whole. Unset means
+                              DEFAULT_SKILLS_DIR; a folder that does not exist is fine; set but empty (or only spaces) turns the
+                              operator folder off. A path must be absolute. The folder is read once, at start.
 
 The repr of Settings never shows the API key or the password.
 """
@@ -61,6 +66,7 @@ from urllib.parse import urlsplit
 TOOLSETS: tuple[str, ...] = ("core", "tickets", "time", "billing", "uptime", "projects", "forms", "documents")
 DEFAULT_TOOLSETS: tuple[str, ...] = ("core", "tickets", "time", "billing", "uptime")
 DEFAULT_BASE_URL = "https://api.usw.gorelo.io/v1"
+DEFAULT_SKILLS_DIR = "/etc/gorelo-mcp/skills"  # outside the code tree, so a deploy never touches it
 API_DOMAIN = "gorelo.io"  # the API host must be this or a subdomain of it
 BUILTIN_REDIRECT_DOMAINS: tuple[str, ...] = ("claude.ai", "claude.com", "localhost")  # personal_auth's own default
 
@@ -71,6 +77,7 @@ ENV_AUTH_PASSWORD = "MCP_AUTH_PASSWORD"
 ENV_TOOLSETS = "GORELO_TOOLSETS"
 ENV_DESTRUCTIVE = "GORELO_ENABLE_DESTRUCTIVE"
 ENV_EXTRA_REDIRECT_DOMAINS = "MCP_EXTRA_REDIRECT_DOMAINS"
+ENV_SKILLS_DIR = "GORELO_SKILLS_DIR"
 
 _TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
 _FALSE_WORDS = frozenset({"0", "false", "no", "off"})
@@ -101,6 +108,9 @@ class Settings:
     destructive: bool = False
     extra_redirect_domains: tuple[str, ...] = ()
     destructive_tools: frozenset[str] | None = None
+    skills_dir: str | None = None
+    """The operator's skills folder, or None for no such folder. A Settings made by hand has none; from_env gives
+    DEFAULT_SKILLS_DIR when GORELO_SKILLS_DIR is unset."""
 
     @property
     def redirect_domains(self) -> list[str]:
@@ -170,6 +180,12 @@ class Settings:
         except SettingsError as exc:
             problems.append(str(exc))
 
+        skills_dir: str | None = None
+        try:
+            skills_dir = parse_skills_dir(env.get(ENV_SKILLS_DIR))
+        except SettingsError as exc:
+            problems.append(str(exc))
+
         if problems:
             raise SettingsError("; ".join(problems))
 
@@ -182,6 +198,7 @@ class Settings:
             destructive=destructive,
             extra_redirect_domains=extra_redirect_domains,
             destructive_tools=destructive_tools,
+            skills_dir=skills_dir,
         )
 
 
@@ -402,3 +419,21 @@ def parse_extra_redirect_domains(raw: str | None) -> tuple[str, ...]:
     if problems:
         raise SettingsError("; ".join(problems))
     return tuple(extra)
+
+
+def parse_skills_dir(raw: str | None) -> str | None:
+    """The operator's skills folder from GORELO_SKILLS_DIR: DEFAULT_SKILLS_DIR when unset, None (no operator folder) when
+    set but empty or only spaces, else the absolute path as written (surrounding spaces dropped). A relative path would depend on
+    the working directory, so it is an error, as is a NUL character."""
+    if raw is None:
+        return DEFAULT_SKILLS_DIR
+    text = raw.strip()
+    if not text:
+        return None
+    if "\x00" in text:
+        raise SettingsError(f"{ENV_SKILLS_DIR} contains a NUL character")
+    if not text.startswith("/"):
+        raise SettingsError(
+            f"{ENV_SKILLS_DIR} must be an absolute path such as {DEFAULT_SKILLS_DIR}, or empty to switch the operator folder off"
+        )
+    return text

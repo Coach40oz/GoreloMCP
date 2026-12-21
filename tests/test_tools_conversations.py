@@ -30,11 +30,20 @@ from conftest import (
     uid,
 )
 
+import tools._ticket_ref as ticket_ref
 import tools.conversations as conversations
 from gorelo_client import FORBIDDEN_OPS
 from tools._common import REGISTRY
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture(autouse=True)
+def _fresh_ticket_cache():
+    """The ticket number cache is process-wide: every test starts and ends with it empty."""
+    ticket_ref.clear_ticket_cache()
+    yield
+    ticket_ref.clear_ticket_cache()
 
 # The approval status words are pinned to the summary of the full OpenAPI snapshot (spec/spec_index.json carries no text).
 LATEST_SPEC = Path(__file__).resolve().parent.parent / "backups" / "swagger-latest.json"
@@ -1721,12 +1730,15 @@ async def test_update_approval_local_validation_errors_send_nothing(server, mock
 
 
 async def test_update_approval_requires_every_parameter_and_takes_nothing_else(server, mock_gorelo):
-    await refused(server, mock_gorelo, "update_ticket_approval", {"ticket_id": TICKET, "name": "n"}, "approval_id", "Missing required argument")
-    await refused(server, mock_gorelo, "update_ticket_approval", {"ticket_id": TICKET, "approval_id": APPROVAL}, "name", "Missing required argument")
-    await refused(
-        server, mock_gorelo, "update_ticket_approval",
-        {"ticket_id": TICKET, "approval_id": APPROVAL, "name": "n", "contact_ids": [1]}, "Unexpected keyword argument",
+    # the alias layer answers before the framework's validator: the exact text, and nothing sent to Gorelo (`refused` checks that)
+    text = await refused(server, mock_gorelo, "update_ticket_approval", {"ticket_id": TICKET, "name": "n"})
+    assert text == "update_ticket_approval: missing required parameter 'approval_id'."
+    text = await refused(server, mock_gorelo, "update_ticket_approval", {"ticket_id": TICKET, "approval_id": APPROVAL})
+    assert text == "update_ticket_approval: missing required parameter 'name'."
+    text = await refused(
+        server, mock_gorelo, "update_ticket_approval", {"ticket_id": TICKET, "approval_id": APPROVAL, "name": "n", "contact_ids": [1]},
     )
+    assert text == "update_ticket_approval: unknown parameter 'contact_ids'. Parameters: ticket_id (required), approval_id (required), name (required)"
 
 
 def test_update_approval_field_map_is_exactly_the_body_of_the_spec(spec_index):
@@ -2585,11 +2597,15 @@ async def test_update_comment_more_than_100_files_are_refused_before_the_write(s
     assert [r.method for r in mock_gorelo.requests] == ["GET"]
 
 
+EDIT_PARAMETERS = "Parameters: ticket_id (required), comment_id (required), body, attachments, remove_attachment_names"
+
+
 async def test_update_comment_has_no_editor_name_clear_or_conversation_parameters(server, mock_gorelo):
     for arguments in ({"updated_by_name": "Import job"}, {"clear_fields": ["attachments"]}, {"conversation_type": "public"},
                       {"send_email": False}):
         text = await call_tool_error(server, "update_ticket_comment", {**EDIT, "body": "<p>x</p>", **arguments})
-        assert "Unexpected keyword argument" in text
+        # the alias layer names the unknown parameter and lists the real ones, before the framework's validator
+        assert text == f"update_ticket_comment: unknown parameter '{next(iter(arguments))}'. {EDIT_PARAMETERS}"
     assert mock_gorelo.requests == []
 
 
@@ -2621,3 +2637,137 @@ async def test_update_comment_registers_with_the_overwrite_hint_and_without_the_
     assert tools["update_ticket_comment"].inputSchema["required"] == ["ticket_id", "comment_id"]
     assert tools["create_ticket_comment"].inputSchema["properties"]["send_email"]["type"] == "boolean"
     assert "send_email" not in tools["create_ticket_comment"].inputSchema["required"]
+
+
+# --------------------------------------------------------------------------
+# 2.0.0: clock tolerance, the ticket number cache and the shared comments read
+# --------------------------------------------------------------------------
+
+CLOCK = datetime(2026, 12, 21, 1, 40, 12, 250000, tzinfo=timezone.utc)
+CLOCK_TEXT = "2026-12-21T01:40:12Z"
+
+
+@pytest.fixture
+def frozen_clock(monkeypatch):
+    monkeypatch.setattr(conversations, "_utcnow", lambda: CLOCK)
+
+
+def clock_ahead(delta):
+    return (CLOCK + delta).isoformat().replace("+00:00", "Z")
+
+
+def test_the_comment_tolerance_is_five_minutes():
+    assert conversations.CLOCK_TOLERANCE == timedelta(minutes=5)
+
+
+@pytest.mark.parametrize(
+    "delta, sent",
+    [
+        pytest.param(timedelta(0), None, id="exactly-now-is-sent-as-given"),
+        pytest.param(timedelta(minutes=4, seconds=59), CLOCK_TEXT, id="4m59s-ahead-is-sent-as-now"),
+        pytest.param(timedelta(minutes=5), CLOCK_TEXT, id="5m00s-ahead-is-still-now"),
+        pytest.param(timedelta(hours=-2), None, id="past-is-unchanged"),
+    ],
+)
+async def test_create_comment_a_backdate_up_to_five_minutes_ahead_is_sent_as_the_server_clock(server, mock_gorelo, frozen_clock, delta, sent):
+    mock_comment_write(mock_gorelo)
+    given = clock_ahead(delta)
+    await call_tool(server, "create_ticket_comment", {"ticket_id": TICKET, "body": "x", "created_on": given})
+    assert mock_gorelo.requests[0].json["CreatedOn"] == (sent or given)
+
+
+@pytest.mark.parametrize("delta", [timedelta(minutes=5, seconds=1), timedelta(days=3650)])
+async def test_create_comment_a_backdate_more_than_five_minutes_ahead_is_refused_and_names_the_clock(server, mock_gorelo, frozen_clock, delta):
+    given = clock_ahead(delta)
+    text = await refused(
+        server, mock_gorelo, "create_ticket_comment",
+        {"ticket_id": TICKET, "body": "x", "created_on": given},
+        f"created_on: {given} is in the future; a comment can only be backdated, so use a time that has already passed "
+        "(omit it to stamp the comment now)",
+    )
+    assert text.endswith(f"; the server clock reads {CLOCK_TEXT}")
+
+
+NUMBER_ROW = {"Id": TICKET, "Number": 2108, "DisplayNumber": "TCK-2108"}
+OTHER_TICKET = uid(9)
+OTHER_ROW = {"Id": OTHER_TICKET, "Number": 2108, "DisplayNumber": "TCK-2108"}
+NOT_FOUND = error_envelope(404, [("070401", "Ticket not found")], trace_id="00-t-404")
+
+
+async def test_a_display_number_is_searched_once_and_remembered_by_every_conversation_tool(server, mock_gorelo):
+    mock_gorelo.on("GET", "/v1/tickets", paged_envelope([NUMBER_ROW]))
+    mock_gorelo.on("GET", COMMENTS, paged_envelope([]))
+    mock_gorelo.on("GET", CONVERSATIONS, envelope(conversation_rows()))
+    mock_gorelo.on("GET", COMMENT_PATH, envelope(comment(2)))
+    await call_tool(server, "list_ticket_comments", {"ticket_id": "TCK-2108"})
+    await call_tool(server, "list_ticket_conversations", {"ticket_id": "tck-2108"})
+    await call_tool(server, "get_ticket_comment", {"ticket_id": "TCK-2108", "comment_id": COMMENT})
+    assert [r.path for r in mock_gorelo.requests] == ["/v1/tickets", COMMENTS, CONVERSATIONS, COMMENT_PATH]
+
+
+async def test_a_cached_guid_that_answers_404_is_resolved_once_more_by_the_comment_tools(server, mock_gorelo):
+    mock_gorelo.on("GET", "/v1/tickets", in_order(paged_envelope([NUMBER_ROW]), paged_envelope([OTHER_ROW])))
+    mock_gorelo.on("GET", COMMENTS, in_order(paged_envelope([]), NOT_FOUND))
+    mock_gorelo.on("GET", f"/v1/tickets/{OTHER_TICKET}/comments", paged_envelope([comment(2, truncated=False)]))
+    await call_tool(server, "list_ticket_comments", {"ticket_id": "TCK-2108"})
+    result = await call_tool(server, "list_ticket_comments", {"ticket_id": "TCK-2108"})
+    assert result["filters"]["ticket_id"] == OTHER_TICKET and result["count"] == 1
+    assert [r.path for r in mock_gorelo.requests] == [
+        "/v1/tickets", COMMENTS, COMMENTS, "/v1/tickets", f"/v1/tickets/{OTHER_TICKET}/comments",
+    ]
+
+
+async def test_a_posted_comment_after_a_stale_cache_goes_to_the_new_ticket_and_is_read_back_from_it(server, mock_gorelo):
+    other = f"/v1/tickets/{OTHER_TICKET}/comments"
+    mock_gorelo.on("GET", "/v1/tickets", in_order(paged_envelope([NUMBER_ROW]), paged_envelope([OTHER_ROW])))
+    mock_gorelo.on("POST", COMMENTS, in_order(envelope({"Id": COMMENT}), NOT_FOUND))
+    mock_gorelo.on("GET", COMMENT_PATH, envelope(comment(2)))
+    mock_gorelo.on("POST", other, envelope({"Id": COMMENT}))
+    mock_gorelo.on("GET", f"{other}/{COMMENT}", envelope(comment(2)))
+    await call_tool(server, "create_ticket_comment", {"ticket_id": "TCK-2108", "body": "one"})
+    result = await call_tool(server, "create_ticket_comment", {"ticket_id": "TCK-2108", "body": "two"})
+    assert result["Id"] == COMMENT
+    assert [(r.method, r.path) for r in mock_gorelo.requests][3:] == [
+        ("POST", COMMENTS), ("GET", "/v1/tickets"), ("POST", other), ("GET", f"{other}/{COMMENT}"),
+    ]
+    assert mock_gorelo.requests[-2].json == {"Body": "two", "ConversationTypeId": 2}
+
+
+async def test_a_second_404_on_a_comment_tool_is_reported_as_today(server, mock_gorelo):
+    other = f"/v1/tickets/{OTHER_TICKET}/comments/{COMMENT}"
+    mock_gorelo.on("GET", "/v1/tickets", in_order(paged_envelope([NUMBER_ROW]), paged_envelope([OTHER_ROW])))
+    mock_gorelo.on("GET", COMMENT_PATH, in_order(envelope(comment(2)), NOT_FOUND))
+    mock_gorelo.on("GET", other, NOT_FOUND)
+    await call_tool(server, "get_ticket_comment", {"ticket_id": "TCK-2108", "comment_id": COMMENT})
+    text = await call_tool_error(server, "get_ticket_comment", {"ticket_id": "TCK-2108", "comment_id": COMMENT})
+    assert text == "Gorelo rejected get_ticket_comment (HTTP 404, code 070401): Ticket not found [trace 00-t-404]"
+    assert [r.path for r in mock_gorelo.requests].count(other) == 1
+
+
+async def test_a_stale_cache_is_also_retried_by_the_update_and_delete_comment_tools(destructive_server, mock_gorelo):
+    other = f"/v1/tickets/{OTHER_TICKET}/comments/{COMMENT}"
+    mock_gorelo.on("GET", "/v1/tickets", in_order(paged_envelope([NUMBER_ROW]), paged_envelope([OTHER_ROW]), paged_envelope([NUMBER_ROW])))
+    mock_gorelo.on("DELETE", COMMENT_PATH, in_order(envelope({"Id": COMMENT}), NOT_FOUND))
+    mock_gorelo.on("DELETE", other, envelope({"Id": COMMENT}))
+    await call_tool(destructive_server, "delete_ticket_comment", {"ticket_id": "TCK-2108", "comment_id": COMMENT, "confirm": True})
+    result = await call_tool(destructive_server, "delete_ticket_comment", {"ticket_id": "TCK-2108", "comment_id": COMMENT, "confirm": True})
+    assert result == {"Id": COMMENT}
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [
+        ("GET", "/v1/tickets"), ("DELETE", COMMENT_PATH), ("DELETE", COMMENT_PATH), ("GET", "/v1/tickets"), ("DELETE", other),
+    ]
+    mock_gorelo.reset()
+    mock_gorelo.on("PATCH", other, in_order(NOT_FOUND))
+    # the cache now holds OTHER_TICKET; a 404 there looks the number up again (the third list answer is the first ticket)
+    mock_gorelo.on("PATCH", COMMENT_PATH, envelope({"Id": COMMENT}))
+    mock_gorelo.on("GET", COMMENT_PATH, envelope(comment(2, body="<p>new</p>")))
+    result = await call_tool(destructive_server, "update_ticket_comment", {"ticket_id": "TCK-2108", "comment_id": COMMENT, "body": "<p>new</p>"})
+    assert result["BodyHtml"] == "<p>new</p>"
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [
+        ("PATCH", other), ("GET", "/v1/tickets"), ("PATCH", COMMENT_PATH), ("GET", COMMENT_PATH),
+    ]
+
+
+async def test_list_ticket_comments_and_get_ticket_share_one_read_helper():
+    import tools.tickets as tickets_module
+
+    assert tickets_module.read_comments_page is conversations.read_comments_page

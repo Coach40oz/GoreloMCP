@@ -422,6 +422,11 @@ def _records(name: str, raw: dict[str, Any], model: Any, id_attr: str, skipped: 
         if not isinstance(identifier, str) or not identifier or identifier != key or not isinstance(owner, str) or not owner:
             skipped[name] += 1
             continue
+        if name == "clients" and not getattr(record, "redirect_uris", None):
+            # mcp 2.x made redirect_uris optional on a registered client (mcp 1.30 required at least one); this server
+            # registers no client without one, so a record without it is damaged and is skipped as before
+            skipped[name] += 1
+            continue
         records[key] = record
     return records
 

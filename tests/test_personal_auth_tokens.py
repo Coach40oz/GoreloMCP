@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
+from legacy import client_record_shapes as shapes
 from legacy import personal_auth_previous
 from mcp.server.auth.provider import AccessToken, AuthorizationCode, TokenError
 from mcp.shared.auth import OAuthClientInformationFull
@@ -459,7 +460,7 @@ async def test_a_client_without_an_id_is_refused_and_the_code_is_not_used_up(sta
     client = await register(provider)
     code = mint_code(provider, client)
     with pytest.raises(TokenError) as info:
-        await provider.exchange_authorization_code(OAuthClientInformationFull(redirect_uris=[AnyUrl(REDIRECT)]), code)
+        await provider.exchange_authorization_code(OAuthClientInformationFull.model_construct(client_id=None, redirect_uris=[AnyUrl(REDIRECT)]), code)  # mcp 2.4 no longer builds one without client_id by validation
     assert info.value.error == "invalid_client" and "code-1" in provider.auth_codes
 
 
@@ -935,8 +936,70 @@ async def test_the_metadata_document_advertises_the_revocation_endpoint(state_di
     assert reply.status_code == 200
     metadata = reply.json()
     assert metadata["revocation_endpoint"] == f"{BASE_URL}/revoke"
-    assert metadata["revocation_endpoint_auth_methods_supported"] == ["client_secret_post", "client_secret_basic"]
+    assert metadata["revocation_endpoint_auth_methods_supported"] == ["client_secret_post", "client_secret_basic"]  # what mcp 1.30 listed; mcp 2.4 adds "none", which this server does not advertise
     assert metadata["registration_endpoint"] == f"{BASE_URL}/register"  # registration is unchanged
+
+
+async def test_the_metadata_lists_exactly_the_auth_methods_it_listed_on_mcp_1_30_for_both_endpoints(state_dir, make_provider, serve):
+    provider = make_provider(state_dir)
+    async with serve(provider) as http:
+        document = (await http.get("/.well-known/oauth-authorization-server")).json()
+    for doc in (document,):
+        assert doc["token_endpoint_auth_methods_supported"] == ["client_secret_post", "client_secret_basic"]
+        assert doc["revocation_endpoint_auth_methods_supported"] == ["client_secret_post", "client_secret_basic"]
+        assert "none" not in json.dumps(doc)  # nowhere in the document
+
+
+async def test_the_metadata_differs_from_the_frameworks_own_only_in_those_two_lists(state_dir, make_provider, serve):
+    from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
+    from starlette.applications import Starlette
+
+    provider = make_provider(state_dir)
+    framework_routes = [r for r in InMemoryOAuthProvider.get_routes(provider, "/mcp") if r.path == personal_auth.METADATA_PATH]
+    transport = httpx.ASGITransport(app=Starlette(routes=framework_routes))
+    async with httpx.AsyncClient(transport=transport, base_url="http://mcp.test") as framework_http:
+        framework = (await framework_http.get(personal_auth.METADATA_PATH)).json()
+    async with serve(provider) as http:
+        ours_reply = await http.get(personal_auth.METADATA_PATH, headers={"Origin": "https://claude.ai"})
+    ours = ours_reply.json()
+    lists = ("token_endpoint_auth_methods_supported", "revocation_endpoint_auth_methods_supported")
+    for name in lists:  # the control: the framework's own list is ours plus "none" (if a later mcp stops adding it, this line is the signal to drop the rewrite)
+        assert [m for m in framework[name] if m != "none"] == ours[name]
+    assert {k: v for k, v in framework.items() if k not in lists} == {k: v for k, v in ours.items() if k not in lists}
+    assert ours["issuer"] == f"{BASE_URL}/" or ours["issuer"] == BASE_URL
+    assert ours_reply.headers["cache-control"] == "public, max-age=3600" and ours_reply.headers["access-control-allow-origin"] == "*"
+    assert [r.path for r in provider.get_routes("/mcp")].count(personal_auth.METADATA_PATH) == 1
+
+
+def test_a_missing_or_doubled_metadata_route_stops_the_start(state_dir, make_provider, monkeypatch):
+    from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
+
+    provider = make_provider(state_dir)
+    real = InMemoryOAuthProvider.get_routes
+    metadata_route = [r for r in real(provider, "/mcp") if r.path == personal_auth.METADATA_PATH][0]
+    monkeypatch.setattr(InMemoryOAuthProvider, "get_routes", lambda self, mcp_path=None: [r for r in real(self, mcp_path) if r.path != personal_auth.METADATA_PATH])
+    with pytest.raises(oauth_guard.GateError, match="expected exactly one /.well-known/oauth-authorization-server route.*found 0.*refusing"):
+        provider.get_routes("/mcp")
+    monkeypatch.setattr(InMemoryOAuthProvider, "get_routes", lambda self, mcp_path=None: [*real(self, mcp_path), metadata_route])
+    with pytest.raises(oauth_guard.GateError, match="found 2"):
+        provider.get_routes("/mcp")
+
+
+@pytest.mark.parametrize("listed", [["client_secret_post", "client_secret_basic", "none", "private_key_jwt"], ["client_secret_post", "none"], None, "none"])
+def test_a_metadata_list_this_server_was_not_checked_against_stops_the_start(state_dir, make_provider, monkeypatch, listed):
+    provider = make_provider(state_dir)
+    real = personal_auth.build_metadata
+
+    def other(*args, **kwargs):
+        metadata = real(*args, **kwargs)
+        metadata.token_endpoint_auth_methods_supported = listed
+        return metadata
+
+    monkeypatch.setattr(personal_auth, "build_metadata", other)
+    with pytest.raises(oauth_guard.GateError, match="token_endpoint_auth_methods_supported") as info:
+        provider.get_routes("/mcp")
+    assert "which this server was not checked against" in str(info.value) or "cannot be built" in str(info.value)
+    assert "refusing to start" not in str(info.value)  # main() adds the phrase once (tests/test_main.py runs main() on this case)
 
 
 async def test_the_revoke_route_is_mounted(state_dir, make_provider):
@@ -1690,3 +1753,99 @@ def test_the_frozen_copy_is_the_previous_release_with_only_the_four_dashes_repla
 def test_the_frozen_copy_is_a_separate_class_from_the_current_provider():
     assert personal_auth_previous.PersonalAuthProvider is not PersonalAuthProvider
     assert personal_auth_previous.__file__.endswith(os.path.join("tests", "legacy", "personal_auth_previous.py"))
+
+
+# --------------------------------------------------------------------------
+# Rollback safety of saved clients: the record mcp 2.4 writes, and the record mcp 1.30 wrote
+# --------------------------------------------------------------------------
+
+VOLATILE_CLIENT_KEYS = {"client_id", "client_secret", "client_id_issued_at"}  # minted at each registration
+
+
+async def register_the_golden_client_over_http(http) -> dict:
+    reply = await http.post("/register", json=shapes.GOLDEN_REGISTRATION_REQUEST)
+    assert reply.status_code == 201, reply.text
+    return reply.json()
+
+
+async def test_the_golden_record_is_what_the_real_register_handler_and_store_write_today(state_dir, make_provider, serve):
+    provider = make_provider(state_dir)
+    async with serve(provider) as http:
+        answer = await register_the_golden_client_over_http(http)
+    saved = on_disk(state_dir)["clients"][answer["client_id"]]
+    golden = shapes.GOLDEN_MCP_24_CLIENT_RECORD
+    assert set(saved) == set(golden)  # the same keys, no more and none missing
+    assert {k: v for k, v in saved.items() if k not in VOLATILE_CLIENT_KEYS} == {k: v for k, v in golden.items() if k not in VOLATILE_CLIENT_KEYS}
+    assert saved["application_type"] == "native" and saved["client_secret_expires_at"] == 0 and saved["scope"] == "mcp"  # "mcp mcp" asked
+    assert isinstance(saved["client_id_issued_at"], int) and len(saved["client_secret"]) == 64 and saved["client_id"] == answer["client_id"]
+
+
+def test_the_golden_2_4_record_satisfies_the_shape_mcp_1_30_needed_and_its_expiry_rule_reads_0_as_no_expiry():
+    record = shapes.MCP_130_CLIENT_RECORD_MODEL.model_validate(shapes.GOLDEN_MCP_24_CLIENT_RECORD)
+    assert [str(u) for u in record.redirect_uris] == ["https://claude.ai/api/mcp/auth_callback"]
+    assert record.client_id == shapes.GOLDEN_MCP_24_CLIENT_RECORD["client_id"] and record.client_secret and record.scope == "mcp"
+    assert not hasattr(record, "application_type")  # the key mcp 1.30 does not know is ignored, as pydantic does by default
+    assert record.client_secret_expires_at == 0
+    for now in (0, 1_800_000_000, 4_000_000_000, 10**12):
+        assert shapes.client_secret_expires_at_rule(record, now) is False  # 0 never expires
+    expired = shapes.MCP_130_CLIENT_RECORD_MODEL.model_validate({**shapes.GOLDEN_MCP_24_CLIENT_RECORD, "client_secret_expires_at": 1})
+    assert shapes.client_secret_expires_at_rule(expired, 2) is True  # the control: the rule does refuse a past expiry
+
+
+@pytest.mark.parametrize("missing", ["redirect_uris"])
+def test_the_frozen_1_30_shape_really_requires_what_the_old_models_required(missing):
+    record = {k: v for k, v in shapes.GOLDEN_MCP_24_CLIENT_RECORD.items() if k != missing}
+    with pytest.raises(Exception):
+        shapes.MCP_130_CLIENT_RECORD_MODEL.model_validate(record)
+    with pytest.raises(Exception):
+        shapes.MCP_130_CLIENT_RECORD_MODEL.model_validate({**shapes.GOLDEN_MCP_24_CLIENT_RECORD, "redirect_uris": []})  # at least one address
+
+
+async def test_a_client_saved_by_this_release_is_what_the_frozen_1_30_shape_can_load_from_the_real_file(state_dir, make_provider, serve):
+    provider = make_provider(state_dir)
+    async with serve(provider) as http:
+        answer = await register_the_golden_client_over_http(http)
+    document = on_disk(state_dir)
+    for record in document["clients"].values():
+        loaded = shapes.MCP_130_CLIENT_RECORD_MODEL.model_validate(record)
+        assert loaded.client_id == answer["client_id"] and shapes.client_secret_expires_at_rule(loaded) is False
+
+
+async def test_a_client_record_as_mcp_1_30_wrote_it_loads_in_this_release_and_signs_in(state_dir, make_provider, serve, caplog):
+    capture(caplog)
+    record = copy.deepcopy(shapes.MCP_130_WRITTEN_CLIENT_RECORD)
+    assert "application_type" not in record and record["client_secret_expires_at"] is None and "issuer" in record
+    shapes.MCP_130_CLIENT_RECORD_MODEL.model_validate(record)  # it is a valid 1.30 record by the frozen shape
+    state_dir.mkdir(parents=True)
+    document = {"clients": {record["client_id"]: record}, "access_tokens": {}, "refresh_tokens": {}, "a2r": {}, "r2a": {}}
+    (state_dir / STATE_FILE).write_text(json.dumps(document, indent=2))
+    provider = make_provider(state_dir)
+    assert "oauth state loaded format=v1 clients=1 access=0 refresh=0 pruned=0" in messages(caplog, name="personal-auth")
+    loaded = provider.clients[record["client_id"]]
+    assert loaded.client_secret == record["client_secret"] and loaded.client_secret_expires_at is None
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    async with serve(provider) as http:
+        approved = await http.post(
+            "/authorize",
+            data={
+                "client_id": record["client_id"], "redirect_uri": REDIRECT, "response_type": "code", "code_challenge": challenge,
+                "code_challenge_method": "S256", "state": "abc", "decision": "approve", "password": PASSWORD,
+            },
+        )
+        assert approved.status_code == 302, approved.text
+        code = parse_qs(urlparse(approved.headers["location"]).query)["code"][0]
+        reply = await http.post(
+            "/token",
+            data={
+                "grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT, "client_id": record["client_id"],
+                "client_secret": record["client_secret"], "code_verifier": verifier,
+            },
+        )
+        assert reply.status_code == 200, reply.text
+        tokens = reply.json()
+        assert await mcp_status(http, tokens["access_token"]) == 200
+        wrong = await http.post("/token", data=refresh_form(record["client_id"], "not-the-secret", tokens["refresh_token"]))
+        assert wrong.status_code == 401  # the secret of a 1.30 client is still checked
+        session = Session(record["client_id"], record["client_secret"], tokens["access_token"], tokens["refresh_token"], 0)
+        assert (await http_refresh(http, session)).status_code == 200

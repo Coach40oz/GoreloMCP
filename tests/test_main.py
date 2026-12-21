@@ -34,6 +34,7 @@ import oauth_store
 import personal_auth
 from scripts import oauth_state
 from server import build_server as real_build_server
+from settings import Settings
 import tools._common as common
 from tools._common import REGISTRY
 from version import VERSION
@@ -75,6 +76,14 @@ def version_1_document() -> dict:
     }
 
 
+@pytest.fixture(autouse=True)
+def no_recorded_refusal_is_left_behind(monkeypatch):
+    """A refusal recorded in oauth_guard._startup_failure would make a later test's SystemExit look like a gate refusal."""
+    monkeypatch.setattr(oauth_guard, "_startup_failure", None)
+    yield
+    assert oauth_guard._startup_failure is None, "a test left a recorded startup refusal behind"
+
+
 @pytest.fixture
 def launch(monkeypatch, tmp_path, caplog):
     """A temporary application directory and a way to run main() in it. Returns a namespace: `app_dir`, `state_dir`,
@@ -87,8 +96,9 @@ def launch(monkeypatch, tmp_path, caplog):
     monkeypatch.setattr(main_module, "load_dotenv", lambda *a, **k: None)
     monkeypatch.setattr(main_module.logging, "basicConfig", lambda **kwargs: None)
     monkeypatch.setattr(main_module, "install_log_value_filter", lambda *a, **k: None)
-    for name in ("GORELO_TOOLSETS", "GORELO_ENABLE_DESTRUCTIVE", "GORELO_BASE_URL", "MCP_EXTRA_REDIRECT_DOMAINS"):
+    for name in ("GORELO_TOOLSETS", "GORELO_ENABLE_DESTRUCTIVE", "GORELO_BASE_URL", "MCP_EXTRA_REDIRECT_DOMAINS", "GORELO_SKILLS_DIR"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GORELO_SKILLS_DIR", "")  # no operator skills folder: no test depends on /etc/gorelo-mcp/skills existing
     monkeypatch.setenv("GORELO_API_KEY", "key-not-real")
     monkeypatch.setenv("PUBLIC_BASE_URL", "https://mcp.example.test")
     monkeypatch.setenv("MCP_AUTH_PASSWORD", "a-test-password-not-real")
@@ -162,7 +172,7 @@ def assert_released(state_dir: Path) -> None:
 
 def test_a_first_start_makes_the_private_state_directory_builds_the_gate_and_serves_on_the_loopback(launch):
     launch.main()
-    assert launch.served == [{"transport": "http", "host": "127.0.0.1", "port": 8765}]
+    assert launch.served == [{"transport": "http", "host": "127.0.0.1", "port": 8765, "host_origin_protection": False}]
     assert launch.errors() == []
     assert stat.S_IMODE(launch.state_dir.stat().st_mode) == 0o700
     assert os.listdir(launch.state_dir) == [LOCK_FILE]  # the lock; no state file until something is saved
@@ -278,7 +288,7 @@ def test_main_with_old_packages_prints_one_rebuild_line_and_never_touches_the_fr
     assert info.value.code == 1 and launch.served == []
     (message,) = launch.errors()
     assert message.endswith("; refusing to start")
-    assert "mcp 1.27.0 is installed but the gate was checked only against 1.30.x" in message
+    assert "mcp 1.27.0 is installed but the gate was checked only against 2.4.x" in message
     assert "uv sync --frozen" in message
     assert "ImportError" not in message and "RequestBodyLimitMiddleware" not in message
     seen = capsys.readouterr()
@@ -570,7 +580,7 @@ def test_the_start_logs_the_listed_gated_tools_sorted_and_keeps_the_ready_line_s
     assert launch.errors() == [] and launch.served
     assert gated_lines(launch) == ["gorelo-mcp gated tools: delete_item,delete_time_entry"]
     (ready,) = ready_lines(launch)
-    assert re.fullmatch(rf"gorelo-mcp ready: version={re.escape(VERSION)} toolsets=billing,core,tickets,time,uptime destructive=True tools=\d+", ready)
+    assert re.fullmatch(rf"gorelo-mcp ready: version={re.escape(VERSION)} toolsets=billing,core,tickets,time,uptime skills=\d+ destructive=True tools=\d+", ready)
     (built,) = launch.built
     assert built.destructive is True and built.destructive_tools == frozenset({"delete_item", "delete_time_entry"})
 
@@ -612,7 +622,7 @@ def test_a_list_with_every_gated_name_starts_with_no_held_line_since_nothing_is_
     declared = sorted(spec.name for spec in REGISTRY.specs if spec.kind == "destructive")
     assert len(declared) == 18 and {"create_contract", "update_contract", "delete_contact"} <= set(declared)
     ready = _start_with_list(launch, monkeypatch, declared)
-    assert ready.endswith(" destructive=True tools=166")  # 148 regular tools and the 18 gated ones
+    assert ready.endswith(" destructive=True tools=169")  # 151 regular tools and the 18 gated ones
     assert gated_lines(launch) == ["gorelo-mcp gated tools: " + ",".join(declared)]
     assert [m for m in launch.messages() if "held" in m] == []  # an empty held set logs nothing
 
@@ -623,7 +633,7 @@ def test_the_gated_list_of_1_5_0_still_starts_cleanly_and_registers_17(launch, m
     listed = [name for name in declared if name != "delete_contact"]
     assert len(listed) == 17
     ready = _start_with_list(launch, monkeypatch, listed)
-    assert ready.endswith(" destructive=True tools=165")  # 148 regular tools and the 17 gated ones listed
+    assert ready.endswith(" destructive=True tools=168")  # 151 regular tools and the 17 gated ones listed
     assert [m for m in launch.messages() if "held" in m] == []
 
 
@@ -634,7 +644,7 @@ def test_the_gated_list_of_1_5_2_starts_cleanly_registers_161_and_logs_no_held_l
     listed = [name for name in declared if name not in ("create_contract", "update_contract")]
     assert len(listed) == 16 and "delete_contact" in listed
     ready = _start_with_list(launch, monkeypatch, listed)
-    assert ready.endswith(" destructive=True tools=164")  # 148 regular tools and the 16 gated ones listed
+    assert ready.endswith(" destructive=True tools=167")  # 151 regular tools and the 16 gated ones listed
     assert gated_lines(launch) == ["gorelo-mcp gated tools: " + ",".join(listed)]
     assert [m for m in launch.messages() if "held" in m] == []
 
@@ -658,13 +668,13 @@ def test_a_list_with_held_names_starts_with_one_warning_between_the_gated_and_re
     declared = sorted(spec.name for spec in REGISTRY.specs if spec.kind == "destructive")
     listed = [name for name in declared if name != "delete_contact"]
     ready = _held_list_start(launch, monkeypatch, listed)
-    assert ready.endswith(" destructive=True tools=163")  # 148 regular tools and the 15 gated ones the list names that are not held
+    assert ready.endswith(" destructive=True tools=166")  # 151 regular tools and the 15 gated ones the list names that are not held
 
 
 def test_a_held_set_with_a_list_that_names_delete_contact_registers_it_next_to_the_other_gated_tools(launch, monkeypatch):
     declared = sorted(spec.name for spec in REGISTRY.specs if spec.kind == "destructive")
     ready = _held_list_start(launch, monkeypatch, declared)
-    assert ready.endswith(" destructive=True tools=164")  # 148 regular tools and the 16 gated ones that are not held
+    assert ready.endswith(" destructive=True tools=167")  # 151 regular tools and the 16 gated ones that are not held
     assert "delete_contact" in gated_lines(launch)[0].split(": ", 1)[1].split(",")
 
 
@@ -768,31 +778,47 @@ def test_a_start_turns_the_fastmcp_update_check_off_so_no_request_goes_to_pypi(l
     assert version_check.check_for_newer_version() is None and fetched == []  # the banner's check now asks nobody
 
 
-def test_the_session_manager_gets_an_idle_timeout_in_stateful_mode_only(launch):
-    from mcp.server.streamable_http_manager import DEFAULT_SESSION_IDLE_TIMEOUT
-
+@pytest.mark.anyio
+async def test_the_session_manager_gets_an_idle_timeout_in_stateful_mode_only(launch, monkeypatch):
     launch.main()
-    manager = fastmcp_http.FastMCPStreamableHTTPSessionManager
-    app = types.SimpleNamespace()
-    stateful = manager(app=app)
+    created = []
+    base = fastmcp_http.FastMCPStreamableHTTPSessionManager
+
+    class Spy(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", Spy)  # to see the managers the apps build
+    server = launch.servers[-1]
+    app = server.http_app()  # what run() builds
+    async with app.router.lifespan_context(app):
+        pass
+    stateful = created[-1]
     assert stateful.session_idle_timeout == oauth_guard.SESSION_IDLE_TIMEOUT_SECONDS and stateful.stateless is False
     assert stateful.max_request_body_size == oauth_guard.MCP_MAX_REQUEST_BODY_BYTES
-    stateless = manager(app=app, stateless=True)
-    assert stateless.session_idle_timeout == DEFAULT_SESSION_IDLE_TIMEOUT  # mcp's own, unused: a stateless manager tracks no session
-    assert manager(app=app, stateless=True).max_request_body_size == oauth_guard.MCP_MAX_REQUEST_BODY_BYTES
+    app = server.http_app(stateless_http=True)
+    async with app.router.lifespan_context(app):
+        pass
+    stateless = created[-1]
+    assert stateless.stateless is True
+    assert stateless.session_idle_timeout == oauth_guard.SESSION_IDLE_TIMEOUT_SECONDS  # passed, and unused: a stateless manager tracks no session
+    assert stateless.max_request_body_size == oauth_guard.MCP_MAX_REQUEST_BODY_BYTES
     assert 0 < oauth_guard.SESSION_IDLE_TIMEOUT_SECONDS <= 24 * 3600
-    oauth_guard.limit_idle_sessions(1, 1000)  # a second call sets new limits and does not stack classes
-    second = fastmcp_http.FastMCPStreamableHTTPSessionManager(app=app)
+    oauth_guard.limit_idle_sessions(1, 1000)  # a second call sets new limits for the apps built after it
+    app = server.http_app()
+    async with app.router.lifespan_context(app):
+        pass
+    second = created[-1]
     assert second.session_idle_timeout == 1 and second.max_request_body_size == 1000
     assert second.asgi_app.max_body_size == 1000
-    assert fastmcp_http.FastMCPStreamableHTTPSessionManager.__mro__[2] is manager.__mro__[2]
 
 
 def test_the_limits_are_not_the_default_ones_of_mcp(launch):
     from mcp.server.streamable_http_manager import DEFAULT_SESSION_IDLE_TIMEOUT
     from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 
-    # mcp 1.30 would free a session after 30 minutes and refuse a body over 4 MiB; this server keeps 6 hours and 16 MiB on purpose
+    # mcp 2.4 would free a session after 30 minutes and refuse a body over 4 MiB; this server keeps 6 hours and 16 MiB on purpose
     assert oauth_guard.SESSION_IDLE_TIMEOUT_SECONDS > DEFAULT_SESSION_IDLE_TIMEOUT
     assert oauth_guard.MCP_MAX_REQUEST_BODY_BYTES == 16 * 1024 * 1024 > DEFAULT_MAX_REQUEST_BODY_SIZE
 
@@ -882,14 +908,61 @@ def test_a_start_refuses_when_mcp_puts_another_layer_inside_its_body_limit(launc
     assert any("something else between RequestBodyLimitMiddleware and its handler" in m and m.endswith("refusing to start") for m in launch.errors())
 
 
-def test_the_limit_is_set_on_mcps_own_middleware_instance_which_keeps_what_it_wraps(launch):
+@pytest.mark.anyio
+async def test_the_limit_is_set_on_mcps_own_middleware_instance_which_keeps_what_it_wraps(launch, monkeypatch):
     from mcp.server.transport_security import RequestBodyLimitMiddleware
 
     launch.main()
-    manager = fastmcp_http.FastMCPStreamableHTTPSessionManager(app=types.SimpleNamespace())
-    assert isinstance(manager.asgi_app, RequestBodyLimitMiddleware)
-    assert manager.asgi_app.max_body_size == oauth_guard.MCP_MAX_REQUEST_BODY_BYTES
-    assert manager.asgi_app.app == manager._handle_request  # nothing between the limit and the handler
+    created = []
+    base = fastmcp_http.FastMCPStreamableHTTPSessionManager
+
+    class Spy(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", Spy)
+    app = launch.servers[-1].http_app()
+    async with app.router.lifespan_context(app):
+        manager = created[-1]
+        assert isinstance(manager.asgi_app, RequestBodyLimitMiddleware)
+        assert manager.asgi_app.max_body_size == oauth_guard.MCP_MAX_REQUEST_BODY_BYTES
+        assert manager.asgi_app.app == manager._handle_request  # nothing between the limit and the handler
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("dropped", ["session_idle_timeout", "max_request_body_size"])
+async def test_an_app_whose_manager_was_built_without_the_limits_refuses_to_start(launch, monkeypatch, dropped):
+    # The gate's proof on the manager the running app really built: a FastMCP that stops passing one of the two arguments
+    # leaves mcp's defaults (30 minutes, 4 MiB) and the app's startup ends in GateError instead of serving with them.
+    launch.main()
+    base = fastmcp_http.FastMCPStreamableHTTPSessionManager
+
+    class Forgetful(base):
+        def __init__(self, *args, **kwargs):
+            kwargs.pop(dropped, None)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", Forgetful)
+    app = launch.servers[-1].http_app()
+    with pytest.raises(oauth_guard.GateError):
+        async with app.router.lifespan_context(app):
+            pass
+    with pytest.raises(oauth_guard.GateError):  # uvicorn ends a failed startup with sys.exit(3): main() maps it with this record
+        oauth_guard.raise_startup_failure()
+    oauth_guard._startup_failure = None  # this test recorded it on purpose; nothing is left for the next one (the autouse fixture checks)
+
+
+def test_a_fastmcp_whose_http_app_no_longer_takes_the_limit_arguments_is_refused(monkeypatch):
+    from fastmcp.server.mixins.transport import TransportMixin
+
+    def http_app(self, path=None, middleware=None):  # no session_idle_timeout, no max_request_body_size
+        raise AssertionError("never called")
+
+    monkeypatch.setattr(TransportMixin, "http_app", http_app)
+    with pytest.raises(oauth_guard.GateError) as info:
+        oauth_guard.limit_idle_sessions(60, 1000)
+    assert "no longer takes" in str(info.value) and "max_request_body_size" in str(info.value)
 
 
 @pytest.mark.parametrize("seconds, size", [(0, 1000), (-1, 1000), (float("nan"), 1000), (float("inf"), 1000), (5, 0), (5, -1)])
@@ -973,3 +1046,425 @@ async def test_a_body_at_the_limit_reaches_the_mcp_handler_and_one_byte_more_get
 
             attachment = await http.post("/mcp", headers=headers, content=body_of(4 * ((MAX_UPLOAD_BYTES + 2) // 3) + 1000))
             assert attachment.status_code != 413 and reached == ["/mcp", "/mcp"]
+
+
+# --------------------------------------------------------------------------
+# Both protocol eras through the app main() builds: 2025-11-25 and older (sessions) and 2026-07-28 (no session)
+# --------------------------------------------------------------------------
+
+MODERN_VERSION = "2026-07-28"
+MODERN_META = {
+    "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
+    "io.modelcontextprotocol/clientCapabilities": {},
+    "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+}
+MODERN_LIST = {"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {"_meta": MODERN_META}}
+
+
+def modern_headers(extra=None):
+    return {**MCP_HEADERS, "MCP-Protocol-Version": MODERN_VERSION, "Mcp-Method": "tools/list", **(extra or {})}
+
+
+@pytest.mark.anyio
+async def test_a_2026_07_28_request_needs_the_token_opens_no_session_and_a_2025_11_25_client_still_gets_one(launch, monkeypatch):
+    document = version_1_document()
+    access = next(iter(document["access_tokens"]))
+    put_state(launch.state_dir, json.dumps(document, indent=2).encode())
+    launch.main()
+    created = []
+    base = fastmcp_http.FastMCPStreamableHTTPSessionManager
+
+    class Spy(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", Spy)
+    app, http = await http_get_app(launch.servers[-1])
+    async with app.router.lifespan_context(app), http:
+        sessions = created[-1]._server_instances
+        refused = await http.post("/mcp", headers=modern_headers(), json=MODERN_LIST)
+        assert refused.status_code == 401  # the bearer check sits in front of both eras
+        wrong = await http.post("/mcp", headers=modern_headers({"Authorization": "Bearer pat_not-a-token"}), json=MODERN_LIST)
+        assert wrong.status_code == 401
+        modern = await http.post("/mcp", headers=modern_headers({"Authorization": f"Bearer {access}"}), json=MODERN_LIST)
+        assert modern.status_code == 200 and "mcp-session-id" not in modern.headers  # self-contained: no session id at all
+        assert "tools" in modern.json()["result"] and sessions == {}  # nothing to free later: the idle limit has nothing to act on
+        legacy = await http.post(
+            "/mcp", headers={**MCP_HEADERS, "Authorization": f"Bearer {access}"},
+            json={**INITIALIZE, "params": {**INITIALIZE["params"], "protocolVersion": "2025-11-25"}},
+        )
+        assert legacy.status_code == 200 and legacy.headers.get("mcp-session-id")  # a handshake client still gets its session
+        assert list(sessions) == [legacy.headers["mcp-session-id"]]  # and that one is what the 6 hour idle limit frees
+        assert legacy.json()["result"]["protocolVersion"] == "2025-11-25"
+
+
+@pytest.mark.anyio
+async def test_the_body_limit_covers_a_2026_07_28_request_too(launch):
+    document = version_1_document()
+    access = next(iter(document["access_tokens"]))
+    put_state(launch.state_dir, json.dumps(document, indent=2).encode())
+    launch.main()
+    cap = oauth_guard.MCP_MAX_REQUEST_BODY_BYTES
+    app, http = await http_get_app(launch.servers[-1])
+    async with app.router.lifespan_context(app), http:
+        headers = modern_headers({"Authorization": f"Bearer {access}"})
+        over = await http.post("/mcp", headers=headers, content=b"x" * (cap + 1))
+        assert over.status_code == 413  # refused by mcp's middleware before either era's handler reads it
+        under = await http.post("/mcp", headers=headers, content=b"x" * 1000)
+        assert under.status_code != 413
+
+
+# --------------------------------------------------------------------------
+# The real run() path, with uvicorn's serve stubbed (no socket), and uvicorn's real startup (loopback only)
+# --------------------------------------------------------------------------
+
+PUBLIC_HOST = "mcp.example.test"  # what cloudflared forwards: the public host name, never a loopback address
+
+
+def serve_through_real_run(launch, monkeypatch, *, drop_server_class=False):
+    """Run main() with the real build_server and the real FastMCP.run (transport http, the keyword arguments main passes) and
+    uvicorn's serve() replaced by a stub that does what uvicorn does with the app, without a socket: it loads the config,
+    drives the app's lifespan with uvicorn's own lifespan class and then sends two requests through the loaded app, each with
+    a public Host header. Returns the facts the stub collected; `facts["served"]` is False if serve() was never reached."""
+    import uvicorn
+
+    monkeypatch.setattr(main_module, "build_server", real_build_server)
+    if drop_server_class:
+        monkeypatch.setattr(
+            main_module, "build_server",
+            lambda settings, **kwargs: real_build_server(settings, **{k: v for k, v in kwargs.items() if k != "server_class"}),
+        )
+    managers: list = []
+    checked: list = []
+    base = fastmcp_http.FastMCPStreamableHTTPSessionManager
+
+    class Spy(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            managers.append(self)
+
+    monkeypatch.setattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", Spy)
+    real_check = oauth_guard._check_manager
+
+    def recording_check(manager, *args):
+        checked.append(manager)
+        return real_check(manager, *args)
+
+    monkeypatch.setattr(oauth_guard, "_check_manager", recording_check)
+    facts: dict = {"served": False}
+
+    async def stub_serve(self, sockets=None):
+        facts["served"] = True
+        facts["sockets"] = sockets
+        config = self.config
+        config.load()
+        app = config.app
+        facts["app"] = app
+        built_before = len(managers)
+        lifespan = config.lifespan_class(config)  # uvicorn's own driver of the app's lifespan
+        await lifespan.startup()
+        try:
+            facts["startup_failed"] = lifespan.should_exit
+            mine = managers[built_before:]
+            facts["manager"] = mine[-1] if mine else None
+            facts["checked_on_manager"] = bool(mine) and any(item is mine[-1] for item in checked)
+            facts["user_middleware"] = [item.cls.__name__ for item in app.user_middleware]
+            transport = httpx.ASGITransport(app=config.loaded_app, client=VISITOR)
+            async with httpx.AsyncClient(transport=transport, base_url=f"http://{config.host}:{config.port}") as http:
+                # the connection is to the loopback bind (scope["server"], as uvicorn sets it); the Host header is the public name
+                headers = {"Host": PUBLIC_HOST}
+                metadata = await http.get("/.well-known/oauth-authorization-server", headers=headers)
+                mcp = await http.post("/mcp", headers={**MCP_HEADERS, **headers}, json=INITIALIZE)
+            facts["metadata_status"], facts["mcp_status"] = metadata.status_code, mcp.status_code
+            chain, node = [], getattr(app, "middleware_stack", None)
+            while node is not None and len(chain) < 40:
+                chain.append(type(node).__name__)
+                node = getattr(node, "app", None)
+            facts["middleware_stack"] = chain
+        finally:
+            await lifespan.shutdown()
+
+    monkeypatch.setattr(uvicorn.Server, "serve", stub_serve)
+    launch.main()
+    return facts
+
+
+def serving_problems(facts) -> list[str]:
+    """What is wrong with the app that the real run() handed to uvicorn, as words; [] when it is what main() must serve."""
+    problems = []
+    if not facts.get("served"):
+        return ["serve was never reached"]
+    manager = facts.get("manager")
+    if facts.get("startup_failed"):
+        problems.append("the lifespan startup failed")
+    if manager is None:
+        return [*problems, "no session manager was built"]
+    if manager.session_idle_timeout != 6 * 60 * 60:
+        problems.append(f"idle limit is {manager.session_idle_timeout}")
+    if manager.max_request_body_size != 16 * 1024 * 1024 or manager.asgi_app.max_body_size != 16 * 1024 * 1024:
+        problems.append(f"body limit is {manager.max_request_body_size}")
+    if not facts["checked_on_manager"]:
+        problems.append("the guard wrapper did not check the manager that was built")
+    if getattr(facts["app"].router.lifespan_context, "__module__", None) != "oauth_guard":
+        problems.append("the app's lifespan is not the guard wrapper")
+    guards = [name for name in (*facts["user_middleware"], *facts["middleware_stack"]) if "HostOrigin" in name]
+    if guards:
+        problems.append(f"host or origin guard present: {guards}")
+    if facts["metadata_status"] != 200:
+        problems.append(f"the well-known metadata with a public Host answered {facts['metadata_status']}")
+    if facts["mcp_status"] != 401:
+        problems.append(f"an unauthenticated /mcp with a public Host answered {facts['mcp_status']}")
+    return problems
+
+
+def test_the_app_the_real_run_hands_to_uvicorn_has_the_limits_the_guard_and_no_host_guard(launch, monkeypatch):
+    facts = serve_through_real_run(launch, monkeypatch)
+    assert serving_problems(facts) == []
+    assert facts["metadata_status"] != 421 and facts["mcp_status"] != 421  # a public Host is served, not refused
+    assert launch.errors() == []
+
+
+def test_the_run_path_check_fails_when_the_http_app_override_is_removed(launch, monkeypatch):
+    # the control for the test above: with FastMCP's own http_app (no override), run() builds the app with mcp's defaults
+    monkeypatch.setattr(oauth_guard.LimitedFastMCP, "http_app", fastmcp.FastMCP.http_app)
+    facts = serve_through_real_run(launch, monkeypatch)
+    problems = serving_problems(facts)
+    assert any(p.startswith("idle limit") for p in problems) and any(p.startswith("body limit") for p in problems)
+    assert "the guard wrapper did not check the manager that was built" in problems
+
+
+def test_the_run_path_check_fails_when_the_host_guard_keyword_is_dropped(launch, monkeypatch):
+    # the control for the host decision: without host_origin_protection=False FastMCP guards a loopback bind and a public Host gets 421
+    real_run = fastmcp.FastMCP.run
+
+    def run_without_the_keyword(self, *args, **kwargs):
+        kwargs.pop("host_origin_protection", None)
+        return real_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(oauth_guard.LimitedFastMCP, "run", run_without_the_keyword)
+    problems = serving_problems(serve_through_real_run(launch, monkeypatch))
+    assert any(p.startswith("host or origin guard present") for p in problems)
+    assert "the well-known metadata with a public Host answered 421" in problems
+
+
+def test_a_start_through_main_with_a_plain_fastmcp_is_refused_and_serves_nothing(launch, monkeypatch):
+    # build_server given no server_class builds a plain FastMCP: no limits, no check of them. main() refuses it before run().
+    with pytest.raises(SystemExit) as info:
+        serve_through_real_run(launch, monkeypatch, drop_server_class=True)
+    assert info.value.code == 1
+    (message,) = launch.errors()
+    assert message.endswith("; refusing to start") and "LimitedFastMCP" in message
+
+
+def test_require_limited_server_accepts_the_limited_class_and_objects_that_cannot_serve_http_and_refuses_a_plain_one(launch):
+    limited = real_build_server(Settings.from_env(os.environ), server_class=oauth_guard.LimitedFastMCP)
+    assert oauth_guard.require_limited_server(limited) is limited
+    plain = real_build_server(Settings.from_env(os.environ))
+    assert type(plain) is fastmcp.FastMCP
+    with pytest.raises(oauth_guard.GateError, match="LimitedFastMCP"):
+        oauth_guard.require_limited_server(plain)
+    stand_in = types.SimpleNamespace(run=lambda **kwargs: None)  # no http_app: it cannot serve HTTP
+    assert oauth_guard.require_limited_server(stand_in) is stand_in
+
+
+class _NoRoutes:
+    """An HTTP app as guard_http_app sees it, with a lifespan but no route that holds a session manager."""
+
+    routes: list = []
+
+    class router:  # noqa: N801
+        lifespan_context = staticmethod(lambda app: None)
+
+
+@pytest.mark.parametrize("transport", ["http", "streamable-http"])
+def test_an_http_app_without_a_session_manager_is_refused_for_the_http_transports(transport):
+    with pytest.raises(oauth_guard.GateError, match="no route with a session manager"):
+        oauth_guard.guard_http_app(_NoRoutes(), 60, 1000, transport=transport)
+    with pytest.raises(oauth_guard.GateError):  # the default transport is http
+        oauth_guard.guard_http_app(_NoRoutes(), 60, 1000)
+    with pytest.raises(oauth_guard.GateError):  # an object that is no app at all is not waved through either
+        oauth_guard.guard_http_app(object(), 60, 1000)
+
+
+def test_an_sse_app_without_a_session_manager_is_returned_untouched(launch):
+    app = _NoRoutes()
+    assert oauth_guard.guard_http_app(app, 60, 1000, transport="sse") is app
+    launch.main()
+    sse_app = launch.servers[-1].http_app(transport="sse")  # the real SSE app of the limited class: no session manager, not refused
+    assert sse_app.router.lifespan_context.__module__ != "oauth_guard"
+
+
+def test_uvicorn_ends_a_refused_lifespan_start_with_sys_exit_3_and_main_turns_it_into_one_refusal_line_and_status_1(launch, monkeypatch):
+    import uvicorn
+
+    monkeypatch.setattr(main_module, "build_server", real_build_server)
+    monkeypatch.setattr(main_module, "PORT", 0)  # loopback, an ephemeral port: nothing is bound before the startup fails anyway
+    base = fastmcp_http.FastMCPStreamableHTTPSessionManager
+
+    class Forgetful(base):  # the app's manager (the gate's probe has app=None) loses the body limit: mcp's 4 MiB default stays
+        def __init__(self, *args, **kwargs):
+            if kwargs.get("app", args[0] if args else None) is not None:
+                kwargs.pop("max_request_body_size", None)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", Forgetful)
+    uvicorn_exits: list = []
+    reached: list = []
+    real_serve, real_loop, real_startup = uvicorn.Server.serve, uvicorn.Server.main_loop, uvicorn.Server.startup
+
+    async def watching_serve(self, sockets=None):
+        try:
+            await real_serve(self, sockets=sockets)
+        except SystemExit as stop:
+            uvicorn_exits.append((stop.code, self.started))  # what uvicorn itself did, before main() sees it
+            raise
+
+    async def watching_loop(self):
+        reached.append("main_loop")
+        return await real_loop(self)
+
+    monkeypatch.setattr(uvicorn.Server, "serve", watching_serve)
+    monkeypatch.setattr(uvicorn.Server, "main_loop", watching_loop)
+    with pytest.raises(SystemExit) as info:
+        launch.main()
+    assert uvicorn_exits == [(3, False)]  # the premise: uvicorn 0.54 exits with 3, and the server never started
+    assert info.value.code == 1
+    (message,) = launch.errors()
+    assert message.endswith("; refusing to start") and "request body limit" in message
+    assert message.count("refusing to start") == 1  # the phrase is main's, never part of the gate's own text as well
+    assert reached == []  # the serving loop was never entered: the process does not keep serving after the refusal
+    oauth_guard._startup_failure = None  # recorded on purpose by the refused start; nothing is left for the next test
+
+
+def test_a_system_exit_with_no_recorded_refusal_keeps_its_own_status_and_logs_no_refusal(launch, monkeypatch):
+    import socket
+
+    monkeypatch.setattr(main_module, "build_server", real_build_server)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as taken:  # a loopback port that is in use: uvicorn cannot bind it
+        taken.bind(("127.0.0.1", 0))
+        taken.listen(1)
+        monkeypatch.setattr(main_module, "PORT", taken.getsockname()[1])
+        with pytest.raises(SystemExit) as info:
+            launch.main()
+    assert info.value.code == 3  # uvicorn's own status for a bind failure, not turned into 1
+    assert launch.errors() == [] and not [m for m in launch.messages() if "refusing to start" in m]
+
+
+@pytest.mark.parametrize("code", [0, 2, 7, None])
+def test_a_system_exit_from_run_with_no_recorded_refusal_is_not_swallowed(launch, monkeypatch, code):
+    class Server:
+        def run(self, **kwargs):
+            raise SystemExit(code)
+
+    monkeypatch.setattr(main_module, "build_server", lambda settings, **kwargs: Server())
+    with pytest.raises(SystemExit) as info:
+        launch.main()
+    assert info.value.code == code and launch.errors() == []
+
+
+def test_a_recorded_refusal_wins_over_any_system_exit_status(launch, monkeypatch):
+    monkeypatch.setattr(oauth_guard, "_startup_failure", None)  # first, so that teardown restores None and not the GateError set below
+
+    class Server:
+        def run(self, **kwargs):
+            oauth_guard._startup_failure = oauth_guard.GateError("the app of /mcp refused its start")
+            raise SystemExit(3)
+
+    monkeypatch.setattr(main_module, "build_server", lambda settings, **kwargs: Server())
+    with pytest.raises(SystemExit) as info:
+        launch.main()
+    assert info.value.code == 1
+    assert launch.errors() == ["the app of /mcp refused its start; refusing to start"]
+    assert oauth_guard._startup_failure is not None
+    oauth_guard._startup_failure = None  # consumed here; the autouse fixture checks that nothing is left
+
+
+# --------------------------------------------------------------------------
+# A venv that was not rebuilt, and the phrase "refusing to start" said once
+# --------------------------------------------------------------------------
+
+STALE_VENV_PROBE = """
+import importlib.metadata as metadata, logging, sys, dotenv
+dotenv.load_dotenv = lambda *a, **k: None  # never read a .env file
+mode = sys.argv[1]
+real_version = metadata.version
+def fake_version(name):
+    if mode == "stale":  # what the audit probe did: fastmcp 3.4.11 and mcp 1.30.0, no fastmcp-slim, no mcp-types
+        if name == "fastmcp": return "3.4.11"
+        if name == "mcp": return "1.30.0"
+        if name in ("fastmcp-slim", "mcp-types"): raise metadata.PackageNotFoundError(name)
+    return real_version(name)
+metadata.version = fake_version
+sys.modules["fastmcp.skills"] = None  # `import fastmcp.skills` raises ImportError, as on fastmcp 3.4
+logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="LINE %(levelname)s %(message)s")
+import main
+try:
+    main.main()
+except SystemExit as stop:
+    print("EXIT", stop.code)
+"""
+
+
+def run_stale_venv_probe(tmp_path, mode):
+    import subprocess
+    import sys
+
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(REPO_ROOT), "PYTHONDONTWRITEBYTECODE": "1", "HOME": str(tmp_path)}
+    return subprocess.run([sys.executable, "-c", STALE_VENV_PROBE, mode], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=180)
+
+
+@pytest.mark.parametrize("mode", ["stale", "import_error_only"])
+def test_a_venv_that_was_not_rebuilt_ends_in_one_refusal_line_and_status_1_with_no_traceback(tmp_path, mode):
+    result = run_stale_venv_probe(tmp_path, mode)
+    out = result.stdout.splitlines()
+    assert "Traceback" not in result.stdout + result.stderr, result.stderr[-1500:]
+    assert out[-1] == "EXIT 1", result.stdout[-1500:] + result.stderr[-1500:]
+    lines = [line for line in out if line.startswith("LINE ")]
+    assert len(lines) == 1 and lines[0].startswith("LINE ERROR ") and lines[0].endswith("; refusing to start"), lines
+    assert lines[0].count("refusing to start") == 1 and "uv sync --frozen" in lines[0]
+    if mode == "stale":
+        assert "fastmcp 3.4.11 is installed but the gate was checked only against 4.2.x" in lines[0]
+        assert "mcp 1.30.0 is installed but the gate was checked only against 2.4.x" in lines[0]
+    else:  # the versions are right but an import of the new framework fails: the same line, with the reason
+        assert "ModuleNotFoundError" in lines[0] or "ImportError" in lines[0]
+
+
+def test_a_healthy_import_order_still_binds_every_name_main_uses():
+    for name in ("PersonalAuthProvider", "build_server", "install_log_value_filter", "resolve_gated_tools", "warn_held_tools", "StateFileError"):
+        assert hasattr(main_module, name), name
+    assert main_module._import_failure is None
+
+
+def test_no_gate_refusal_text_holds_the_phrase_refusing_to_start_itself():
+    """main() adds "; refusing to start" to every refusal it logs, so a GateError or StateFileError whose own text holds the
+    phrase would log it twice."""
+    import ast
+
+    problems = []
+    for name in ("oauth_guard.py", "personal_auth.py", "oauth_store.py", "main.py"):
+        tree = ast.parse((REPO_ROOT / name).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")).endswith(("GateError", "StateFileError")):
+                for part in ast.walk(node):
+                    if isinstance(part, ast.Constant) and isinstance(part.value, str) and "refusing to start" in part.value:
+                        problems.append(f"{name}:{part.lineno}")
+    assert problems == [], problems
+
+
+@pytest.mark.parametrize("listed", [["client_secret_post", "none"], None])
+def test_a_metadata_list_the_server_was_not_checked_against_is_one_refusal_line_ending_in_the_phrase_once(launch, monkeypatch, listed):
+    real = personal_auth.build_metadata
+
+    def other(*args, **kwargs):
+        metadata = real(*args, **kwargs)
+        metadata.token_endpoint_auth_methods_supported = listed
+        return metadata
+
+    monkeypatch.setattr(personal_auth, "build_metadata", other)
+    with pytest.raises(SystemExit) as info:
+        launch.main()
+    assert info.value.code == 1
+    (message,) = launch.errors()
+    assert "token_endpoint_auth_methods_supported" in message
+    assert message.endswith("; refusing to start") and message.count("refusing to start") == 1

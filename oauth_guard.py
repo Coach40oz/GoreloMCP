@@ -58,6 +58,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
+from fastmcp import FastMCP
 from pydantic import AnyUrl
 from starlette.datastructures import Headers
 from starlette.requests import Request
@@ -96,9 +97,11 @@ MAX_REDIRECT_CHARS = 2048
 LOG_VALUE_LIMIT = 80
 MIN_PASSWORD_CHARS = 16
 
-# What the gate was checked against: the series of each framework package (3.4 means 3.4 and 3.4.x).
-# fastmcp 3.4 is a metadata wrapper over fastmcp-slim, which holds the code the gate is built on: both are checked.
-SUPPORTED_VERSIONS = (("fastmcp", "3.4"), ("fastmcp-slim", "3.4"), ("mcp", "1.30"))
+# What the gate was checked against: the series of each framework package (4.2 means 4.2 and 4.2.x; a patch release of a
+# series is accepted, house policy). fastmcp 4.2 is a metadata wrapper over fastmcp-slim, which holds the code the gate is
+# built on: both are checked. mcp-types holds the models mcp 2.4 is built on (its OAuth models among them): it is checked as well,
+# and it must be exactly the version of mcp (check_framework_versions), because the two are released together.
+SUPPORTED_VERSIONS = (("fastmcp", "4.2"), ("fastmcp-slim", "4.2"), ("mcp", "2.4"), ("mcp-types", "2.4"))
 
 
 # Said whenever the installed packages are not the ones this version was built with (docs/INSTALL.md steps 2.4 and 9.1).
@@ -117,105 +120,244 @@ class VersionGuardError(GateError):
 
 
 # --------------------------------------------------------------------------
-# Two settings of the framework that FastMCP does not expose in a way that fits this server
+# Two limits of the framework that FastMCP does not set the way this server needs
 # --------------------------------------------------------------------------
 
-# A stateful MCP session that has had no request for this long is dropped. mcp's StreamableHTTPSessionManager keeps a
-# session for the life of the process unless it is told to drop it (CVE-2026-59951; mcp 1.30 fixes it by default with a
-# 30 minute timeout, and this server keeps its own, longer limit on purpose). A client that comes back with a dropped
-# session id gets HTTP 404 "Session not found" and starts a new session, as it already does after every restart of the
-# service. Six hours is long enough for a conversation left open over a break and short enough that memory cannot grow for
-# weeks.
+# A stateful MCP session (a client of revision 2025-11-25 or older, which opens one with `initialize` and gets an
+# `Mcp-Session-Id`) that has had no request in flight for this long is dropped. mcp keeps a session for the life of the
+# process unless it is told to drop it (CVE-2026-59951; mcp 2.4 defaults to 30 minutes, and this server keeps its own,
+# longer limit on purpose). A client that comes back with a dropped session id gets HTTP 404 "Session not found" and starts
+# a new session, as it already does after every restart of the service. Six hours is long enough for a conversation left
+# open over a break and short enough that memory cannot grow for weeks. A 2026-07-28 client has no session at all (every
+# request is self-contained), so the limit does not apply to it and there is nothing to free.
 SESSION_IDLE_TIMEOUT_SECONDS = 6 * 60 * 60
 
-# The largest body /mcp accepts. mcp 1.30 refuses a request body over 4 MiB with HTTP 413 unless the session manager is
-# given another limit, and FastMCP does not pass one. upload_attachment (tools/attachments.py) takes a file of up to 10 MB
-# decoded, which is about 14.0 MB (13.3 MiB) as base64 in the JSON-RPC body, so the default would refuse every upload over about 3 MB.
-# 16 MiB holds the largest allowed attachment with margin; tests/test_main.py ties it to tools.attachments.MAX_UPLOAD_BYTES.
-# It is a different, much larger limit than MAX_BODY_BYTES (16 KiB), which guards the login endpoints and never /mcp.
+# The largest body /mcp accepts. mcp 2.4 refuses a request body over 4 MiB with HTTP 413 unless the session manager is
+# given another limit, and FastMCP's run() does not pass one. upload_attachment (tools/attachments.py) takes a file of up to
+# 10 MB decoded, which is about 14.0 MB (13.3 MiB) as base64 in the JSON-RPC body, so the default would refuse every upload
+# over about 3 MB. 16 MiB holds the largest allowed attachment with margin; tests/test_main.py ties it to
+# tools.attachments.MAX_UPLOAD_BYTES. It is a different, much larger limit than MAX_BODY_BYTES (16 KiB), which guards the
+# login endpoints and never /mcp. The limit covers both eras: mcp puts the same RequestBodyLimitMiddleware in front of the
+# 2026-07-28 handler and of the session handler.
 MCP_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+
+# What limit_idle_sessions last set; LimitedFastMCP.http_app passes these to FastMCP's own `session_idle_timeout`
+# and `max_request_body_size` arguments, so nothing of the framework is replaced.
+_http_limits: tuple[float, int] | None = None
+
+
+def http_limits() -> tuple[float, int]:
+    """The (idle seconds, body bytes) the HTTP app of /mcp is built with: what limit_idle_sessions last set, else the two
+    constants above. A server built without harden_framework (a test) is limited the same way."""
+    return _http_limits if _http_limits is not None else (SESSION_IDLE_TIMEOUT_SECONDS, MCP_MAX_REQUEST_BODY_BYTES)
+
+
+def _check_manager(manager: Any, seconds: float, max_body_bytes: int) -> None:
+    """Raise GateError unless `manager` (mcp's session manager as FastMCP builds it) carries the two limits and still puts
+    mcp's own RequestBodyLimitMiddleware, with that limit, directly around its handler."""
+    from mcp.server.transport_security import RequestBodyLimitMiddleware
+
+    missing = [
+        name
+        for name in ("session_idle_timeout", "max_request_body_size", "_handle_request", "stateless", "asgi_app")
+        if not hasattr(manager, name)
+    ]
+    if missing:
+        raise GateError(
+            f"the installed mcp session manager has no {', '.join(missing)}: idle sessions would pile up "
+            "(or uploads would be refused), so the server does not start"
+        )
+    wrapper = manager.asgi_app
+    if not isinstance(wrapper, RequestBodyLimitMiddleware) or not hasattr(wrapper, "max_body_size"):
+        raise GateError("the installed mcp session manager no longer wraps its handler in RequestBodyLimitMiddleware")
+    if getattr(wrapper, "app", None) != manager._handle_request:
+        raise GateError(
+            "the installed mcp session manager puts something else between RequestBodyLimitMiddleware and its handler; "
+            "the server does not start rather than drop a layer it added"
+        )
+    if manager.max_request_body_size != max_body_bytes or wrapper.max_body_size != max_body_bytes:
+        raise GateError(
+            f"the MCP session manager has a request body limit of {manager.max_request_body_size} bytes, "
+            f"not the {max_body_bytes} this server needs: uploads would be refused, so the server does not start"
+        )
+    if not manager.stateless and manager.session_idle_timeout != seconds:
+        raise GateError(
+            f"the MCP session manager has an idle timeout of {manager.session_idle_timeout}, not the {seconds} seconds "
+            "this server sets: idle sessions would pile up, so the server does not start"
+        )
 
 
 def limit_idle_sessions(seconds: float, max_body_bytes: int = MCP_MAX_REQUEST_BODY_BYTES) -> None:
-    """Make FastMCP's HTTP app give its session manager an idle timeout of `seconds` (stateful sessions only) and a
-    request body limit of `max_body_bytes`. FastMCP 3.4 builds `FastMCPStreamableHTTPSessionManager` (its own subclass of mcp's
-    StreamableHTTPSessionManager) inside its lifespan, looking the class up by name in fastmcp.server.http, with a fixed
-    argument list that takes neither setting, so the name is replaced by a subclass that applies them after the base class
-    has been built: it sets `session_idle_timeout` (mcp reads it when it creates a session; a manager built in stateless
-    mode keeps mcp's own, unused default, because it tracks no session) and sets `max_body_size` on `asgi_app`, the RequestBodyLimitMiddleware instance that mcp 1.30 puts
-    around the handler with a 4 MiB limit, to `max_body_bytes` (the instance is kept, not rebuilt). Stateful mode stays as it is (stateless_http is not used).
-    Calling it again sets new limits and does not stack classes.
+    """Make FastMCP's HTTP app give mcp's session manager an idle timeout of `seconds` (stateful sessions only) and a request
+    body limit of `max_body_bytes`, through FastMCP's own arguments: `FastMCP.http_app(session_idle_timeout=...,
+    max_request_body_size=...)`, which build `FastMCPStreamableHTTPSessionManager` with them. `run()` passes neither, so
+    LimitedFastMCP.http_app (the one thing this server overrides) adds them from http_limits(); no class is replaced and
+    no framework state is patched. Calling it again sets new limits.
 
-    Fails closed with GateError, at the start (a probe manager is built then) and again whenever a manager is built, when the
-    installed FastMCP no longer has that class, or mcp's manager has no `session_idle_timeout`, `max_request_body_size`,
-    `_handle_request`, or `asgi_app` is not a RequestBodyLimitMiddleware wrapping `_handle_request` directly (an extra layer of a later mcp would otherwise be dropped silently): sessions would pile up or uploads would be refused. It
-    does not check that FastMCP still builds its manager from that name; the end-to-end tests in tests/test_main.py (a
-    session with no request is freed and gets 404; a body over the limit gets 413 and one under it reaches the handler) are
-    the guard against a FastMCP that stops using it."""
+    Fails closed with GateError, at the start (a probe manager is built then) and again when the HTTP app starts
+    (guard_http_app), when the installed FastMCP's `http_app` no longer takes the two arguments, when its manager class no
+    longer builds from them, or when mcp's manager has no `session_idle_timeout`, `max_request_body_size`, `_handle_request`
+    or `asgi_app`, does not wrap `_handle_request` directly in RequestBodyLimitMiddleware (an extra layer of a later mcp
+    would otherwise be dropped silently) or does not carry the limits it was given. guard_http_app is what proves the numbers
+    on the manager that the running app really built; the end-to-end tests in tests/test_main.py (a session with no request
+    is freed and gets 404; a body over the limit gets 413 and one under it reaches the handler) prove the behavior."""
+    import inspect
     import math
 
     try:
         import fastmcp.server.http as fastmcp_http
+        from fastmcp.server.mixins.transport import TransportMixin
         from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-        from mcp.server.transport_security import RequestBodyLimitMiddleware
+        from mcp.server.transport_security import RequestBodyLimitMiddleware  # noqa: F401  (a missing name is a version problem)
     except (ImportError, AttributeError) as exc:
         raise GateError(
             f"the installed fastmcp/mcp packages do not match this version of the server ({type(exc).__name__}: {exc}); "
             f"{REBUILD_HINT}"
         ) from None
 
-    if not (math.isfinite(seconds) and seconds > 0):
+    if not (isinstance(seconds, (int, float)) and math.isfinite(seconds) and seconds > 0):
         raise GateError("the idle timeout of MCP sessions must be a positive, finite number of seconds")
     if not (isinstance(max_body_bytes, int) and max_body_bytes > 0):
         raise GateError("the request body limit of /mcp must be a positive number of bytes")
 
-    base = getattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", None)
-    if base is not None and getattr(base, "_gorelo_limited", False):
-        base = base.__mro__[1]  # a second call replaces the first limits, it does not stack on them
-    if not (isinstance(base, type) and issubclass(base, StreamableHTTPSessionManager)):
+    for owner, function in (
+        ("FastMCP.http_app", getattr(TransportMixin, "http_app", None)),
+        ("fastmcp.server.http.create_streamable_http_app", getattr(fastmcp_http, "create_streamable_http_app", None)),
+    ):
+        try:
+            names = inspect.signature(function).parameters  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            names = {}
+        lacking = [name for name in ("session_idle_timeout", "max_request_body_size") if name not in names]
+        if lacking:
+            raise GateError(
+                f"the installed fastmcp's {owner} no longer takes {', '.join(lacking)}, so the idle session limit and the "
+                "request body limit cannot be applied"
+            )
+
+    manager_class = getattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", None)
+    if not (isinstance(manager_class, type) and issubclass(manager_class, StreamableHTTPSessionManager)):
         raise GateError(
             "the installed fastmcp has no FastMCPStreamableHTTPSessionManager built on mcp's session manager, so the "
             "idle session limit and the request body limit cannot be applied"
         )
-
-    def check(manager: Any) -> None:
-        missing = [
-            name
-            for name in ("session_idle_timeout", "max_request_body_size", "_handle_request", "stateless")
-            if not hasattr(manager, name)
-        ]
-        if missing:
-            raise GateError(
-                f"the installed mcp session manager has no {', '.join(missing)}: idle sessions would pile up "
-                "(or uploads would be refused), so the server does not start"
-            )
-        wrapper = getattr(manager, "asgi_app", None)
-        if not isinstance(wrapper, RequestBodyLimitMiddleware) or not hasattr(wrapper, "max_body_size"):
-            raise GateError("the installed mcp session manager no longer wraps its handler in RequestBodyLimitMiddleware")
-        if getattr(wrapper, "app", None) != manager._handle_request:
-            raise GateError(
-                "the installed mcp session manager puts something else between RequestBodyLimitMiddleware and its handler; "
-                "refusing to start rather than drop a layer it added"
-            )
-
-    class LimitedSessionManager(base):  # type: ignore[valid-type, misc]
-        _gorelo_limited = True
-
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            check(self)
-            if not self.stateless:
-                self.session_idle_timeout = seconds
-            self.max_request_body_size = max_body_bytes
-            self.asgi_app.max_body_size = max_body_bytes  # mcp's own middleware instance, with whatever it wraps left as it is
-
     try:
-        check(LimitedSessionManager(app=None))  # a probe: the start refuses now instead of at the first request
+        probe = manager_class(app=None, session_idle_timeout=seconds, max_request_body_size=max_body_bytes)
     except GateError:
         raise
     except Exception as exc:
         raise GateError(f"the installed mcp session manager cannot be built for the gate's check: {type(exc).__name__}") from None
-    fastmcp_http.FastMCPStreamableHTTPSessionManager = LimitedSessionManager
+    _check_manager(probe, seconds, max_body_bytes)
+
+    global _http_limits, _startup_failure
+    _http_limits = (seconds, max_body_bytes)
+    _startup_failure = None  # a new start forgets what an earlier app's startup said
+
+
+# The GateError of the last HTTP app whose startup the gate refused. uvicorn (0.54) answers a failed lifespan startup by
+# logging it and calling sys.exit(3) inside serve() (uvicorn/server.py, Server.startup), so main() never sees the GateError
+# itself: it catches the SystemExit, asks for this record, and ends the start the house way (one "refusing to start" line,
+# status 1). It asks again after run() returns, in case a later uvicorn returns instead of exiting.
+_startup_failure: GateError | None = None
+
+
+def raise_startup_failure() -> None:
+    """Raise the GateError that guard_http_app recorded when an HTTP app's startup was refused, if one was. Does nothing
+    otherwise, so a SystemExit or a return of run() with no recorded refusal is left as it is."""
+    if _startup_failure is not None:
+        raise _startup_failure
+
+
+def _find_session_manager(node: Any, depth: int = 0) -> Any:
+    """The session manager behind the route of the MCP endpoint of a FastMCP HTTP app (the route's endpoint, or what it wraps
+    through `.app`, has a `session_manager` attribute), or None."""
+    if depth > 8 or node is None:
+        return None
+    if hasattr(node, "session_manager"):
+        return node
+    return _find_session_manager(getattr(node, "app", None), depth + 1)
+
+
+def guard_http_app(app: Any, seconds: float, max_body_bytes: int, transport: str = "http") -> Any:
+    """Wrap the startup of FastMCP's HTTP app `app` so that, once the session manager is built (FastMCP builds it inside the
+    lifespan), its limits are checked on that very object (`_check_manager`). A FastMCP that stops passing the two arguments
+    leaves mcp's defaults (30 minutes, 4 MiB) on the manager and the start ends in GateError, which main() reports as
+    "refusing to start". Returns `app`. An app with no streamable HTTP route is returned untouched for the SSE transport
+    only (`transport="sse"`, which has no session manager); for "http" and "streamable-http" an app with no route that
+    holds a session manager is a GateError: the limits could not be checked, and the server does not start."""
+    from contextlib import asynccontextmanager
+
+    router = getattr(app, "router", None)
+    inner = getattr(router, "lifespan_context", None)
+    has_manager = inner is not None and any(
+        _find_session_manager(getattr(route, "endpoint", None)) for route in getattr(app, "routes", ())
+    )
+    if not has_manager:
+        if transport == "sse":
+            return app
+        raise GateError(
+            "the HTTP app of /mcp has no route with a session manager (or no lifespan), so its limits cannot be checked; "
+            "the server does not start without it"
+        )
+
+    @asynccontextmanager
+    async def lifespan(scope_app: Any) -> Any:
+        global _startup_failure
+        failure: GateError | None = None
+        try:
+            async with inner(scope_app) as state:
+                holders = [h for h in (_find_session_manager(getattr(r, "endpoint", None)) for r in app.routes) if h]
+                try:
+                    if not holders or any(h.session_manager is None for h in holders):
+                        raise GateError("the HTTP app of /mcp has no session manager after its start")
+                    for holder in holders:
+                        _check_manager(holder.session_manager, seconds, max_body_bytes)
+                except GateError as exc:
+                    failure = exc
+                    raise
+                yield state
+        except BaseException:
+            if failure is not None:
+                # the manager's task group wraps what the body raised in an exception group; the caller gets the GateError itself
+                _startup_failure = failure
+                raise failure from None
+            raise
+
+    router.lifespan_context = lifespan
+    return app
+
+
+class LimitedFastMCP(FastMCP):
+    """FastMCP with this server's two limits on the /mcp HTTP app (limit_idle_sessions explains them). main.py passes it to
+    server.build_server; server.py itself imports no login module.
+
+    FastMCP 4.2 takes `session_idle_timeout` and `max_request_body_size` as arguments of `http_app()`, but `run()` (which
+    builds the app) passes neither, so mcp's defaults (30 minutes, 4 MiB) would apply. This override fills in the two
+    numbers from http_limits() when the caller gave none, and wraps the app's startup so that the limits are checked on the
+    session manager that was really built (guard_http_app). Nothing else of FastMCP changes. The transport is handed to
+    guard_http_app so that only an SSE app may go without a session manager."""
+
+    def http_app(self, *args: Any, **kwargs: Any) -> Any:
+        seconds, max_body = http_limits()
+        if kwargs.get("session_idle_timeout") is None:
+            kwargs["session_idle_timeout"] = seconds
+        if kwargs.get("max_request_body_size") is None:
+            kwargs["max_request_body_size"] = max_body
+        app = super().http_app(*args, **kwargs)
+        transport = kwargs.get("transport") or (args[4] if len(args) > 4 else "http")
+        return guard_http_app(app, kwargs["session_idle_timeout"], kwargs["max_request_body_size"], transport=transport)
+
+
+def require_limited_server(server: Any) -> Any:
+    """Return `server`, or raise GateError if it can build an HTTP app (it has `http_app`) and is not a LimitedFastMCP. main()
+    runs every server it built through this, so a plain FastMCP (which would serve with mcp's 30 minute and 4 MiB defaults and
+    no check of them) can never be served by a start that goes through main(). An object with no `http_app` cannot serve HTTP."""
+    if callable(getattr(server, "http_app", None)) and not isinstance(server, LimitedFastMCP):
+        raise GateError(
+            f"the server object is a {type(server).__name__}, not oauth_guard.LimitedFastMCP, so the idle session limit and "
+            "the request body limit would not be applied or checked"
+        )
+    return server
 
 
 def harden_framework() -> None:
@@ -246,7 +388,8 @@ def installed_version(name: str) -> str | None:
 
 
 def check_framework_versions() -> None:
-    """Raise VersionGuardError unless fastmcp and fastmcp-slim (the wrapper and the code it installs) are 3.4.x and mcp is 1.30.x. The gate swaps one route of the framework's
+    """Raise VersionGuardError unless fastmcp and fastmcp-slim (the wrapper and the code it installs) are 4.2.x and mcp and
+    mcp-types are 2.4.x (a patch release of a series is accepted), and mcp and mcp-types are the same version. The gate swaps one route of the framework's
     OAuth server for its own and wraps three others, so a release of either package that changes how those routes are
     built could leave the password page out of the path without any error. Refusing to start is the safe answer."""
     problems = []
@@ -256,6 +399,9 @@ def check_framework_versions() -> None:
             problems.append(f"{name} is not installed (the gate was checked against {series}.x)")
         elif not (found == series or found.startswith(series + ".")):
             problems.append(f"{name} {found} is installed but the gate was checked only against {series}.x")
+    mcp_version, types_version = installed_version("mcp"), installed_version("mcp-types")
+    if mcp_version is not None and types_version is not None and mcp_version != types_version:
+        problems.append(f"mcp {mcp_version} and mcp-types {types_version} are installed but they must be the same version")
     if problems:
         raise VersionGuardError(
             "; ".join(problems) + f"; refusing to build the consent gate on an unchecked framework; {REBUILD_HINT}"
@@ -859,6 +1005,16 @@ def registration_not_json_response() -> Response:
 # What a client is told when its metadata cannot be kept (the gate says it for the request body, the provider for the
 # registered client). A fixed sentence: it never repeats anything the client sent.
 METADATA_REFUSED_DESCRIPTION = "The client metadata cannot be stored."
+
+# mcp 1.30's registration handler refused a client that did not ask for both grants with this fixed description; mcp 2.4 takes
+# grant_types ["authorization_code"] alone. The provider refuses it as before (PersonalAuthProvider.register_client).
+GRANT_TYPES_REFUSED_DESCRIPTION = "grant_types must be authorization_code and refresh_token"
+REQUIRED_GRANT_TYPES = frozenset({"authorization_code", "refresh_token"})
+
+
+def grant_types_problem(grant_types: object) -> bool:
+    """True if the grant types a client registers with do not include both authorization_code and refresh_token."""
+    return not (isinstance(grant_types, (list, tuple, set, frozenset)) and REQUIRED_GRANT_TYPES <= set(grant_types))
 
 
 def registration_metadata_response() -> Response:

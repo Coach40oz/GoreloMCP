@@ -122,6 +122,8 @@ EMAIL_ACTION = re.compile(r"\b(?<!secondary )(?:emails?|emailed|notify|notif\w+)
 EMAIL_WHO = {
     "create_ticket": ("send_created_email=true also emails the contact", "may still notify contacts"),
     "update_ticket": ("a status change may email the contact",),
+    # 2.0.0: the status change of the close-out may email the ticket's contact; send_email=false skips it; the note is Private
+    "close_out_ticket": ("the status change may email the ticket's contact", "send_email=false skips it", "emails nobody"),
     "create_ticket_comment": (
         "private (default) nobody",
         "public the ticket contact and secondary contacts",  # the words of SendEmail's published text (1.7.5)

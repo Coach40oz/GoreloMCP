@@ -310,7 +310,7 @@ def test_the_numbers_are_the_ones_the_release_was_designed_with():
     assert oauth_guard.BODY_LIMITED_PATHS == ("/authorize", "/token", "/register", "/revoke")
     assert oauth_guard.MAX_METADATA_DEPTH == 16
     assert oauth_guard.LOG_VALUE_LIMIT == 80 and oauth_guard.MIN_PASSWORD_CHARS == 16
-    assert oauth_guard.SUPPORTED_VERSIONS == (("fastmcp", "3.4"), ("fastmcp-slim", "3.4"), ("mcp", "1.30"))
+    assert oauth_guard.SUPPORTED_VERSIONS == (("fastmcp", "4.2"), ("fastmcp-slim", "4.2"), ("mcp", "2.4"), ("mcp-types", "2.4"))
 
 
 async def test_a_new_provider_has_the_limiters_with_those_numbers(state_dir, make_provider):
@@ -831,6 +831,67 @@ async def test_a_registration_with_an_unacceptable_redirect_address_is_refused_a
     assert not (state_dir / STATE_FILE).exists()  # nothing was saved either
     (line,) = [m for m in lines(caplog) if m.startswith("register outcome=")]
     assert line.startswith("register outcome=refused reason=redirect_") and f"ip={OPERATOR_IP}" in line
+
+
+# mcp 1.30 answered 400 "grant_types must be authorization_code and refresh_token" for a client that did not ask for both; mcp 2.4
+# takes ["authorization_code"] alone, so the provider keeps the old refusal.
+GRANT_TYPE_LISTS = [
+    ["authorization_code"],
+    ["refresh_token"],
+    [],
+    ["implicit", "authorization_code"],
+    ["refresh_token", "client_credentials"],
+]
+
+
+@pytest.mark.parametrize("grant_types", GRANT_TYPE_LISTS, ids=[repr(g) for g in GRANT_TYPE_LISTS])
+async def test_a_registration_that_does_not_ask_for_both_grants_is_refused_with_the_fixed_400_and_stores_nothing(
+    state_dir, make_provider, serve, caplog, grant_types
+):
+    capture(caplog)
+    provider = make_provider(state_dir)
+    async with serve(provider) as gate:
+        reply = await register_over_http(gate.at(), grant_types=grant_types)
+    assert reply.status_code == 400
+    body = reply.json()
+    assert body["error"] == "invalid_client_metadata" and set(body) == {"error", "error_description"}
+    # authorization_code missing is the framework's own answer first (mcp 2.4); every other list is ours, with the 1.30 text
+    assert body["error_description"] in {oauth_guard.GRANT_TYPES_REFUSED_DESCRIPTION, "grant_types must include 'authorization_code'"}
+    if "authorization_code" in grant_types:
+        assert body["error_description"] == oauth_guard.GRANT_TYPES_REFUSED_DESCRIPTION == "grant_types must be authorization_code and refresh_token"
+    assert provider.clients == {} and not (state_dir / STATE_FILE).exists()
+
+
+async def test_the_provider_refuses_a_client_without_both_grants_whoever_calls_it_and_logs_one_fixed_line(state_dir, make_provider, caplog):
+    capture(caplog)
+    provider = make_provider(state_dir)
+    for n, grants in enumerate(GRANT_TYPE_LISTS, start=1):
+        caplog.clear()
+        client = OAuthClientInformationFull(
+            client_id=f"{n:08d}-aaaa-4bbb-8ccc-{n:012d}", client_secret="s", client_id_issued_at=int(provider._now()),
+            redirect_uris=[AnyUrl(REDIRECT)], grant_types=grants,
+        )
+        with pytest.raises(RegistrationError) as info:
+            await provider.register_client(client)
+        assert info.value.error == "invalid_client_metadata"
+        assert info.value.error_description == oauth_guard.GRANT_TYPES_REFUSED_DESCRIPTION
+        assert lines(caplog) == ["register outcome=refused reason=grant_types ip=-"]
+    assert provider.clients == {} and not (state_dir / STATE_FILE).exists()
+
+
+async def test_a_registration_with_both_grants_still_registers_in_any_order_and_with_a_third_grant_the_framework_allows(state_dir, make_provider, serve):
+    provider = make_provider(state_dir)
+    async with serve(provider) as gate:
+        for grants in (["authorization_code", "refresh_token"], ["refresh_token", "authorization_code"]):
+            assert (await register_over_http(gate.at(), grant_types=grants)).status_code == 201
+    assert len(provider.clients) == 2
+
+
+def test_grant_types_problem_looks_at_the_set_and_never_raises():
+    assert oauth_guard.grant_types_problem(["authorization_code", "refresh_token"]) is False
+    assert oauth_guard.grant_types_problem(["refresh_token", "authorization_code", "x"]) is False
+    for bad in (["authorization_code"], ["refresh_token"], [], None, "authorization_code refresh_token", 5, {"authorization_code": 1}):
+        assert oauth_guard.grant_types_problem(bad) is True, bad
 
 
 async def test_an_empty_list_of_redirect_addresses_is_refused_by_the_framework_before_the_provider_sees_it(state_dir, make_provider, serve):
@@ -2906,15 +2967,26 @@ async def test_the_second_line_alone_gives_the_frameworks_handler_a_clean_400_an
     app = Starlette(routes=[route for route in real_routes(provider) if route.path == "/register"])
     transport = httpx.ASGITransport(app=app, client=(OPERATOR_IP, 40000))
     deep = '{"a":' * 16 + "1" + "}" * 16
+    # (body, is it a lone surrogate escape that the framework's own JSON parser refuses before the provider sees it)
     bodies = [
-        registration_json(client_name='"a\\ud800b"'), registration_json(scope='"\\udfff"'),
-        registration_json(jwks='{"keys": [{"kty": "\\ud800"}]}'), registration_json(jwks=deep),
+        (registration_json(client_name='"a\\ud800b"'), True), (registration_json(scope='"\\udfff"'), True),
+        (registration_json(jwks='{"keys": [{"kty": "\\ud800"}]}'), True), (registration_json(jwks=deep), False),
     ]
     async with httpx.AsyncClient(transport=transport, base_url="http://mcp.test") as http:
-        for body in bodies:
+        for body, framework_parses_it in bodies:
             reply = await http.post("/register", content=body, headers={"content-type": "application/json"})
             assert reply.status_code == 400, body
-            assert reply.json() == {"error": "invalid_client_metadata", "error_description": oauth_guard.METADATA_REFUSED_DESCRIPTION}
+            answer = reply.json()
+            assert answer["error"] == "invalid_client_metadata" and set(answer) == {"error", "error_description"}, body
+            if framework_parses_it:
+                # mcp 2.4 reads the body with its own JSON parser, which refuses a lone surrogate escape with its own error text
+                # (a position, never a value); only these three bodies get that text
+                assert re.fullmatch(r": Invalid JSON: [^\n]*", answer["error_description"]), (body, answer)
+                assert answer["error_description"] != oauth_guard.METADATA_REFUSED_DESCRIPTION
+            else:
+                # a body that parses (nesting too deep) reaches the provider, whose fixed text is the answer
+                assert answer["error_description"] == oauth_guard.METADATA_REFUSED_DESCRIPTION, body
+            assert "ud800" not in reply.text and "udfff" not in reply.text, body
         ok = await http.post("/register", content=registration_json(client_name='"Claude"'), headers={"content-type": "application/json"})
         assert ok.status_code == 201
     assert len(provider.clients) == 1  # only the one that could be kept
@@ -3563,37 +3635,43 @@ async def test_a_password_that_is_blanked_after_the_provider_was_built_stops_get
 
 
 _BASE_CASES = [
-    ({"fastmcp": "3.4.11", "mcp": "1.30.0"}, True),
-    ({"fastmcp": "3.4.0", "mcp": "1.30.9"}, True),
-    ({"fastmcp": "3.4", "mcp": "1.30"}, True),
-    ({"fastmcp": "3.4.9.dev1", "mcp": "1.30.1"}, True),
-    ({"fastmcp": "3.5.0", "mcp": "1.30.0"}, False),
-    ({"fastmcp": "3.3.9", "mcp": "1.30.0"}, False),
-    ({"fastmcp": "3.2.4", "mcp": "1.30.0"}, False),  # the series of the release before the security upgrade
-    ({"fastmcp": "4.0.0", "mcp": "1.30.0"}, False),
-    ({"fastmcp": "2.14.0", "mcp": "1.30.0"}, False),
-    ({"fastmcp": "3.40.1", "mcp": "1.30.0"}, False),  # starts like 3.4 and is 3.40
-    ({"fastmcp": "3.4.11", "mcp": "1.31.0"}, False),
-    ({"fastmcp": "3.4.11", "mcp": "1.27.0"}, False),  # the series of the release before the security upgrade
-    ({"fastmcp": "3.4.11", "mcp": "1.3.0"}, False),
-    ({"fastmcp": "3.4.11", "mcp": "1.300.0"}, False),
-    ({"fastmcp": "3.4.11", "mcp": "2.0.0"}, False),
-    ({"fastmcp": "3.4.11", "mcp": None}, False),  # not installed
-    ({"fastmcp": None, "mcp": "1.30.0"}, False),
-    ({"fastmcp": "", "mcp": "1.30.0"}, False),
+    ({"fastmcp": "4.2.10", "mcp": "2.4.0"}, True),
+    ({"fastmcp": "4.2.0", "mcp": "2.4.9"}, True),
+    ({"fastmcp": "4.2", "mcp": "2.4"}, True),
+    ({"fastmcp": "4.2.9.dev1", "mcp": "2.4.1"}, True),
+    ({"fastmcp": "4.3.0", "mcp": "2.4.0"}, False),
+    ({"fastmcp": "4.1.9", "mcp": "2.4.0"}, False),
+    ({"fastmcp": "3.4.11", "mcp": "2.4.0"}, False),  # the series of the release before the 4.2 upgrade
+    ({"fastmcp": "5.0.0", "mcp": "2.4.0"}, False),
+    ({"fastmcp": "2.14.0", "mcp": "2.4.0"}, False),
+    ({"fastmcp": "4.20.1", "mcp": "2.4.0"}, False),  # starts like 4.2 and is 4.20
+    ({"fastmcp": "4.2.10", "mcp": "2.5.0"}, False),
+    ({"fastmcp": "4.2.10", "mcp": "1.30.0"}, False),  # the series of the release before the 4.2 upgrade
+    ({"fastmcp": "4.2.10", "mcp": "1.27.0"}, False),
+    ({"fastmcp": "4.2.10", "mcp": "2.3.0"}, False),
+    ({"fastmcp": "4.2.10", "mcp": "2.40.0"}, False),
+    ({"fastmcp": "4.2.10", "mcp": "3.0.0"}, False),
+    ({"fastmcp": "4.2.10", "mcp": None}, False),  # not installed
+    ({"fastmcp": None, "mcp": "2.4.0"}, False),
+    ({"fastmcp": "", "mcp": "2.4.0"}, False),
 ]
-# fastmcp 3.4 is a metadata wrapper; the code is in fastmcp-slim, which is checked too (it follows fastmcp unless a case says otherwise)
-VERSION_CASES = [({**versions, "fastmcp-slim": versions["fastmcp"]}, fine) for versions, fine in _BASE_CASES] + [
-    ({"fastmcp": "3.4.11", "fastmcp-slim": "3.4.11", "mcp": "1.30.0"}, True),
-    ({"fastmcp": "3.4.11", "fastmcp-slim": "3.5.0", "mcp": "1.30.0"}, False),  # the wrapper is right, the code is not
-    ({"fastmcp": "3.4.11", "fastmcp-slim": "3.3.9", "mcp": "1.30.0"}, False),
-    ({"fastmcp": "3.4.11", "fastmcp-slim": None, "mcp": "1.30.0"}, False),  # not installed
-    ({"fastmcp": "3.4.11", "fastmcp-slim": "", "mcp": "1.30.0"}, False),
+# fastmcp 4.2 is a metadata wrapper; the code is in fastmcp-slim, which is checked too (it follows fastmcp unless a case says otherwise)
+# mcp-types follows mcp (the same version) unless a case says otherwise
+VERSION_CASES = [({**versions, "fastmcp-slim": versions["fastmcp"], "mcp-types": versions["mcp"]}, fine) for versions, fine in _BASE_CASES] + [
+    ({"fastmcp": "4.2.10", "fastmcp-slim": "4.2.10", "mcp": "2.4.0", "mcp-types": "2.4.0"}, True),
+    ({"fastmcp": "4.2.10", "fastmcp-slim": "4.3.0", "mcp": "2.4.0", "mcp-types": "2.4.0"}, False),  # the wrapper is right, the code is not
+    ({"fastmcp": "4.2.10", "fastmcp-slim": "4.1.9", "mcp": "2.4.0", "mcp-types": "2.4.0"}, False),
+    ({"fastmcp": "4.2.10", "fastmcp-slim": None, "mcp": "2.4.0", "mcp-types": "2.4.0"}, False),  # not installed
+    ({"fastmcp": "4.2.10", "fastmcp-slim": "", "mcp": "2.4.0", "mcp-types": "2.4.0"}, False),
+    ({"fastmcp": "4.2.10", "fastmcp-slim": "4.2.10", "mcp": "2.4.0", "mcp-types": "2.5.0"}, False),  # mcp-types out of the series
+    ({"fastmcp": "4.2.10", "fastmcp-slim": "4.2.10", "mcp": "2.4.0", "mcp-types": "1.30.0"}, False),
+    ({"fastmcp": "4.2.10", "fastmcp-slim": "4.2.10", "mcp": "2.4.0", "mcp-types": None}, False),  # not installed
+    ({"fastmcp": "4.2.10", "fastmcp-slim": "4.2.10", "mcp": "2.4.0", "mcp-types": ""}, False),
 ]
 
 
 @pytest.mark.parametrize("versions, fine", VERSION_CASES, ids=[f"fastmcp {v['fastmcp']} slim {v['fastmcp-slim']} mcp {v['mcp']}" for v, _ in VERSION_CASES])
-def test_the_gate_starts_only_on_fastmcp_3_4_and_mcp_1_30(tmp_path, monkeypatch, versions, fine):
+def test_the_gate_starts_only_on_fastmcp_4_2_and_mcp_2_4(tmp_path, monkeypatch, versions, fine):
     monkeypatch.setattr(oauth_guard, "installed_version", versions.get)
     target = tmp_path / "oauth-state"
     if fine:
@@ -3611,14 +3689,34 @@ def test_the_gate_starts_only_on_fastmcp_3_4_and_mcp_1_30(tmp_path, monkeypatch,
     assert not target.exists()
 
 
+@pytest.mark.parametrize("mcp, types", [("2.4.0", "2.4.1"), ("2.4.1", "2.4.0"), ("2.4.9", "2.4"), ("2.4", "2.4.0")])
+def test_mcp_and_mcp_types_of_one_series_but_not_the_same_version_stop_the_gate(tmp_path, monkeypatch, mcp, types):
+    versions = {"fastmcp": "4.2.10", "fastmcp-slim": "4.2.10", "mcp": mcp, "mcp-types": types}
+    monkeypatch.setattr(oauth_guard, "installed_version", versions.get)
+    with pytest.raises(VersionGuardError, match=f"mcp {mcp} and mcp-types {types} are installed but they must be the same version") as info:
+        oauth_guard.check_framework_versions()
+    assert str(info.value).endswith("then restart")
+    target = tmp_path / "oauth-state"
+    with pytest.raises(VersionGuardError):
+        PersonalAuthProvider(base_url=BASE_URL, password=PASSWORD, state_dir=str(target))
+    assert not target.exists()
+
+
+def test_a_patch_series_is_still_accepted_for_every_package_the_gate_names(monkeypatch):
+    versions = {"fastmcp": "4.2.99", "fastmcp-slim": "4.2.0", "mcp": "2.4.7", "mcp-types": "2.4.7"}
+    monkeypatch.setattr(oauth_guard, "installed_version", versions.get)
+    oauth_guard.check_framework_versions()
+
+
 def oauth_guard_ok(name: str, version: str) -> bool:
     series = dict(oauth_guard.SUPPORTED_VERSIONS)[name]
     return version == series or version.startswith(series + ".")
 
 
 def test_the_versions_installed_here_are_the_ones_the_gate_was_checked_against():
-    assert oauth_guard.installed_version("fastmcp-slim").startswith("3.4.")
-    assert oauth_guard.installed_version("fastmcp").startswith("3.4.") and oauth_guard.installed_version("mcp").startswith("1.30.")
+    assert oauth_guard.installed_version("fastmcp-slim").startswith("4.2.")
+    assert oauth_guard.installed_version("fastmcp").startswith("4.2.") and oauth_guard.installed_version("mcp").startswith("2.4.")
+    assert oauth_guard.installed_version("mcp-types") == oauth_guard.installed_version("mcp")
     assert oauth_guard.installed_version("a-package-that-does-not-exist") is None
     oauth_guard.check_framework_versions()  # a package upgrade that moves either series fails here, on purpose
 
@@ -3638,8 +3736,8 @@ def test_a_package_whose_metadata_cannot_be_read_counts_as_not_installed_and_sto
 async def test_a_framework_that_changes_after_the_provider_was_built_stops_get_routes(state_dir, make_provider, monkeypatch):
     provider = make_provider(state_dir)
     assert provider.get_routes("/mcp")
-    monkeypatch.setattr(oauth_guard, "installed_version", {"fastmcp": "3.5.0", "fastmcp-slim": "3.5.0", "mcp": "1.30.0"}.get)
-    with pytest.raises(VersionGuardError, match="fastmcp 3.5.0"):
+    monkeypatch.setattr(oauth_guard, "installed_version", {"fastmcp": "4.3.0", "fastmcp-slim": "4.3.0", "mcp": "2.4.0", "mcp-types": "2.4.0"}.get)
+    with pytest.raises(VersionGuardError, match="fastmcp 4.3.0"):
         provider.get_routes("/mcp")
 
 

@@ -131,13 +131,34 @@ class Fake150(FakeGorelo):
         r("PATCH", "/v1/projects/{projectId}/comments/{commentId}", self.patch_project_comment)
         r("DELETE", "/v1/projects/{projectId}/comments/{commentId}", self.delete_project_comment)
         r("PATCH", "/v1/projects/{projectId}/tasks/{taskId}/comments/{commentId}", self.patch_task_comment)
+        r("GET", "/v1/time-entries", self.list_entries)  # list_time_entries and the repeat check of close_out_ticket (2.0.0, closeout area)
         # overrides of what FakeGorelo already serves
         self.handlers["PATCH /v1/contacts/{contactId}"] = self.patch_contact_with_tags
         self.handlers["POST /v1/items"] = self.post_item
         self.handlers["POST /v1/invoices"] = self.post_invoice_with_tax
         self.handlers["PATCH /v1/tickets/{ticketId}"] = self.patch_ticket_with_source
         self.handlers["GET /v1/clients/{clientId}"] = self.get_client_with_domains
+        self.handlers["GET /v1/tickets/statuses"] = self.statuses_with_base
         self.handlers["GET /v1/clients/{clientId}/locations"] = lambda q: envelope(list(self.locations.get(int(self.part(q, 3)), [])))
+
+    # -- the closeout area (2.0.0): the statuses carry a BaseStatus (4 is Closed), the time entries can be listed
+
+    BASE_STATUS = {1: 1, 2: 2, 3: 3, 4: 4, 6: 5}  # status id -> BaseStatus.Id of the invented statuses of the fake
+
+    def statuses_with_base(self, q):
+        return envelope(
+            [{"Id": i, "Name": n, "BaseStatus": {"Id": self.BASE_STATUS.get(i, 2), "Name": "base"}} for i, n in self.status_names.items()]
+        )
+
+    def list_entries(self, q):
+        rows = [dict((k, v) for k, v in e.items() if not k.startswith("_")) for i, e in self.time_entries.items() if ("time_entry", i) not in self.deleted]
+        if "TicketIds" in q.query:
+            wanted = {x.lower() for x in q.query["TicketIds"].split(",")}
+            rows = [e for e in rows if isinstance(e.get("Ticket"), dict) and str(e["Ticket"]["Id"]).lower() in wanted]
+        if "UserIds" in q.query:
+            users = {int(x) for x in q.query["UserIds"].split(",")}
+            rows = [e for e in rows if e["User"]["Id"] in users]
+        return self.paged(rows, q)
 
     # -- alerts: Gorelo changes the whole stack (same title, type and client) with the alert
 

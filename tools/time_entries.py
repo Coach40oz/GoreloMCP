@@ -1,8 +1,10 @@
 """Time entries and their lookups: billing roles, work types (toolset "time").
 
-Seven tools, every one in toolset "time":
+Eight tools, every one in toolset "time" (close_out_ticket is a ninth tool of that toolset, but it lives in tools/closeout.py):
 
-    list_time_entries    read         GET /v1/time-entries (paged)
+    list_time_entries    read         GET /v1/time-entries (paged); ticket_ids takes GUIDs, display numbers and numbers
+    list_tickets_without_time read    GET /v1/tickets (closed window, every page, capped), then GET /v1/time-entries in batches
+                                      of 100 ticket ids (every page of each batch)
     get_time_entry       read         GET /v1/time-entries/{timeEntryId}
     create_time_entry    write        POST /v1/time-entries, then GET /v1/time-entries/{timeEntryId} to return the record;
                                       a ticket number or display number is first looked up (GET /v1/tickets), and
@@ -24,7 +26,8 @@ the list in step with the ops=[...] of the declarations below):
     GET /v1/billing-roles
     GET /v1/work-types
 
-and, for create_time_entry only, three reads that happen before the POST:
+and, for create_time_entry only (list_time_entries and list_tickets_without_time also declare GET /v1/tickets), three reads
+that happen before the POST:
 
     GET /v1/tickets                  a ticket number or display number (tools/_ticket_ref.py); never for a GUID
     GET /v1/tickets/{ticketId}       auto_service_line: the ticket's ClientId, LocationId and BillingOverride.ServiceLine
@@ -70,7 +73,8 @@ Rules that shape the code (the evidence is in docs/API-OBSERVED-BEHAVIOR.md and 
   key (null is valid) are shape errors. The constants ACTIVE_CONTRACT_STATUS, HOURLY_LABOR_TERMS and NO_LABOR_TERMS are plain
   ints here (no tool module imports another); a test pins them to the tables of tools/contracts.py. Every read happens before
   the POST, so a refusal writes nothing, and every purely local refusal (a blank comment, an entry day that cannot be computed)
-  comes before the first request. The list filter ticket_ids stays GUID only.
+  comes before the first request. The list filter ticket_ids takes GUIDs, display numbers and numbers too (2.0.0; each one that is
+  not a GUID is one lookup request, after every local check).
 * Notes and warnings come from the read-back, never from what was sent (the key is added beside the record and never replaces
   a field or an existing warning, it is appended to it). A service line Id was sent (service_line_id, the pick or the
   ticket's own line) and the record has no ServiceLine or another one: a `warning` (check the entry before it is invoiced, do
@@ -107,10 +111,12 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Any
 
 from fastmcp import Context
+from fastmcp.exceptions import ToolError
 from pydantic import Field, Strict
 
 from gorelo_client import GoreloAPIError, GoreloClient
 from tools._common import (
+    FILTER_IDS_MAX,
     StrictBool,
     StrictId,
     build_body,
@@ -120,6 +126,7 @@ from tools._common import (
     csv_ids,
     describe_value,
     expect_object,
+    format_gorelo_error,
     gorelo_tool,
     guid,
     guids,
@@ -130,9 +137,10 @@ from tools._common import (
     positive_ids,
     reread_after_write,
     require_confirm,
+    summary_rows,
     utc_iso,
 )
-from tools._ticket_ref import TICKET_LIST_OP, resolve_ticket_id
+from tools._ticket_ref import TICKET_LIST_OP, check_ticket_reference, resolve_ticket_id
 
 LIST_OP = "GET /v1/time-entries"
 GET_OP = "GET /v1/time-entries/{timeEntryId}"
@@ -365,6 +373,41 @@ def _attachments(param: str, value: Any) -> list[dict[str, str]] | None:
     return cleaned
 
 
+def _ticket_references(param: str, values: Any) -> list[str] | None:
+    """The ticket references of a list filter (GUIDs, display numbers, numbers), checked locally with ZERO requests:
+    trimmed texts, at most FILTER_IDS_MAX of them (Gorelo's measured limit for one id filter, the same message as csv_ids).
+    An empty list is the same error as for any other GUID list."""
+    if values is None:
+        return None
+    if not isinstance(values, (list, tuple)) or not values:
+        guids(param, values)  # the house message for an empty list or a value that is not a list
+    references = [check_ticket_reference(f"{param}[{position}]", item) for position, item in enumerate(values)]
+    csv_ids(param, references)  # the 100 ids limit and its message
+    return references
+
+
+LOOKUP_REFERENCES_MAX = 10  # references that are not GUIDs in one call: each can cost up to 20 lookup pages (LOOKUP_MAX_PAGES)
+
+
+def _check_lookup_cap(param: str, references: list[str] | None) -> None:
+    """Refuse, with zero requests, a list that holds more than LOOKUP_REFERENCES_MAX references that are not GUIDs (a number or a
+    display number is one GET /v1/tickets lookup, up to 20 pages, on a key-wide limit of about one request a second)."""
+    if references is None:
+        return
+    lookups: dict[str, str] = {}
+    for reference in references:
+        try:
+            guid(param, reference)
+        except ValueError:
+            lookups.setdefault(reference.casefold(), reference)
+    if len(lookups) > LOOKUP_REFERENCES_MAX:
+        raise ValueError(
+            f"{param}: {len(lookups)} of the references are numbers or display numbers, and one call looks up at most "
+            f"{LOOKUP_REFERENCES_MAX} (each lookup can take up to 20 requests, and Gorelo allows about one request a second); "
+            f"pass ticket GUIDs instead (a GUID needs no lookup, and up to 100 are allowed) or split the list"
+        )
+
+
 # --------------------------------------------------------------------------
 # auto_service_line: the ticket's own service line, else the one Hourly line that covers the ticket (all reads, before the POST)
 # --------------------------------------------------------------------------
@@ -419,9 +462,9 @@ class _Ticket:
     own_line: tuple[int, str] | None  # BillingOverride.ServiceLine as (Id, label), None when the ticket has none
 
 
-async def _read_ticket(client: GoreloClient, ticket: str) -> _Ticket:
+async def _read_ticket(client: GoreloClient, ticket: str, *, tool: str = "create_time_entry") -> _Ticket:
     """The ClientId, LocationId and BillingOverride.ServiceLine of the ticket, or a shape error for anything unusable."""
-    data = await client.get_one(TICKET_GET_OP, path_params={"ticketId": ticket}, tool="create_time_entry")
+    data = await client.get_one(TICKET_GET_OP, path_params={"ticketId": ticket}, tool=tool)
     if not isinstance(data, dict):
         raise _unusable(TICKET_GET_OP, f"Data is {describe_value(data)}, not the ticket")
     for key in ("ClientId", "LocationId"):
@@ -544,7 +587,7 @@ def _margin_refusal(contract: _Contract, day: date) -> str:
     )
 
 
-async def _auto_service_line(client: GoreloClient, ticket: str, day: date) -> _Pick:
+async def _auto_service_line(client: GoreloClient, ticket: str, day: date, *, tool: str = "create_time_entry") -> _Pick:
     """The service line to send for this ticket and day. Every read happens here, before the POST.
 
     The ticket's own service line (BillingOverride.ServiceLine) wins and costs no contracts request. Otherwise the Active
@@ -553,7 +596,7 @@ async def _auto_service_line(client: GoreloClient, ticket: str, day: date) -> _P
     ValueError that lists them, none is a pick with no line. A contract with an Hourly line that covers the day only through
     the one-day margin is a ValueError too. The pick also carries the other labor lines of the covering contracts.
     """
-    seen = await _read_ticket(client, ticket)
+    seen = await _read_ticket(client, ticket, tool=tool)
     if seen.own_line is not None:
         return _Pick(line_id=seen.own_line[0], own_label=seen.own_line[1])
     if seen.client_id is None:
@@ -568,7 +611,7 @@ async def _auto_service_line(client: GoreloClient, ticket: str, day: date) -> _P
             "StatusIds": csv_ids("status_ids", [ACTIVE_CONTRACT_STATUS]),
         },
         page_size=CONTRACTS_PAGE_SIZE,
-        tool="create_time_entry",
+        tool=tool,
     )
     if scan.count_mismatch:
         raise _unusable(
@@ -724,11 +767,192 @@ def _annotate(
 
 
 # --------------------------------------------------------------------------
+# The steps of create_time_entry, shared with close_out_ticket (tools/closeout.py): the local checks, the service line, the write
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _EntryPlan:
+    """Every input of a time entry, checked locally (zero requests). `values` has ticket_id None until it is resolved."""
+
+    values: dict[str, Any]
+    task: str | None
+    started: str | None
+    ended: str | None
+    hours: float | None
+    no_service_line: bool
+    auto_service_line: bool
+    day: date | None  # the entry's UTC day, computed only for auto_service_line
+
+
+def _plan_entry(
+    *,
+    has_ticket: bool,
+    task_id: str | None,
+    user_id: Any,
+    started_on: str | None,
+    ended_on: str | None,
+    actual_hours: Any,
+    billable_status_id: Any,
+    billing_role_id: Any,
+    work_type_id: Any,
+    service_line_id: Any,
+    no_service_line: bool,
+    auto_service_line: bool,
+    comment: str | None,
+    distance: Any,
+    attachments: Any,
+    comment_param: str = "comment",
+) -> _EntryPlan:
+    """Every purely local check of create_time_entry, in its order, and the body values. Raises ValueError naming the parameter."""
+    task = guid("task_id", task_id) if task_id is not None else None
+    if has_ticket == (task is not None):
+        got = "both" if has_ticket else "neither"
+        raise ValueError(
+            "ticket_id and task_id: give exactly one of them (a time entry is logged against one ticket or one "
+            f"task), got {got}"
+        )
+    user = positive_id("user_id", user_id)
+    started = utc_iso("started_on", started_on)
+    ended = utc_iso("ended_on", ended_on)
+    hours = _hours("actual_hours", actual_hours)
+    given = [
+        name
+        for name, value in (("started_on", started), ("ended_on", ended), ("actual_hours", hours))
+        if value is not None
+    ]
+    if len(given) < 2:
+        seen = f"only {given[0]}" if given else "none of them"
+        raise ValueError(
+            "started_on, ended_on and actual_hours: give at least two of them (Gorelo derives the third; with all "
+            f"three it checks that they agree), got {seen}"
+        )
+    _check_order("started_on", started, "ended_on", ended, why="a time entry cannot end before or when it starts")
+    if no_service_line and service_line_id is not None:
+        raise ValueError(
+            "no_service_line: cannot be true together with service_line_id (no_service_line bills the entry to no "
+            "contract, service_line_id bills it to that service line); give one of them"
+        )
+    if auto_service_line:
+        if task is not None:
+            raise ValueError(
+                "auto_service_line: needs ticket_id (the client is read from the ticket), so it cannot be used for a "
+                "task entry; pass service_line_id or no_service_line, or leave auto_service_line false"
+            )
+        if service_line_id is not None or no_service_line:
+            raise ValueError(
+                "auto_service_line: cannot be true together with service_line_id or no_service_line (auto_service_line "
+                "picks the service line itself); give one of them"
+            )
+    values = {
+        "ticket_id": None,  # the GUID, once resolved
+        "task_id": task,
+        "user_id": user,
+        "started_on": started,
+        "ended_on": ended,
+        "actual_hours": hours,
+        "billable_status_id": _billable_status("billable_status_id", billable_status_id),
+        "billing_role_id": _optional_id("billing_role_id", billing_role_id),
+        "work_type_id": _optional_id("work_type_id", work_type_id),
+        "service_line_id": _optional_id("service_line_id", service_line_id),
+        "comment": non_empty(comment_param, comment),  # a blank comment is refused here, before any request
+        "distance": _distance("distance", distance),
+        "attachments": _attachments("attachments", attachments),
+    }
+    day = _entry_day(started, ended, hours) if auto_service_line else None  # local, so it also costs no request when it refuses
+    return _EntryPlan(values, task, started, ended, hours, no_service_line, auto_service_line, day)
+
+
+async def _choose_service_line(
+    client: GoreloClient, plan: _EntryPlan, ticket: str | None, *, tool: str
+) -> tuple[dict[str, Any], _Pick | None]:
+    """The body values with the service line of auto_service_line filled in (reads only), and the pick (None without auto)."""
+    values = dict(plan.values)
+    values["ticket_id"] = ticket
+    if not plan.auto_service_line:
+        return values, None
+    pick = await _auto_service_line(client, ticket, plan.day, tool=tool)
+    if pick.line_id is not None:
+        values["service_line_id"] = pick.line_id
+    return values, pick
+
+
+async def _post_time_entry(
+    ctx: Context,
+    client: GoreloClient,
+    plan: _EntryPlan,
+    values: dict[str, Any],
+    pick: _Pick | None,
+    ticket: str | None,
+    *,
+    tool: str,
+) -> dict[str, Any]:
+    """The one POST of a time entry, the read-back and the notes. A Gorelo error is raised as it is (the caller formats it)."""
+    body = build_body(
+        values,
+        CREATE_FIELDS,
+        clear=["service_line_id"] if plan.no_service_line else [],
+        clear_values=_CLEAR_VALUES,
+    )
+    written = await client.post(CREATE_OP, json_body=body, tool=tool)
+    new_id = created_id(written, CREATE_OP, tool=tool)
+    record = await reread_after_write(ctx, GET_OP, path_params={"timeEntryId": new_id}, tool=tool, written_id=new_id)
+    return _annotate(
+        record,
+        sent=values["service_line_id"],
+        pick=pick,
+        no_service_line=plan.no_service_line,
+        for_ticket=plan.task is None,
+    )
+
+
+# Gorelo's refusal of a service line (HTTP 400, code 070101, measured 2026-12: "service_line_id: Service line N is not available
+# for client M: it must exist, be active, fall within its contract dates and cover labour"). Four identical calls were refused in
+# two seconds once: the advice tells the model not to repeat the call and what to read. It is built from the error alone.
+CODE_BAD_REQUEST = "070101"
+HTTP_BAD_REQUEST = 400
+SERVICE_LINE_ADVICE = (
+    "Do not repeat this call unchanged: Gorelo refuses it again for the same reason. Read the contract with get_contract: "
+    "its status, its start and end day (contract dates are whole days, and an entry dated before the start day is "
+    "refused), whether the service line covers labour and lists the billing role. Then "
+)
+SERVICE_LINE_ADVICE_CREATE = "pass the service_line_id that fits, or pass auto_service_line=true."
+SERVICE_LINE_ADVICE_UPDATE = "pass the service_line_id that fits."
+SERVICE_LINE_ADVICE_AFTER_AUTO = "leave auto_service_line out and pass the service_line_id that fits."
+
+
+def _service_line_advice(err: GoreloAPIError, *, can_auto: bool, update: bool, from_auto: bool = False) -> str | None:
+    """The advice for a 400 with code 070101 that names service_line_id (by its property or in its message), else None.
+    from_auto: the refused line came from auto_service_line, so offering auto_service_line again would only repeat the refusal."""
+    if err.status != HTTP_BAD_REQUEST:
+        return None
+    for note in err.notifications:
+        if str(note.get("code")) != CODE_BAD_REQUEST:
+            continue
+        prop = str(note.get("property") or "").casefold().replace("_", "")
+        if prop == "servicelineid" or "service_line_id" in str(note.get("message") or "").casefold():
+            if from_auto and not update:
+                return SERVICE_LINE_ADVICE + SERVICE_LINE_ADVICE_AFTER_AUTO
+            return SERVICE_LINE_ADVICE + (SERVICE_LINE_ADVICE_CREATE if can_auto and not update else SERVICE_LINE_ADVICE_UPDATE)
+    return None
+
+
+def _with_advice(err: GoreloAPIError, tool: str, field_map: Mapping[str, str], advice: str) -> str:
+    """Gorelo's own message (as format_gorelo_error gives it), then the advice, then the trace."""
+    text = format_gorelo_error(err, tool, field_map)
+    trace = f" [trace {err.trace_id}]" if err.trace_id else ""
+    if trace and text.endswith(trace):
+        text = text[: -len(trace)]
+    return f"{text.rstrip(' .')}. {advice}{trace}"
+
+
+
+# --------------------------------------------------------------------------
 # Reads
 # --------------------------------------------------------------------------
 
 
-@gorelo_tool(toolset="time", kind="read", ops=[LIST_OP], field_map=LIST_FIELDS)
+@gorelo_tool(toolset="time", kind="read", ops=[LIST_OP, TICKET_LIST_OP], field_map=LIST_FIELDS)
 async def list_time_entries(
     ctx: Context,
     client_ids: Annotated[list[StrictId] | None, Field(description="Client ids (list_clients).")] = None,
@@ -737,7 +961,8 @@ async def list_time_entries(
         Field(description="Ticket location ids (list_client_locations); task entries are left out."),
     ] = None,
     ticket_ids: Annotated[
-        list[str] | None, Field(description="Ticket GUIDs (list_tickets), not display numbers.")
+        list[str | StrictId] | None,
+        Field(description="Ticket GUIDs, display numbers (TCK-1234) or numbers (list_tickets); at most 100, and at most 10 that are not GUIDs."),
     ] = None,
     task_ids: Annotated[
         list[str] | None, Field(description="Task GUIDs (list_project_tasks, projects toolset).")
@@ -762,13 +987,15 @@ async def list_time_entries(
 ) -> dict:
     """List logged time across all tickets and tasks, one page at a time.
 
-    An entry must match every filter given, and any id within a list. ActualHours is the time logged; AdjustedHours is the billed duration after the work type's minimum and increment (null: ActualHours is billed). Rows name their user, ticket and task as objects: User {Id, Name}, Ticket and Task {Id, Number, Title} (Task is null for a ticket entry). On 2026-10-02 the API returned flat UserId, TicketId and TaskId instead, so read the objects.
+    An entry must match every filter given, and any id within a list. A GUID in ticket_ids costs no request; a display number or number costs a lookup of up to 20 requests (at most 10 per call). ActualHours is the time logged; AdjustedHours is the billed duration after the work type's minimum and increment (null: ActualHours is billed). Rows name their user, ticket and task as objects: User {Id, Name}, Ticket and Task {Id, Number, Title} (Task is null for a ticket entry). On 2026-10-02 the API returned flat UserId, TicketId and TaskId instead, so read the objects.
     Paging: pass next_cursor back as cursor with the SAME filters until has_more is false.
     """
+    references = _ticket_references("ticket_ids", ticket_ids)
+    _check_lookup_cap("ticket_ids", references)
     filters: dict[str, Any] = {
         "client_ids": positive_ids("client_ids", client_ids),
         "location_ids": positive_ids("location_ids", location_ids),
-        "ticket_ids": guids("ticket_ids", ticket_ids),
+        "ticket_ids": None,  # the GUIDs, once the references are resolved below (after every local check)
         "task_ids": guids("task_ids", task_ids),
         "user_ids": positive_ids("user_ids", user_ids),
         "invoice_ids": guids("invoice_ids", invoice_ids),
@@ -787,11 +1014,155 @@ async def list_time_entries(
         _check_order(since, filters[since], before, filters[before], why="that window is empty, it can match nothing")
     non_empty("cursor", cursor)
     size = clamp_page_size(page_size)
+    client = client_of(ctx)
+    if references is not None:
+        # a GUID costs no request; a number or display number is one lookup each, only after every local check has passed
+        resolved = [
+            await resolve_ticket_id(client, reference, tool="list_time_entries", param=f"ticket_ids[{position}]")
+            for position, reference in enumerate(references)
+        ]
+        filters["ticket_ids"] = list(dict.fromkeys(resolved))
     params = {
         LIST_QUERY[name]: csv_ids(name, value) if isinstance(value, list) else value for name, value in filters.items()
     }
-    page = await client_of(ctx).get_page(LIST_OP, query=params, page_size=size, cursor=cursor, tool="list_time_entries")
+    page = await client.get_page(LIST_OP, query=params, page_size=size, cursor=cursor, tool="list_time_entries")
     return paged_result(page, filters)
+
+
+# list_tickets_without_time: the closed tickets of a window, then their time entries in batches of FILTER_IDS_MAX ticket ids.
+TICKET_SCAN_CAP = 1000  # closed tickets read per call; more is said loudly in the result (truncated and note), never dropped silently
+TICKET_SCAN_PAGE_SIZE = 200
+ENTRY_SCAN_PAGE_SIZE = 200
+NO_TIME_LIMIT_DEFAULT = 200
+NO_TIME_LIMIT_MAX = 500
+# The fields of a GET /v1/tickets row that the result keeps (all are in TicketListItemModel): the list row carries the client and
+# the lead assignee as ids only, no names.
+NO_TIME_FIELDS = ("Id", "Number", "DisplayNumber", "Title", "ClientId", "Status", "ClosedOn", "LeadAssigneeId")
+NO_TIME_QUERY = {"closed_since": "ClosedSince", "closed_before": "ClosedBefore", "client_ids": "ClientIds"}
+NO_TIME_COUNTED_NOTE = "Any time entry counts as time, even a void or reopened one."
+NO_TIME_ERROR_FIELDS = {**NO_TIME_QUERY, "ticket_ids": "TicketIds"}
+
+
+def _scan_shape(op: str, detail: str) -> GoreloAPIError:
+    return GoreloAPIError(f"{op}: {detail}; refusing to guess, so no list was made", status=200, op_key=op, kind="shape")
+
+
+def _row_ticket_id(row: Any) -> str:
+    """The ticket GUID (lower case) of a time entry row: Ticket.Id, or the flat TicketId of the 2026-10-02 drift."""
+    if not isinstance(row, dict):
+        raise _scan_shape(LIST_OP, f"a time entry row is {describe_value(row)}, not an object")
+    ticket = row.get("Ticket")
+    found = ticket.get("Id") if isinstance(ticket, dict) else row.get("TicketId")
+    if not isinstance(found, str) or not found.strip():
+        raise _scan_shape(LIST_OP, "a time entry row names no ticket (Ticket.Id) although the read was filtered by ticket ids")
+    return found.strip().lower()
+
+
+@gorelo_tool(toolset="time", kind="read", ops=[TICKET_LIST_OP, LIST_OP], field_map=NO_TIME_ERROR_FIELDS)
+async def list_tickets_without_time(
+    ctx: Context,
+    closed_since: Annotated[str, Field(description="Closed at or after this instant (ISO 8601 with UTC offset). Required.")],
+    closed_before: Annotated[str | None, Field(description="Closed before this instant (ISO 8601 with UTC offset).")] = None,
+    client_ids: Annotated[list[StrictId] | None, Field(description="Client ids (list_clients).")] = None,
+    limit: Annotated[
+        StrictId, Field(description=f"Most tickets to return, 1-{NO_TIME_LIMIT_MAX}. Reading stops once more than this have no time.")
+    ] = NO_TIME_LIMIT_DEFAULT,
+) -> dict:
+    """List the tickets closed in a window that have NO time entry at all (the Friday check).
+
+    Reads the closed tickets (up to a thousand), then their time entries in batches of 100. Returns items (Id, Number, DisplayNumber, Title, ClientId, Status, ClosedOn, LeadAssigneeId; ids only, no names), count, tickets_checked, tickets_with_time, truncated. Any entry counts as time, even a void or reopened one (see note). truncated true means the list is NOT complete: the scan cap or limit cut it. A failed read fails the call; it never reports "no time" for an unread ticket.
+    Paging: none; narrow the window or client_ids instead.
+    """
+    since = utc_iso("closed_since", closed_since)
+    if since is None:
+        raise ValueError("closed_since: required, an ISO 8601 datetime with a UTC offset such as 2026-12-14T00:00:00Z")
+    before = utc_iso("closed_before", closed_before)
+    _check_order("closed_since", since, "closed_before", before, why="that window is empty, it can match nothing")
+    clients = positive_ids("client_ids", client_ids)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= NO_TIME_LIMIT_MAX:
+        raise ValueError(
+            f"limit: must be a whole number from 1 to {NO_TIME_LIMIT_MAX}; narrow the window or client_ids to read fewer tickets"
+        )
+    # SortBy createdOn, oldest first: a created date never changes, so a ticket updated while the scan runs cannot move between
+    # pages (the default order is the last update). Published: SortBy `updatedOn` (default) or `createdOn`, SortOrder `asc` or `desc`.
+    query: dict[str, Any] = {"ClosedSince": since, "SortBy": "createdOn", "SortOrder": "asc"}
+    filters: dict[str, Any] = {"closed_since": since}
+    if before is not None:
+        query["ClosedBefore"] = before
+        filters["closed_before"] = before
+    if clients is not None:
+        query["ClientIds"] = csv_ids("client_ids", clients)
+        filters["client_ids"] = clients
+    filters["limit"] = limit
+    client = client_of(ctx)
+    scan = await client.get_all(
+        TICKET_LIST_OP,
+        query=query,
+        page_size=TICKET_SCAN_PAGE_SIZE,
+        max_items=TICKET_SCAN_CAP,
+        tool="list_tickets_without_time",
+    )
+    if scan.complete and scan.count_mismatch:
+        raise _scan_shape(TICKET_LIST_OP, f"Gorelo reported {scan.total_count} tickets but {len(scan.items)} rows were read")
+    tickets: dict[str, dict[str, Any]] = {}
+    for row in scan.items:
+        row_id = row.get("Id") if isinstance(row, dict) else None
+        if not isinstance(row_id, str) or not row_id.strip():
+            raise _scan_shape(TICKET_LIST_OP, "a ticket row has no Id")
+        key = guid("Id", row_id).lower()
+        if key in tickets:
+            raise _scan_shape(
+                TICKET_LIST_OP, f"ticket {key} appears twice in the scan (the list moved while it was read), so the counts cannot be trusted"
+            )
+        tickets[key] = row
+    order = list(tickets)
+    without: list[str] = []
+    with_time = 0
+    checked = 0
+    for first in range(0, len(order), FILTER_IDS_MAX):
+        batch = order[first : first + FILTER_IDS_MAX]
+        entries = await client.get_all(
+            LIST_OP,
+            query={"TicketIds": csv_ids("ticket_ids", batch)},
+            page_size=ENTRY_SCAN_PAGE_SIZE,
+            tool="list_tickets_without_time",
+        )
+        if not entries.complete or entries.count_mismatch:
+            raise _scan_shape(LIST_OP, f"the time entries of a batch of {len(batch)} tickets were not read completely")
+        has_time = {_row_ticket_id(row) for row in entries.items}
+        stray = has_time - set(batch)
+        if stray:
+            raise _scan_shape(LIST_OP, "Gorelo returned time entries of a ticket that was not asked for (the TicketIds filter did not hold)")
+        checked += len(batch)
+        with_time += len(has_time)
+        without.extend(ticket_id for ticket_id in batch if ticket_id not in has_time)
+        if len(without) > limit:
+            break
+    over_limit = len(without) > limit
+    cut_by_cap = not scan.complete
+    notes = []
+    if cut_by_cap:
+        in_all = f" (Gorelo reports {scan.total_count} in all)" if scan.total_count is not None else ""
+        notes.append(
+            f"Only the first {TICKET_SCAN_CAP} closed tickets of the window were read{in_all}, "
+            "so this list is NOT complete: narrow the window with closed_before or closed_since, or use client_ids."
+        )
+    if over_limit:
+        notes.append(
+            f"More than limit={limit} of the {checked} tickets checked have no time, so reading stopped and only {limit} are listed: "
+            "raise limit or narrow the window."
+        )
+    kept = [tickets[ticket_id] for ticket_id in without[:limit]]
+    result: dict[str, Any] = {
+        "items": summary_rows(kept, NO_TIME_FIELDS, op_key=TICKET_LIST_OP, tool="list_tickets_without_time"),
+        "count": len(kept),
+        "tickets_checked": checked,
+        "tickets_with_time": with_time,
+        "truncated": bool(notes),
+        "filters": filters,
+    }
+    result["note"] = " ".join([*notes, NO_TIME_COUNTED_NOTE])
+    return result
 
 
 @gorelo_tool(toolset="time", kind="read", ops=[GET_OP], field_map={"time_entry_id": "timeEntryId"})
@@ -908,84 +1279,36 @@ async def create_time_entry(
     Contract client: pass service_line_id or auto_service_line=true (the ticket's own line wins, else the Hourly line over other labor lines). A Billable entry reading back with no line gets a note; a line that did not stick, a warning.
     Side effects: creates the entry, billed to the ticket's client (task: its project's), priced at once; can draw down contract hours. Logging twice records the time twice: after "did not confirm" check list_time_entries before repeating. {"Id", "warning"} means it exists and only the re-read failed: do not repeat the write.
     """
-    task = guid("task_id", task_id) if task_id is not None else None
-    if (ticket_id is None) == (task is None):
-        got = "both" if ticket_id is not None else "neither"
-        raise ValueError(
-            "ticket_id and task_id: give exactly one of them (a time entry is logged against one ticket or one "
-            f"task), got {got}"
-        )
-    user = positive_id("user_id", user_id)
-    started = utc_iso("started_on", started_on)
-    ended = utc_iso("ended_on", ended_on)
-    hours = _hours("actual_hours", actual_hours)
-    given = [
-        name
-        for name, value in (("started_on", started), ("ended_on", ended), ("actual_hours", hours))
-        if value is not None
-    ]
-    if len(given) < 2:
-        seen = f"only {given[0]}" if given else "none of them"
-        raise ValueError(
-            "started_on, ended_on and actual_hours: give at least two of them (Gorelo derives the third; with all "
-            f"three it checks that they agree), got {seen}"
-        )
-    _check_order("started_on", started, "ended_on", ended, why="a time entry cannot end before or when it starts")
-    if no_service_line and service_line_id is not None:
-        raise ValueError(
-            "no_service_line: cannot be true together with service_line_id (no_service_line bills the entry to no "
-            "contract, service_line_id bills it to that service line); give one of them"
-        )
-    if auto_service_line:
-        if task is not None:
-            raise ValueError(
-                "auto_service_line: needs ticket_id (the client is read from the ticket), so it cannot be used for a "
-                "task entry; pass service_line_id or no_service_line, or leave auto_service_line false"
-            )
-        if service_line_id is not None or no_service_line:
-            raise ValueError(
-                "auto_service_line: cannot be true together with service_line_id or no_service_line (auto_service_line "
-                "picks the service line itself); give one of them"
-            )
-    values = {
-        "ticket_id": None,  # the GUID, once resolved below
-        "task_id": task,
-        "user_id": user,
-        "started_on": started,
-        "ended_on": ended,
-        "actual_hours": hours,
-        "billable_status_id": _billable_status("billable_status_id", billable_status_id),
-        "billing_role_id": _optional_id("billing_role_id", billing_role_id),
-        "work_type_id": _optional_id("work_type_id", work_type_id),
-        "service_line_id": _optional_id("service_line_id", service_line_id),
-        "comment": non_empty("comment", comment),  # a blank comment is refused here, before any request
-        "distance": _distance("distance", distance),
-        "attachments": _attachments("attachments", attachments),
-    }
-    day = _entry_day(started, ended, hours) if auto_service_line else None  # local, so it also costs no request when it refuses
+    plan = _plan_entry(
+        has_ticket=ticket_id is not None,
+        task_id=task_id,
+        user_id=user_id,
+        started_on=started_on,
+        ended_on=ended_on,
+        actual_hours=actual_hours,
+        billable_status_id=billable_status_id,
+        billing_role_id=billing_role_id,
+        work_type_id=work_type_id,
+        service_line_id=service_line_id,
+        no_service_line=no_service_line,
+        auto_service_line=auto_service_line,
+        comment=comment,
+        distance=distance,
+        attachments=attachments,
+    )
     # every read happens here, before the POST: a refusal below writes nothing
     client = client_of(ctx)
+    ticket = None
     if ticket_id is not None:
-        values["ticket_id"] = await resolve_ticket_id(client, ticket_id, tool="create_time_entry")
-    pick = None
-    if auto_service_line:
-        pick = await _auto_service_line(client, values["ticket_id"], day)
-        if pick.line_id is not None:
-            values["service_line_id"] = pick.line_id
-    body = build_body(
-        values,
-        CREATE_FIELDS,
-        clear=["service_line_id"] if no_service_line else [],
-        clear_values=_CLEAR_VALUES,
-    )
-    written = await client.post(CREATE_OP, json_body=body, tool="create_time_entry")
-    new_id = created_id(written, CREATE_OP, tool="create_time_entry")
-    record = await reread_after_write(
-        ctx, GET_OP, path_params={"timeEntryId": new_id}, tool="create_time_entry", written_id=new_id
-    )
-    return _annotate(
-        record, sent=values["service_line_id"], pick=pick, no_service_line=no_service_line, for_ticket=task is None
-    )
+        ticket = await resolve_ticket_id(client, ticket_id, tool="create_time_entry")
+    values, pick = await _choose_service_line(client, plan, ticket, tool="create_time_entry")
+    try:
+        return await _post_time_entry(ctx, client, plan, values, pick, ticket, tool="create_time_entry")
+    except GoreloAPIError as err:
+        advice = _service_line_advice(err, can_auto=not auto_service_line, update=False, from_auto=auto_service_line)
+        if advice is None:
+            raise
+        raise ToolError(_with_advice(err, "create_time_entry", CREATE_FIELDS, advice)) from err
 
 
 @gorelo_tool(
@@ -1072,9 +1395,15 @@ async def update_time_entry(
             "service_line_id, comment, distance, remove_from_contract and clear_comment: give at least one of them, "
             "there is nothing to change"
         )
-    updated = await client_of(ctx).patch(
-        UPDATE_OP, path_params={"timeEntryId": entry_id}, json_body=body, tool="update_time_entry"
-    )
+    try:
+        updated = await client_of(ctx).patch(
+            UPDATE_OP, path_params={"timeEntryId": entry_id}, json_body=body, tool="update_time_entry"
+        )
+    except GoreloAPIError as err:
+        advice = _service_line_advice(err, can_auto=False, update=True)
+        if advice is None:
+            raise
+        raise ToolError(_with_advice(err, "update_time_entry", {**UPDATE_FIELDS, "time_entry_id": "timeEntryId"}, advice)) from err
     return expect_object(updated, UPDATE_OP, tool="update_time_entry")
 
 

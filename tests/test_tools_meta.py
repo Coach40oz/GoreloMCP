@@ -92,8 +92,9 @@ def test_health_check_is_declared_as_a_core_read_tool_over_get_clients():
 
 def test_the_docstring_says_what_it_returns_and_that_a_failure_is_data_not_an_error():
     doc = flat(meta_module.health_check.__doc__)
-    assert "returns {ok, api, api_host, total_clients, version, toolsets, destructive, gated_tools, spec_sha256}" in doc
+    assert "returns {ok, api, api_host, total_clients, version, toolsets, destructive, gated_tools, spec_sha256, skills}" in doc
     assert "version is the version of this server." in doc
+    assert "skills is how many skills this server serves (0 is a real answer)." in doc
     assert "total_clients is the number of clients Gorelo lists by default (Archived clients are not counted)." in doc
     # every gated tool, the contract writes and approve_invoice included, not a list of kinds that goes stale
     assert "gated_tools names the gated tools switched on ([] means none)" in doc
@@ -389,7 +390,9 @@ async def test_every_core_tool_and_parameter_description_stays_within_the_size_l
 # text of set_alert_status and the `version` of health_check. The limit is that plus about 1 percent, rounded up to the next 100.
 # For 1.7.3 the group measures 63_673 bytes: the two contact tag writes, the paging parameters of list_agent_apps and list_agent_patches
 # and the list_contact_tags text. The limit is that plus about 1 percent, rounded up to the next 100.
-CORE_BUDGET_BYTES = 64_400
+# For 2.0.0 (2026-12-21) the group measures 64_462 bytes: client_device_report (core, read) joined it and the derived titles left
+# it. The limit is that rounded up to the next 100 (64_500) plus about 1 percent.
+CORE_BUDGET_BYTES = 65_200
 
 
 async def test_the_core_tool_list_stays_within_its_size_budget(server_factory):
@@ -464,7 +467,9 @@ async def test_a_healthy_api_reports_the_client_count_and_the_server_configurati
         "destructive": True,
         "gated_tools": ["delete_asset_type", "delete_client_domain", "delete_client_location", "delete_contact", "delete_ticket_comment"],  # core gained three gated tools in 1.5.0 and delete_contact in 1.5.2
         "spec_sha256": spec_index.sha256,
+        "skills": result["skills"],
     }
+    assert isinstance(result["skills"], int) and not isinstance(result["skills"], bool) and result["skills"] >= 0
 
 
 async def test_destructive_off_and_a_single_toolset_are_reported_as_they_are(server, mock_gorelo):
@@ -530,10 +535,10 @@ async def test_called_without_the_lifespan_data_it_still_answers_and_says_what_i
     async with client_factory() as client:
         result = await meta_module.health_check(make_ctx(client))
     assert result["ok"] is True and result["total_clients"] == 40
-    assert (result["version"], result["toolsets"], result["destructive"], result["gated_tools"], result["spec_sha256"]) == (
-        None, None, None, None, None
+    assert (result["version"], result["toolsets"], result["destructive"], result["gated_tools"], result["spec_sha256"], result["skills"]) == (
+        None, None, None, None, None, None
     )
-    assert "version, toolsets, destructive, gated_tools, spec_sha256 could not be read" in result["note"]
+    assert "version, toolsets, destructive, gated_tools, spec_sha256, skills could not be read" in result["note"]
     assert result["api_host"] == "api.usw.gorelo.io" and "api_host" not in result["note"]
 
 
@@ -543,17 +548,27 @@ async def test_a_partly_missing_lifespan_names_only_what_is_missing(client_facto
         result = await meta_module.health_check(make_ctx(client, toolsets=["core"], destructive=False))
     assert result["toolsets"] == ["core"] and result["destructive"] is False and result["spec_sha256"] is None
     assert result["gated_tools"] is None and result["version"] is None
-    assert result["note"].startswith("version, gated_tools, spec_sha256 could not be read")
+    assert result["note"].startswith("version, gated_tools, spec_sha256, skills could not be read")
 
 
 async def test_the_version_is_the_one_of_the_project_and_a_missing_one_is_named(client_factory, mock_gorelo, server_factory):
     mock_gorelo.on("GET", CLIENTS, paged_envelope([a_client()], total_count=40))
-    assert (await call_tool(server_factory(toolsets={"core"}), "health_check"))["version"] == VERSION == "1.7.5.1"
+    assert (await call_tool(server_factory(toolsets={"core"}), "health_check"))["version"] == VERSION == "2.0.0"
     async with client_factory() as client:
         result = await meta_module.health_check(
             make_ctx(client, toolsets=["core"], destructive=False, gated_tools=[], spec=type("S", (), {"sha256": "a" * 64})())
         )
-    assert result["version"] is None and result["note"].startswith("version could not be read from the server's lifespan context")
+    assert result["version"] is None and result["note"].startswith("version, skills could not be read from the server's lifespan context")
+
+
+async def test_zero_skills_is_a_count_not_a_missing_value(client_factory, mock_gorelo):
+    mock_gorelo.on("GET", CLIENTS, paged_envelope([a_client()], total_count=40))
+    spec = type("S", (), {"sha256": "a" * 64})()
+    async with client_factory() as client:
+        result = await meta_module.health_check(
+            make_ctx(client, version="2.0.0", toolsets=["core"], destructive=False, gated_tools=[], spec=spec, skills=0)
+        )
+    assert result["skills"] == 0 and "note" not in result
 
 
 async def test_without_a_gorelo_client_the_tool_raises_instead_of_pretending_to_diagnose():
@@ -745,7 +760,7 @@ async def test_every_failure_result_carries_the_server_version_and_none_of_the_o
     # the version is local, so a person can read it when Gorelo cannot be reached; the rest of the self-knowledge stays out
     mock_gorelo.on("GET", CLIENTS, response)
     result = await call_tool(server, "health_check")
-    assert result["ok"] is False and result["version"] == VERSION == "1.7.5.1"
+    assert result["ok"] is False and result["version"] == VERSION == "2.0.0"
     assert not {"toolsets", "destructive", "gated_tools", "spec_sha256", "api", "api_host"} & set(result)
 
 

@@ -12,6 +12,7 @@ from settings import (
     API_DOMAIN,
     BUILTIN_REDIRECT_DOMAINS,
     DEFAULT_BASE_URL,
+    DEFAULT_SKILLS_DIR,
     DEFAULT_TOOLSETS,
     ENV_BASE_URL,
     TOOLSETS,
@@ -60,12 +61,13 @@ def test_settings_is_frozen():
 
 def test_field_order_and_defaults_of_the_dataclass():
     names = [f.name for f in dataclasses.fields(Settings)]
-    assert names == ["api_key", "base_url", "public_base_url", "mcp_auth_password", "toolsets", "destructive", "extra_redirect_domains", "destructive_tools"]
+    assert names == ["api_key", "base_url", "public_base_url", "mcp_auth_password", "toolsets", "destructive", "extra_redirect_domains", "destructive_tools", "skills_dir"]
     direct = Settings(api_key="k")
     assert direct.public_base_url is None and direct.mcp_auth_password is None
     assert direct.toolsets == frozenset(DEFAULT_TOOLSETS) and direct.destructive is False
     assert direct.destructive_tools is None  # None: every gated tool, once destructive is true
     assert direct.extra_redirect_domains == ()
+    assert direct.skills_dir is None  # a Settings made by hand has no operator skills folder; from_env gives the default
 
 
 def test_repr_never_shows_the_api_key_or_the_password():
@@ -618,3 +620,38 @@ def test_settings_does_not_import_the_tools_so_the_watcher_and_the_harness_can_u
     )
     done = subprocess.run([sys.executable, "-I", "-B", "-c", code, root], capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
+
+
+# --------------------------------------------------------------------------
+# GORELO_SKILLS_DIR
+# --------------------------------------------------------------------------
+
+
+def test_skills_dir_defaults_to_the_etc_folder_when_the_variable_is_unset():
+    assert Settings.from_env(GOOD).skills_dir == "/etc/gorelo-mcp/skills" == DEFAULT_SKILLS_DIR
+
+
+@pytest.mark.parametrize("raw", ["", " ", "\t "])
+def test_an_empty_skills_dir_turns_the_operator_folder_off(raw):
+    assert Settings.from_env(env(GORELO_SKILLS_DIR=raw)).skills_dir is None
+
+
+def test_a_skills_dir_is_kept_as_written_without_surrounding_spaces():
+    assert Settings.from_env(env(GORELO_SKILLS_DIR="  /tmp/gorelo skills/ ")).skills_dir == "/tmp/gorelo skills/"
+
+
+@pytest.mark.parametrize("raw", ["skills", "./skills", "~/skills", "etc/skills"])
+def test_a_relative_skills_dir_is_refused_naming_the_variable(raw):
+    with pytest.raises(SettingsError, match="GORELO_SKILLS_DIR must be an absolute path"):
+        Settings.from_env(env(GORELO_SKILLS_DIR=raw))
+
+
+def test_a_skills_dir_with_a_nul_character_is_refused():
+    with pytest.raises(SettingsError, match="GORELO_SKILLS_DIR contains a NUL"):
+        Settings.from_env(env(GORELO_SKILLS_DIR="/etc/\x00x"))
+
+
+def test_a_bad_skills_dir_is_reported_together_with_the_other_problems():
+    with pytest.raises(SettingsError) as info:
+        Settings.from_env(env(GORELO_SKILLS_DIR="rel", GORELO_TOOLSETS="nope"))
+    assert "GORELO_SKILLS_DIR" in str(info.value) and "GORELO_TOOLSETS" in str(info.value)

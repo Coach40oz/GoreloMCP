@@ -1194,12 +1194,21 @@ async def test_a_blank_secondary_address_is_a_local_error(server, mock_gorelo):
     assert mock_gorelo.requests == []
 
 
+async def unknown_parameter_text(server, tool: str, name: str, hint: str = "") -> str:
+    """The alias layer's plain answer to an unknown parameter name (tools/_aliases.py): names only, the optional close spelling, then the
+    tool's own parameter list as tools/list shows it (required ones marked). `hint` is the exact "Did you mean" or "Use ..." sentence."""
+    schema = next(t for t in await list_tools(server) if t.name == tool).input_schema
+    required = set(schema.get("required") or ())
+    listing = ", ".join(f"{p} (required)" if p in required else p for p in schema["properties"])
+    return f"{tool}: unknown parameter '{name}'.{hint} Parameters: {listing}"
+
+
 @pytest.mark.parametrize("flag", [True, False, "true"])
 async def test_the_removed_secondary_email_flag_is_refused_by_the_schema(server, mock_gorelo, flag):
     tool = next(t for t in await list_tools(server) if t.name == "update_contact")
     assert "clear_secondary_email_ok" not in tool.inputSchema["properties"]
     text = await call_tool_error(server, "update_contact", {"contact_id": 5, "job_title": "CTO", "clear_secondary_email_ok": flag})
-    assert "clear_secondary_email_ok" in text and "Unexpected keyword argument" in text
+    assert text == await unknown_parameter_text(server, "update_contact", "clear_secondary_email_ok", " Did you mean 'secondary_email'?")
     assert mock_gorelo.requests == []
 
 

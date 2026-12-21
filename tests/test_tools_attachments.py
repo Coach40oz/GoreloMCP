@@ -125,7 +125,7 @@ def test_declaration_matches_the_declaration(spec_index):
 
 async def test_the_schema_has_no_way_to_name_a_url_to_fetch(server_factory):
     tools = {t.name: t for t in await list_tools(server_factory())}
-    schema = tools["upload_attachment"].inputSchema
+    schema = tools["upload_attachment"].input_schema
     assert set(schema["properties"]) == {
         "item_type", "item_id", "filename", "content_base64", "content_text", "content_type"
     }
@@ -138,10 +138,19 @@ async def test_the_schema_has_no_way_to_name_a_url_to_fetch(server_factory):
     assert (hints.readOnlyHint, hints.destructiveHint) == (False, False)
 
 
+async def unknown_parameter_text(server, tool: str, name: str, hint: str = "") -> str:
+    """The alias layer's plain answer to an unknown parameter name (tools/_aliases.py): names only, the optional close spelling, then the
+    tool's own parameter list as tools/list shows it (required ones marked). `hint` is the exact "Did you mean" or "Use ..." sentence."""
+    schema = next(t for t in await list_tools(server) if t.name == tool).input_schema
+    required = set(schema.get("required") or ())
+    listing = ", ".join(f"{p} (required)" if p in required else p for p in schema["properties"])
+    return f"{tool}: unknown parameter '{name}'.{hint} Parameters: {listing}"
+
+
 async def test_a_url_parameter_is_refused_and_nothing_is_fetched_or_sent(server, mock_gorelo):
     for name in ("url", "source_url", "file_url"):
         text = await call_tool_error(server, "upload_attachment", text_upload(**{name: "http://169.254.169.254/latest"}))
-        assert name in text and "Unexpected keyword argument" in text
+        assert text == await unknown_parameter_text(server, "upload_attachment", name)
     assert mock_gorelo.requests == []
 
 

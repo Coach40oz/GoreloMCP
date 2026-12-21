@@ -9,6 +9,7 @@ tool that its result is refused (as an unconfirmed write) when Gorelo's answer d
 import base64
 import copy
 import inspect
+import json
 import logging
 import re
 
@@ -850,10 +851,18 @@ async def test_update_has_no_parameter_for_sharing_place_or_status(server):
     assert clear["items"]["enum"] == ["alternate_name", "attachments"]
 
 
-@pytest.mark.parametrize("hostile", ["public_link_enabled", "publish_to_portal_enabled", "status_id", "move", "public_link", "parent_document_id"])
-async def test_update_refuses_a_sharing_status_or_place_argument(server, mock_gorelo, hostile):
+@pytest.mark.parametrize(
+    "hostile, close",
+    [("public_link_enabled", ""), ("publish_to_portal_enabled", ""), ("status_id", ""), ("move", ""), ("public_link", ""),
+     ("parent_document_id", " Did you mean 'document_id'?")],
+)
+async def test_update_refuses_a_sharing_status_or_place_argument(server, mock_gorelo, hostile, close):
     text = await call_tool_error(server, "update_document", {"document_id": DOC, "title": "T", hostile: True})
-    assert hostile in text and "Unexpected keyword argument" in text
+    # the alias layer answers before the framework's validator: the unknown name, then every real parameter (none of them sharing)
+    assert text == (
+        f"update_document: unknown parameter '{hostile}'.{close} Parameters: document_id (required), title, body, edits, alternate_name, "
+        "is_starred, attachments, remove_attachment_names, clear_fields, return_body"
+    )
     assert mock_gorelo.requests == []
 
 
@@ -1422,7 +1431,7 @@ async def test_a_find_that_does_not_occur_exactly_once_is_refused_before_any_wri
     assert fragment in text
     assert text.endswith(FIRST_ADVICE)
     assert "edits" in text.split(":")[0]
-    assert "times" not in text  # a count is not given: only none, one and more than once matter
+    assert ("times" in text) == ("more than once" in text)  # a count comes with "more than once" only
     assert [r.method for r in mock_gorelo.requests] == ["GET"]  # the one read, no PATCH
 
 
@@ -1749,6 +1758,140 @@ async def test_an_edit_of_a_shared_document_carries_the_exposure_note_and_return
     result = await call_tool(server, "update_document", {"document_id": DOC, "edits": [edit("02:00", "03:30")], "return_body": False})
     assert result["note"] == "The answer shows that it is published to the client portal. Tell the user; unshare_document turns it off."
     assert "Body" not in result and result["BodyLength"] == len(STORED)
+
+
+# ---- the diagnosis of a find that does not occur exactly once -------------------
+
+
+async def _refused(server, mock_gorelo, stored, edits):
+    mock_gorelo._routes.clear()  # one test asks several questions, each about its own stored body
+    get_route(mock_gorelo, detail(Body=stored))
+    before = len(mock_gorelo.requests)
+    text = await call_tool_error(server, "update_document", {"document_id": DOC, "edits": edits})
+    assert [r.method for r in mock_gorelo.requests[before:]] == ["GET"]  # the one read, never a PATCH
+    assert text.endswith("Nothing was changed.")
+    return text
+
+
+async def test_an_entity_difference_is_answered_with_the_stored_form(server, mock_gorelo):
+    text = await _refused(server, mock_gorelo, "<p>Tom &amp; Jerry run it.</p><p>Other</p>", [edit("Tom & Jerry run it.", "x")])
+    assert "occurs exactly once in the stored body, so it differs from the stored text only in those" in text
+    assert 'The stored form is "Tom &amp; Jerry run it.": use it, copied exactly, as the find.' in text
+    assert "Call get_document" not in text
+
+
+async def test_a_numeric_entity_and_a_non_breaking_space_are_answered_with_the_stored_form(server, mock_gorelo):
+    stored = "<p>It&#39;s&nbsp;done</p><p>x</p>"
+    text = await _refused(server, mock_gorelo, stored, [edit("It's done", "x")])
+    assert 'The stored form is "It&#39;s&nbsp;done"' in text
+    text = await _refused(server, mock_gorelo, "<p>a\u00a0b</p>", [edit("a b", "x")])
+    assert 'The stored form is "a\u00a0b"' in text
+
+
+async def test_a_line_break_or_a_run_of_spaces_in_the_stored_text_is_answered_with_the_stored_form(server, mock_gorelo):
+    text = await _refused(server, mock_gorelo, "<p>Run the\n   nightly\tjob</p>", [edit("Run the nightly job", "x")])
+    assert 'The stored form is "Run the\\n   nightly\\tjob"' in text
+    # and the other way round: the caller sent the line break
+    text = await _refused(server, mock_gorelo, "<p>Run the nightly job</p>", [edit("Run the\nnightly  job", "x")])
+    assert 'The stored form is "Run the nightly job"' in text
+
+
+async def test_a_tag_inside_the_phrase_falls_to_the_prefix_report(server, mock_gorelo):
+    text = await _refused(server, mock_gorelo, "<p>Run the <b>nightly</b> job at 02:00.</p>", [edit("Run the nightly job", "x")])
+    assert "The first 8 characters of the find do occur in the stored body" in text
+    assert 'the stored text continues "<b>nightly</b> job at 02:00.</p>"' in text
+    assert "The stored form" not in text and text.count("Call get_document and copy a longer, unique piece") == 1
+
+
+async def test_a_prefix_shorter_than_eight_says_the_start_does_not_occur(server, mock_gorelo):
+    text = await _refused(server, mock_gorelo, "<p>Run the nightly job</p>", [edit("Run weekly job", "x")])  # 4 characters match
+    assert "The start of the find does not occur at all in the stored body, so the passage may have been changed since it was read: call get_document." in text
+    assert "continues" not in text and "The first" not in text
+
+
+async def test_a_prefix_of_seven_is_not_reported_and_eight_is(server, mock_gorelo):
+    stored = "<p>ABCDEFGHxyz</p>"
+    assert "The start of the find does not occur at all" in await _refused(server, mock_gorelo, stored, [edit("ABCDEFGQ", "x")])
+    assert "The first 7 characters" not in await _refused(server, mock_gorelo, stored, [edit("ABCDEFGQ", "x")])
+    text = await _refused(server, mock_gorelo, stored, [edit("ABCDEFGHQ", "x")])
+    assert 'The first 8 characters of the find do occur in the stored body' in text and 'the stored text continues "xyz</p>"' in text
+
+
+async def test_the_prefix_report_names_the_first_place_and_notes_a_prefix_at_the_end_of_the_body(server, mock_gorelo):
+    text = await _refused(server, mock_gorelo, "<p>abcdefgh-1</p><p>abcdefgh-2</p>", [edit("abcdefgh-3", "x")])
+    assert 'the stored text continues "1</p><p>abcdefgh-2</p>"' in text and "The first 9 characters" in text
+    text = await _refused(server, mock_gorelo, "<p>abcdefgh", [edit("abcdefghi", "x")])
+    assert "the text ends there" in text
+
+
+async def test_more_than_one_normalised_match_asks_for_a_longer_piece(server, mock_gorelo):
+    text = await _refused(server, mock_gorelo, "<p>Tom &amp; Jerry</p><p>Tom &amp;  Jerry</p>", [edit("Tom & Jerry", "x")])
+    assert "the find occurs 2 times in the stored body. Include more surrounding text so that it matches one place only." in text
+    assert "The stored form" not in text
+
+
+async def test_a_find_that_occurs_twice_exactly_gets_the_count_and_the_advice(server, mock_gorelo):
+    text = await _refused(server, mock_gorelo, STORED, [edit("Owner: ", "x")])
+    assert text.startswith("edits (item 1): its find (7 characters) occurs more than once in the stored body, and it must occur exactly once (")
+    assert "It occurs 2 times. Include more surrounding text so that it matches one place only." in text
+    assert text.endswith(FIRST_ADVICE)
+    text = await _refused(server, mock_gorelo, "<p>" + "a" * 100 + "</p>", [edit("a", "x")])
+    assert "It occurs at least 20 times." in text
+
+
+async def test_the_second_item_gets_the_same_help_on_the_text_the_first_left(server, mock_gorelo):
+    stored = "<p>Tom &amp; Jerry</p><p>Run it</p>"
+    text = await _refused(server, mock_gorelo, stored, [edit("Run it", "Run it now"), edit("Tom & Jerry", "x")])
+    assert text.startswith("edits (item 2): its find (11 characters) does not occur in the body as edit 1 left it, and it must occur exactly once there")
+    assert 'in the body as edit 1 left it, so it differs from the stored text only in those. The stored form is "Tom &amp; Jerry": use it' in text
+    text = await _refused(server, mock_gorelo, "<p>Run the <b>x</b> job</p><p>Q</p>", [edit("Q", "Z"), edit("Run the x job", "y")])
+    assert "The first 8 characters of the find do occur in the body as edit 1 left it" in text
+    text = await _refused(server, mock_gorelo, "<p>one</p><p>one</p><p>two</p>", [edit("two", "one"), edit("<p>on", "x")])
+    assert "It occurs 3 times there. Include more surrounding text" in text
+    text = await _refused(server, mock_gorelo, "<p>Run it</p>", [edit("Run it", "Go"), edit("zzzz", "x")])
+    assert "The start of the find does not occur at all in the body as edit 1 left it" in text
+
+
+async def test_a_find_that_the_earlier_edits_removed_keeps_its_old_advice_without_a_diagnosis(server, mock_gorelo):
+    text = await _refused(server, mock_gorelo, STORED, [edit("Run", "Go"), edit("Run", "Go")])
+    assert "reorder or merge the edits" in text and "The start of the find" not in text and "The first" not in text
+
+
+async def test_the_stored_passage_is_cut_at_300_characters_and_the_following_text_at_80(server, mock_gorelo):
+    long_stored = "<p>" + "Tom &amp; Jerry " * 40 + "end</p>"  # 640 characters of passage
+    find = "Tom & Jerry " * 40 + "end"
+    text = await _refused(server, mock_gorelo, long_stored, [edit(find, "x")])
+    quoted = json.dumps(("Tom &amp; Jerry " * 40 + "end")[:300])
+    assert f"The stored form is {quoted} [cut after 300 of 643 characters]: use it" in text
+    stored = "<p>" + "k" * 10 + "z" * 200 + "</p>"
+    text = await _refused(server, mock_gorelo, stored, [edit("k" * 10 + "Q", "x")])
+    assert f'the stored text continues "{"z" * 80}" and more' in text and "z" * 81 not in text
+    exact = "<p>" + "k" * 10 + "z" * 80
+    text = await _refused(server, mock_gorelo, exact, [edit("k" * 10 + "Q", "x")])
+    assert f'the stored text continues "{"z" * 80}"' in text and "and more" not in text
+
+
+async def test_a_300_character_passage_is_not_cut(server, mock_gorelo):
+    text = await _refused(server, mock_gorelo, "<p>" + "a&amp;" * 50 + "</p><p>b</p>", [edit("a&" * 50, "x")])
+    assert f'The stored form is "{"a&amp;" * 50}": use it' in text and "cut after" not in text
+
+
+async def test_no_edit_refusal_sends_a_write_and_the_stored_text_stays_out_of_the_logs(server, mock_gorelo, caplog):
+    stored = "<p>SECRET &amp; PRIVATE text here</p><p>SECRET-ABCDEFGH-tail</p>"
+    cases = [
+        [edit("SECRET & PRIVATE text here", "x")],  # stored form quoted
+        [edit("SECRET-ABCDEFGH-other", "x")],  # prefix report
+        [edit("nothing like it", "x")],  # start does not occur
+        [edit("SECRET", "x")],  # twice
+        [edit("<p>SECRET &amp; PRIVATE text here</p>", "y"), edit("SECRET & PRIVATE", "x")],  # second item
+    ]
+    get_route(mock_gorelo, detail(Body=stored))
+    with caplog.at_level(logging.DEBUG):
+        texts = [await call_tool_error(server, "update_document", {"document_id": DOC, "edits": edits}) for edits in cases]
+    assert "PRIVATE" in texts[0] and "tail" in texts[1]  # the caller does get the stored text ...
+    assert [r.method for r in mock_gorelo.requests] == ["GET"] * len(cases)  # ... no PATCH ever left the server
+    logged = " ".join(record.getMessage() for record in caplog.records)
+    assert "PRIVATE" not in logged and "ABCDEFGH" not in logged  # ... and the journal never sees it
 
 
 async def test_the_body_and_the_find_texts_never_reach_the_logs_on_edit(server, mock_gorelo, caplog):

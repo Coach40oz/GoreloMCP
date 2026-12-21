@@ -52,6 +52,11 @@ names, never the text of a record):
                    and the first submission). Each single read uses the first id its list taught; an empty list skips it
     1.7.0 reads       search_agents asks for agents with a failing antivirus (limit 5): it scans the agent list, 200 per request, so the row costs
                    one request per 200 agents; the note holds counts only (count, total_count, matched, scanned)
+    2.0.0 reads       (all GET, counts and flags only) list_tickets_without_time over the last 7 days (one ticket scan of 200 per request plus one time
+                   entry batch read per 100 tickets: one request per 200 tickets scanned plus one per 200 time entries of each batch of 100 tickets, no fixed maximum; 2 on the test account), client_device_report of the
+                   TEST CLIENT without pending updates (one request per 200 agents of that client), get_ticket with include_comments="all"
+                   (2 requests), search_agents with client_ids only (one request per 200 agents) and list_time_entries with one ticket display
+                   number (1 list request, plus 1 lookup request when the ticket number cache does not know it). A case whose ticket or client was not discovered is skipped with its reason
     others         get_custom_asset (the first listed custom asset) and list_deletions (types 1 Client and 2 Contact only: a key
                    without the scope of a type gets a 403 for the whole call)
     test client    its status has a row of its own: the check of the site clients that runs first reads each configured client
@@ -76,6 +81,7 @@ import dataclasses
 import logging
 import re
 import sys
+from datetime import UTC, datetime, timedelta
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -608,6 +614,66 @@ def _search_args(found: Found) -> dict[str, Any]:
     return {"query": ticket.get("DisplayNumber") or str(ticket.get("Number")), "limit": 5}
 
 
+NO_TIME_WINDOW_DAYS = 7  # list_tickets_without_time: the window of the smoke, ending now (UTC); short on purpose, a few requests
+NO_TIME_LIMIT = 5
+COMMENTS_LIMIT = 5
+
+
+def _no_time_args(found: Found) -> dict[str, Any]:
+    """The last NO_TIME_WINDOW_DAYS days, ending now, in UTC with an explicit offset."""
+    end = datetime.now(UTC).replace(microsecond=0)
+    return {
+        "closed_since": (end - timedelta(days=NO_TIME_WINDOW_DAYS)).isoformat().replace("+00:00", "Z"),
+        "closed_before": end.isoformat().replace("+00:00", "Z"),
+        "limit": NO_TIME_LIMIT,
+    }
+
+
+def no_time_note(result: Mapping[str, Any]) -> str:
+    """The extra check of list_tickets_without_time: tickets_checked and tickets_with_time are whole numbers that fit the rows,
+    truncated is a boolean and note is a non-empty text (the tool always returns one; the text itself is never printed). Counts and flags only; a ticket's title is never printed."""
+    checked, with_time = result.get("tickets_checked"), result.get("tickets_with_time")
+    if not _is_int(checked) or not _is_int(with_time) or checked < 0 or with_time < 0:
+        raise ShapeError("tickets_checked or tickets_with_time is not a whole number")
+    truncated = result.get("truncated")
+    if not isinstance(truncated, bool):
+        raise ShapeError("truncated is not a boolean")
+    note = result.get("note")
+    if not isinstance(note, str) or not note.strip():
+        raise ShapeError("note is missing (the tool always says what the count covers)")
+    count = len(result["items"])
+    if with_time > checked or (not truncated and count != checked - with_time):
+        raise ShapeError("tickets_checked, tickets_with_time and count do not add up")
+    return f"tickets_checked={checked} tickets_with_time={with_time} count={count} truncated={truncated}"
+
+
+def device_report_note(result: Mapping[str, Any]) -> str:
+    """The extra check of client_device_report: devices_total and healthy_count whole numbers, offline a list, scan_truncated a
+    boolean. Counts and flags only; a device name is never printed."""
+    total, healthy = result.get("devices_total"), result.get("healthy_count")
+    offline, truncated = result.get("offline"), result.get("scan_truncated")
+    if not _is_int(total) or not _is_int(healthy) or not isinstance(offline, list) or not isinstance(truncated, bool):
+        raise ShapeError("devices_total, offline, healthy_count or scan_truncated has the wrong type")
+    if healthy > total or len(offline) > total:
+        raise ShapeError("healthy_count or the offline list is larger than devices_total")
+    return f"devices_total={total} offline={len(offline)} healthy_count={healthy} scan_truncated={truncated}"
+
+
+def ticket_comments_note(result: Mapping[str, Any]) -> str:
+    """The extra check of get_ticket with include_comments: Comments is a list within comments_limit and comments_has_more a boolean."""
+    comments, more = result.get("Comments"), result.get("comments_has_more")
+    if not isinstance(comments, list) or not isinstance(more, bool):
+        raise ShapeError("Comments is not a list or comments_has_more is not a boolean")
+    if len(comments) > COMMENTS_LIMIT:
+        raise ShapeError("more comments came back than comments_limit asked for")
+    return f"{len(comments)} comments, comments_has_more={more}"
+
+
+def _time_entries_by_display(found: Found) -> dict[str, Any]:
+    """list_time_entries with one ticket display number taken from the ticket row already read (1 lookup request + 1 list request)."""
+    return {"ticket_ids": [_ticket_display(found)["ticket_id"]], "page_size": 5}
+
+
 @dataclass(frozen=True)
 class Case:
     """One smoke call.
@@ -705,6 +771,20 @@ CASES: tuple[Case, ...] = (
     Case("get_agent", "record", args=_by("agent", "an agent", "agent_id"), same_id="agent", extra=custom_properties_note),
     # 1.7.0: the agent search scans the agents (200 per request); a failing antivirus is the common question, the answer is counts only
     Case("search_agents", "search", args=lambda found: {"posture_failing": ["antivirus"], "limit": 5}),
+    # 2.0.0: client_ids alone is a search too (no row condition); one request per 200 agents of the test client
+    Case(
+        "search_agents",
+        "search",
+        label="search_agents (client only)",
+        args=lambda found: {"client_ids": [found.need("test_client", "the test client")], "limit": 5},
+    ),
+    # 2.0.0: the health report of the test client, without the pending updates read (no per-device request); one request per 200 agents
+    Case(
+        "client_device_report",
+        "object",
+        args=lambda found: {"client_id": found.need("test_client", "the test client"), "include_pending_updates": False},
+        extra=device_report_note,
+    ),
     # 1.4.0 (contract 05200951c89e): the per-agent reads of the first listed agent, answers shown as counts only
     Case("list_agent_apps", "object", args=_by("agent", "an agent", "agent_id"), nonempty=True),
     Case("get_agent_hardware", "object", args=_by("agent", "an agent", "agent_id")),
@@ -749,6 +829,15 @@ CASES: tuple[Case, ...] = (
     Case("get_ticket", "record", label="get_ticket (guid)", args=_ticket_guid, same_id="ticket"),
     Case("get_ticket", "record", label="get_ticket (number)", args=_ticket_number, same_id="ticket"),
     Case("get_ticket", "record", label="get_ticket (display number)", args=_ticket_display, same_id="ticket"),
+    # 2.0.0: the comments ride along (newest first): one more request (the comments page) after the ticket read
+    Case(
+        "get_ticket",
+        "record",
+        label="get_ticket (comments)",
+        args=lambda found: {**_ticket_guid(found), "include_comments": "all", "comments_limit": COMMENTS_LIMIT},
+        same_id="ticket",
+        extra=ticket_comments_note,
+    ),
     Case(
         "list_ticket_comments",
         "paged",
@@ -773,6 +862,12 @@ CASES: tuple[Case, ...] = (
     Case("list_work_types", "list", nonempty=True),
     Case("list_time_entries", "paged", args=lambda found: {"page_size": 20}, provides="time_entry"),
     Case("get_time_entry", "record", args=_by("time_entry", "a time entry", "time_entry_id"), same_id="time_entry"),
+    # 2.0.0: a display number in ticket_ids costs one lookup request (GET /v1/tickets with Query) unless the ticket number cache already
+    # knows it (the get_ticket display number case ran earlier, so usually it does), then one list request
+    Case("list_time_entries", "paged", label="list_time_entries (display number)", args=_time_entries_by_display),
+    # 2.0.0: the last 7 days only. Costs one request per 200 tickets scanned plus one per 200 time entries of each batch of 100 tickets
+    # (no fixed maximum); with the 7 day window on the test account it is 2
+    Case("list_tickets_without_time", "list", args=_no_time_args, extra=no_time_note),
     # billing
     Case("list_contracts", "paged", args=lambda found: {"page_size": 20}, provides="contract"),
     Case("get_contract", "record", args=_by("contract", "a contract", "contract_id"), same_id="contract"),

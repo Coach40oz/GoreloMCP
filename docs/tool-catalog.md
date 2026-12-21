@@ -11,7 +11,7 @@ uv run --frozen python scripts/gen_tool_catalog.py
 
 `tests/test_tool_catalog.py` fails when the committed file differs from a fresh generation.
 
-The registry holds 166 tools in 8 toolsets. A server started with the default settings (toolsets core, tickets, time, billing, uptime; GORELO_ENABLE_DESTRUCTIVE off, so no gated tool: no delete or void tool, no `remove_document_related_item`, no `create_approved_invoice`, no `approve_invoice`, no `create_contract`, no `update_contract` and no `share_document`) registers 103 of them.
+The registry holds 169 tools in 8 toolsets. A server started with the default settings (toolsets core, tickets, time, billing, uptime; GORELO_ENABLE_DESTRUCTIVE off, so no gated tool: no delete or void tool, no `remove_document_related_item`, no `create_approved_invoice`, no `approve_invoice`, no `create_contract`, no `update_contract` and no `share_document`) registers 106 of them.
 
 How to read it:
 
@@ -25,15 +25,15 @@ How to read it:
 
 | Toolset | Default | Tools | read | write | destructive |
 |---|---|---|---|---|---|
-| core | yes | 56 | 35 | 17 | 4 |
+| core | yes | 57 | 36 | 17 | 4 |
 | tickets | yes | 22 | 13 | 8 | 1 |
-| time | yes | 7 | 4 | 2 | 1 |
+| time | yes | 9 | 5 | 3 | 1 |
 | billing | yes | 26 | 12 | 7 | 7 |
 | uptime | yes | 6 | 2 | 3 | 1 |
 | projects | no | 25 | 12 | 11 | 2 |
 | forms | no | 3 | 2 | 1 | 0 |
 | documents | no | 21 | 10 | 9 | 2 |
-| Total | | 166 | 90 | 58 | 18 |
+| Total | | 169 | 92 | 59 | 18 |
 
 ## core
 
@@ -41,6 +41,7 @@ In the default set.
 
 | Tool | Kind | Ops | Required params | What it does |
 |---|---|---|---|---|
+| `client_device_report` | read | `GET /v1/assets/agents`, `GET /v1/assets/agents/{agentAssetId}/patches/available` | `client_id` | Health report of one client's agents (managed devices) in one call: devices_total, by_os, offline (id, name, last_seen, days_offline), posture_failing per item (antivirus, firewall, patches, apps: count and devices), healthy_count (not offline, all four posture items readable and passing), unknown (rows missing a... |
 | `create_asset_type` | write | `POST /v1/assets/types`, `GET /v1/assets/types` | `name` | Create an asset type; returns its row {Id, Name} (read back from the type list), or {Id, warning} if the read-back fails: then do not repeat the create; check with list_asset_types. |
 | `create_client` | write | `POST /v1/clients` | `name`, `location_name` | Create a client together with its default location; returns the created client record. |
 | `create_client_domain` | write | `POST /v1/clients/{clientId}/domains`, `GET /v1/clients/{clientId}` | `client_id`, `name` | Add a web domain to a client; returns the new domain entry (read back from the client's Domains), or Gorelo's answer with a warning if the read-back fails. |
@@ -63,7 +64,7 @@ In the default set.
 | `get_org_user` | read | `GET /v1/organization/users/{userId}` | `user_id` | Get one user (technician) by id, a disabled one included: RoleId (its name: list_org_roles), GroupIds (names: list_org_groups), TimeZone and the dates. |
 | `get_policy` | read | `GET /v1/assets/policies/{policyId}` | `policy_id` | Get one monitoring policy by id; returns the same fields as a list_policies row (Checks, Scripts, Plugins and Tags included). |
 | `get_script` | read | `GET /v1/scripts/{scriptId}` | `script_id` | Get one script with its current Content; returns Id, Title, Type, Version, IsFavorite, ParentScriptId, RunAsUser, TimeoutSeconds, Content, CreatedOn and UpdatedOn. |
-| `health_check` | read | `GET /v1/clients` | none | Check the Gorelo API answers and this server understands it; returns {ok, api, api_host, total_clients, version, toolsets, destructive, gated_tools, spec_sha256}. |
+| `health_check` | read | `GET /v1/clients` | none | Check the Gorelo API answers and this server understands it; returns {ok, api, api_host, total_clients, version, toolsets, destructive, gated_tools, spec_sha256, skills}. |
 | `list_agent_apps` | read | `GET /v1/assets/agents/{agentAssetId}/apps` | `agent_id` | List the apps installed on one agent, from its last scan; returns {LastScannedOn, Items}. |
 | `list_agent_available_updates` | read | `GET /v1/assets/agents/{agentAssetId}/patches/available` | `agent_id` | List the updates still pending on one agent, from its last scan (no new scan is started); returns {LastScannedOn, WindowsUpdateStatus, Items}. |
 | `list_agent_patches` | read | `GET /v1/assets/agents/{agentAssetId}/patches` | `agent_id` | List the patches installed on one agent, newest first (Windows and macOS); returns {LastScannedOn, Items}. |
@@ -109,7 +110,7 @@ In the default set.
 | `create_ticket_comment` | write | `POST /v1/tickets/{ticketId}/comments`, `GET /v1/tickets/{ticketId}/comments/{commentId}`, `GET /v1/tickets` | `ticket_id`, `body` | Add a comment to a ticket and return it. |
 | `create_ticket_side_conversation` | write | `POST /v1/tickets/{ticketId}/conversations/side-conversation`, `GET /v1/tickets` | `ticket_id`, `name`, `email` | Create a side conversation (email thread with an outside address) on a ticket and return its Id. |
 | `delete_ticket_comment` | destructive (only when GORELO_ENABLE_DESTRUCTIVE=1 or lists it by name) | `DELETE /v1/tickets/{ticketId}/comments/{commentId}`, `GET /v1/tickets` | `ticket_id`, `comment_id` | Delete one PRIVATE comment and return Gorelo's {Id}. |
-| `get_ticket` | read | `GET /v1/tickets/{ticketId}`, `GET /v1/tickets` | `ticket_id` | Get one ticket in full: the list fields plus Description, Time, Products, BillingOverride, Shipments, Banner and linked asset and uptime ids. |
+| `get_ticket` | read | `GET /v1/tickets/{ticketId}`, `GET /v1/tickets`, `GET /v1/tickets/{ticketId}/comments` | `ticket_id` | Get one ticket in full: the list fields plus Description, Time, Products, BillingOverride, Shipments, Banner and linked asset and uptime ids. |
 | `get_ticket_approval` | read | `GET /v1/tickets/{ticketId}/approvals/{approvalId}`, `GET /v1/tickets` | `ticket_id`, `approval_id` | Get one approval on a ticket with its approvers; this is where approval status lives (Pending, Approved, Denied: Denied as soon as anyone denies, Approved once all approve). |
 | `get_ticket_comment` | read | `GET /v1/tickets/{ticketId}/comments/{commentId}`, `GET /v1/tickets` | `ticket_id`, `comment_id` | Get one ticket comment in full (HTML body, author, attachments, email status). |
 | `list_sla_policies` | read | `GET /v1/tickets/sla/policies` | none | List the SLA policies (Id, Name, Order, Targets). |
@@ -133,11 +134,13 @@ In the default set.
 
 | Tool | Kind | Ops | Required params | What it does |
 |---|---|---|---|---|
+| `close_out_ticket` | write | `GET /v1/tickets`, `GET /v1/tickets/{ticketId}`, `GET /v1/tickets/statuses`, `GET /v1/time-entries`, `GET /v1/contracts`, `POST /v1/time-entries`, `GET /v1/time-entries/{timeEntryId}`, `POST /v1/tickets/{ticketId}/comments`, `GET /v1/tickets/{ticketId}/comments/{commentId}`, `PATCH /v1/tickets/{ticketId}` | `ticket_id`, `status_id`, `user_id` | Close out ONE ticket: log time, add a private note (optional), set the status, in that order. |
 | `create_time_entry` | write | `POST /v1/time-entries`, `GET /v1/time-entries/{timeEntryId}`, `GET /v1/tickets`, `GET /v1/tickets/{ticketId}`, `GET /v1/contracts` | `user_id` | Log time against ONE ticket or ONE task and return the entry. |
 | `delete_time_entry` | destructive (only when GORELO_ENABLE_DESTRUCTIVE=1 or lists it by name) | `DELETE /v1/time-entries/{timeEntryId}` | `time_entry_id` | Delete ONE open time entry and return Gorelo's {Id, Outcome}. |
 | `get_time_entry` | read | `GET /v1/time-entries/{timeEntryId}` | `time_entry_id` | Get one time entry by id: the same record as a list_time_entries row, with User, Ticket and Task as objects. |
 | `list_billing_roles` | read | `GET /v1/billing-roles` | none | List every billing role (Id, Name, HourlyRate, Tax, CoaCode); there is no paging. |
-| `list_time_entries` | read | `GET /v1/time-entries` | none | List logged time across all tickets and tasks, one page at a time. |
+| `list_tickets_without_time` | read | `GET /v1/tickets`, `GET /v1/time-entries` | `closed_since` | List the tickets closed in a window that have NO time entry at all (the Friday check). |
+| `list_time_entries` | read | `GET /v1/time-entries`, `GET /v1/tickets` | none | List logged time across all tickets and tasks, one page at a time. |
 | `list_work_types` | read | `GET /v1/work-types` | none | List every work type (Id, Name, BillableStatus, HourlyMultiplier, minimum and increment minutes, ...); there is no paging. |
 | `update_time_entry` | write (overwrites data) | `PATCH /v1/time-entries/{timeEntryId}` | `time_entry_id` | Change an existing OPEN time entry and return the updated entry. |
 

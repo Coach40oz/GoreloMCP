@@ -34,7 +34,7 @@ from tools._common import REGISTRY
 EXPECTED = {
     "core": {
         "regular": {
-            "health_check", "list_clients", "get_client", "create_client", "update_client",
+            "client_device_report", "health_check", "list_clients", "get_client", "create_client", "update_client",
             "list_client_locations", "list_contacts", "get_contact", "create_contact", "update_contact",
             "list_org_groups", "list_org_users", "list_agents", "get_agent", "list_custom_assets",
             "list_custom_asset_hardware_types", "create_custom_asset", "update_custom_asset",
@@ -73,7 +73,7 @@ EXPECTED = {
     "time": {
         "regular": {
             "list_time_entries", "get_time_entry", "create_time_entry", "update_time_entry",
-            "list_billing_roles", "list_work_types",
+            "list_billing_roles", "list_work_types", "close_out_ticket", "list_tickets_without_time",
         },
         "gated": {"delete_time_entry"},
     },
@@ -275,10 +275,10 @@ def test_registry_matches_the_configured_surface_exactly():
         got_gated = {n for n, s in specs.items() if s.toolset == toolset and s.kind == "destructive"}
         assert got_regular == groups["regular"], (toolset, got_regular ^ groups["regular"])
         assert got_gated == groups["gated"], (toolset, got_gated ^ groups["gated"])
-    assert len(specs) == 166  # 92 tools in 1.2.0; 1.3.0 added get_custom_asset, list_deletions and the 17 document tools; 1.4.0 eight reads; 1.5.0 41 tools (1.5.1 and 1.5.2 held two of them back; 1.5.3 released them); 1.5.2 adds delete_contact; 1.6.0 adds list_sla_policies; 1.7.0 adds search_agents; 1.7.3 adds create_contact_tag and update_contact_tag; 1.7.5 adds update_ticket_comment
+    assert len(specs) == 169  # 2.0.0 adds client_device_report (core), close_out_ticket and list_tickets_without_time (time): 166 before; 92 tools in 1.2.0; 1.3.0 added get_custom_asset, list_deletions and the 17 document tools; 1.4.0 eight reads; 1.5.0 41 tools (1.5.1 and 1.5.2 held two of them back; 1.5.3 released them); 1.5.2 adds delete_contact; 1.6.0 adds list_sla_policies; 1.7.0 adds search_agents; 1.7.3 adds create_contact_tag and update_contact_tag; 1.7.5 adds update_ticket_comment
     regular = {n for n, s in specs.items() if s.kind != "destructive"}
-    assert (len(regular), len(specs) - len(regular)) == (148, 18)  # (109, 10) until 1.5.0, which added 34 regular and 7 gated tools; 1.5.2 adds the gated delete_contact; 1.7.5 adds the regular update_ticket_comment (147 before)
-    assert len(declared) == 166 and {declared[n].kind for n in HELD_BEFORE_1_5_3} == {"destructive"}  # every declared tool is registrable
+    assert (len(regular), len(specs) - len(regular)) == (151, 18)  # 148 regular before 2.0.0; (109, 10) until 1.5.0, which added 34 regular and 7 gated tools; 1.5.2 adds the gated delete_contact; 1.7.5 adds the regular update_ticket_comment (147 before)
+    assert len(declared) == 169 and {declared[n].kind for n in HELD_BEFORE_1_5_3} == {"destructive"}  # every declared tool is registrable
 
 
 def test_all_24_legacy_tool_names_still_exist():
@@ -400,26 +400,26 @@ def test_each_operation_the_2026_10_29_spec_added_is_declared_by_exactly_the_too
 
 
 @pytest.mark.anyio
-async def test_default_toolsets_expose_103_tools_and_no_gated_ones(server_factory):
+async def test_default_toolsets_expose_106_tools_and_no_gated_ones(server_factory):
     server = server_factory(toolsets=frozenset(DEFAULT_TOOLSETS), destructive=False)
     names = {t.name for t in await list_tools(server)}
     expected = set().union(*(EXPECTED[ts]["regular"] for ts in DEFAULT_TOOLSETS))
     assert names == expected
-    assert len(names) == 103  # 102 until 1.7.5 added update_ticket_comment; 100 until 1.7.3 added create_contact_tag and update_contact_tag; 99 until 1.7.0 added search_agents; 98 until 1.6.0 added list_sla_policies; 71 until 1.5.0 added 27 default-toolset tools; 63 until 1.4.0 added eight core reads; 58 until the 2026-10-12 contract added the three custom asset tools, 61 until the 2026-10-17 one added get_custom_asset and list_deletions
+    assert len(names) == 106  # 103 until 2.0.0 added client_device_report, close_out_ticket and list_tickets_without_time; 102 until 1.7.5 added update_ticket_comment; 100 until 1.7.3 added create_contact_tag and update_contact_tag; 99 until 1.7.0 added search_agents; 98 until 1.6.0 added list_sla_policies; 71 until 1.5.0 added 27 default-toolset tools; 63 until 1.4.0 added eight core reads; 58 until the 2026-10-12 contract added the three custom asset tools, 61 until the 2026-10-17 one added get_custom_asset and list_deletions
     assert {"list_alerts", "get_invoice", "create_invoice", "get_custom_asset", "list_deletions"} <= names
     assert "create_approved_invoice" not in names  # it needs GORELO_ENABLE_DESTRUCTIVE as well
     assert not any("document" in name for name in names)  # the documents toolset is off by default
 
 
 @pytest.mark.anyio
-async def test_default_toolsets_with_the_flag_expose_117_tools(server_factory):
+async def test_default_toolsets_with_the_flag_expose_120_tools(server_factory):
     # the with-flag twin of the test above: the same five toolsets plus their gated tools (14 of the 18)
     server = server_factory(toolsets=frozenset(DEFAULT_TOOLSETS), destructive=True)
     names = {t.name for t in await list_tools(server)}
     regular = set().union(*(EXPECTED[ts]["regular"] for ts in DEFAULT_TOOLSETS))
     gated = set().union(*(EXPECTED[ts]["gated"] for ts in DEFAULT_TOOLSETS))
     assert names == regular | gated
-    assert (len(regular), len(gated), len(names)) == (103, 14, 117)
+    assert (len(regular), len(gated), len(names)) == (106, 14, 120)
     assert {"create_approved_invoice", "delete_invoice"} <= names
 
 
@@ -465,7 +465,7 @@ async def test_held_tools_are_registered_under_no_setting(server_factory, monkey
     assert not {t.name for t in await list_tools(server_factory(toolsets=everything, destructive=False))} & held
     # only the view that tests use registers them
     names = {t.name for t in await list_tools(server_factory(registry=REGISTRY.with_held(), toolsets=everything, destructive=True))}
-    assert held <= names and len(names) == 166
+    assert held <= names and len(names) == 169
 
 
 @pytest.mark.anyio
@@ -473,7 +473,7 @@ async def test_nothing_is_held_back_and_the_flag_registers_every_declared_tool(s
     assert common.HELD_TOOLS == frozenset()
     everything = frozenset(TOOLSETS)
     on = {t.name for t in await list_tools(server_factory(toolsets=everything, destructive=True))}
-    assert on == {spec.name for spec in REGISTRY.specs} and len(on) == 166
+    assert on == {spec.name for spec in REGISTRY.specs} and len(on) == 169
     # a list of gated names registers exactly them, the two contract writes included
     one = {t.name for t in await list_tools(server_factory(toolsets=frozenset({"billing"}), destructive=True, destructive_tools=frozenset(HELD_BEFORE_1_5_3)))}
     assert HELD_BEFORE_1_5_3 <= one and "delete_invoice" not in one
@@ -538,6 +538,13 @@ async def test_default_tools_list_stays_within_budget(server_factory):
     assert size < TOOLS_LIST_BUDGET_BYTES, size
 
 
+# For 2.0.0 (measured 2026-12-21) the default tools/list measures 173_781 bytes (106 tools): the derived tool titles are gone
+# (server.omit_default_title, about 3_800 bytes less), and client_device_report, close_out_ticket, list_tickets_without_time and the
+# larger get_ticket text are in. The budget is the measured size rounded up to the next 100 (173_800) plus 1_500 bytes of headroom.
+# On fastmcp 4.2.10 (upgrade spike r18) the same 103 tools measure 170_041 bytes, 3_800 more with no tool change: FastMCP 4 puts a
+# `title` on every tool (derived from the name, for example "Post Alert") and the list measures about 2_000 bytes of those titles
+# plus their keys. The budget was moved by the same 1 percent margin (171_800) for the spike; whether to drop the titles instead
+# (a transform in server.py) is a decision for the real upgrade.
 # For 1.7.5 the default tools/list measures 166_219 bytes (103 tools): update_ticket_comment, send_email on create_ticket_comment and
 # update_ticket, idempotency_key on create_ticket, display_number on create_invoice and update_invoice and the sentences that go with
 # them (delete_invoice and create_approved_invoice are gated and not in the default list; 165_966 on the merged tree, 166_124 after
@@ -576,7 +583,7 @@ async def test_default_tools_list_stays_within_budget(server_factory):
 # same contract's sentence on the two device tools, 108 bytes for the update_client sentence that has the model compare
 # the returned Values with what it sent, and 103 bytes for the one that says update_client reads the client first. At 1.2.0
 # the budget left 891 bytes (about 1 percent) above that.
-TOOLS_LIST_BUDGET_BYTES = 167_800
+TOOLS_LIST_BUDGET_BYTES = 175_300
 MAX_TOOL_DESCRIPTION_CHARS = 900
 MAX_PARAM_DESCRIPTION_CHARS = 220
 

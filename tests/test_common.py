@@ -1403,11 +1403,13 @@ def test_server_info_of():
         sha256 = "abc"
 
     info = server_info_of(make_ctx(toolsets=["core"], destructive=True, gated_tools=["delete_item"], spec=Spec()))
-    assert info == {"toolsets": ["core"], "destructive": True, "gated_tools": ["delete_item"], "spec_sha256": "abc", "version": None}
+    assert info == {"toolsets": ["core"], "destructive": True, "gated_tools": ["delete_item"], "spec_sha256": "abc", "version": None, "skills": None}
     assert server_info_of(make_ctx(version="1.7.0"))["version"] == "1.7.0"
+    assert server_info_of(make_ctx(skills=3))["skills"] == 3
+    assert server_info_of(make_ctx(skills=0))["skills"] == 0  # no skills served is an answer, not a missing value
     assert server_info_of(make_ctx(gated_tools=[]))["gated_tools"] == []  # none registered is an answer, not a missing value
     assert server_info_of(make_ctx()) == {
-        "toolsets": None, "destructive": None, "gated_tools": None, "spec_sha256": None, "version": None,
+        "toolsets": None, "destructive": None, "gated_tools": None, "spec_sha256": None, "version": None, "skills": None,
     }
 
 

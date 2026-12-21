@@ -568,7 +568,8 @@ def client_of(ctx: Context) -> GoreloClient:
 def server_info_of(ctx: Context) -> dict[str, Any]:
     """What the lifespan exposes besides the client, for diagnostics such as health_check: {"toolsets": sorted
     list or None, "destructive": bool or None, "gated_tools": sorted list of the registered gated tool names (empty
-    when none) or None, "spec_sha256": str or None, "version": the server version text or None}."""
+    when none) or None, "spec_sha256": str or None, "version": the server version text or None, "skills": the number of skills served (an
+    int, 0 included) or None}."""
     state = _lifespan_dict(ctx)
     spec = state.get("spec")
     return {
@@ -577,6 +578,7 @@ def server_info_of(ctx: Context) -> dict[str, Any]:
         "gated_tools": state.get("gated_tools"),
         "spec_sha256": getattr(spec, "sha256", None),
         "version": state.get("version"),
+        "skills": state.get("skills"),
     }
 
 

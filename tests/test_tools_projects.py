@@ -835,12 +835,22 @@ async def test_list_projects_refuses_values_the_spec_text_does_not_allow(server,
     assert mock_gorelo.requests == []
 
 
+async def unknown_parameter_text(server, tool: str, name: str, hint: str = "") -> str:
+    """The alias layer's plain answer to an unknown parameter name (tools/_aliases.py): names only, the optional close spelling, then the
+    tool's own parameter list as tools/list shows it (required ones marked). `hint` is the exact " Did you mean ...?" sentence."""
+    schema = next(t for t in await list_tools(server) if t.name == tool).input_schema
+    required = set(schema.get("required") or ())
+    listing = ", ".join(f"{p} (required)" if p in required else p for p in schema["properties"])
+    return f"{tool}: unknown parameter '{name}'.{hint} Parameters: {listing}"
+
+
 @pytest.mark.parametrize("old", ["due_after", "due_before"])
 async def test_list_projects_has_no_due_filters_any_more(server, mock_gorelo, old):
     # 2026-10-02: DueAfter and DueBefore became TargetDateAfter and TargetDateBefore. A call that still uses the old
     # names is refused here, so a filter is never dropped silently and Gorelo never gets a query name it rejects.
     text = await call_tool_error(server, "list_projects", {old: "2026-11-01T00:00:00Z"})
-    assert old in text and "Unexpected keyword argument" in text
+    hint = " Did you mean 'updated_before'?" if old == "due_before" else ""  # the alias layer's close spelling, never a rename
+    assert text == await unknown_parameter_text(server, "list_projects", old, hint)
     assert mock_gorelo.requests == []
 
 
@@ -1033,7 +1043,7 @@ async def test_create_project_refuses_a_call_without_a_required_field_and_names_
     # 2026-10-02: Gorelo requires all five, and there is no invented default for any of them.
     call = {k: v for k, v in REQUIRED_CREATE.items() if k != missing}
     text = await call_tool_error(server, "create_project", call)
-    assert missing in text and "Missing required argument" in text
+    assert text == f"create_project: missing required parameter '{missing}'."
     assert mock_gorelo.requests == []
 
 
@@ -1056,7 +1066,8 @@ def test_the_group_of_a_new_project_is_the_one_group_id(spec_index):
 @pytest.mark.parametrize("old", [{"group_ids": [7201]}, {"due_date": "2026-11-30T17:00:00Z"}])
 async def test_create_project_refuses_the_parameters_the_contract_removed(server, mock_gorelo, old):
     text = await call_tool_error(server, "create_project", {**REQUIRED_CREATE, **old})
-    assert next(iter(old)) in text and "Unexpected keyword argument" in text
+    hint = " Did you mean 'group_id'?" if "group_ids" in old else ""  # a close spelling only: a write is never renamed
+    assert text == await unknown_parameter_text(server, "create_project", next(iter(old)), hint)
     assert mock_gorelo.requests == []
 
 
@@ -1836,7 +1847,8 @@ def test_update_project_says_closing_stamps_closed_on_and_reopening_clears_it():
 async def test_update_project_has_no_due_date_parameters_any_more(server, mock_gorelo, old):
     # 2026-10-02: DueDate and ClearDueDate became TargetDate and ClearTargetDate (the tasks keep theirs).
     text = await call_tool_error(server, "update_project", {"project_id": PROJECT, **old})
-    assert next(iter(old)) in text and "Unexpected keyword argument" in text
+    hint = " Did you mean 'clear_target_date'?" if "clear_due_date" in old else ""
+    assert text == await unknown_parameter_text(server, "update_project", next(iter(old)), hint)
     assert mock_gorelo.requests == []
 
 
@@ -2256,7 +2268,7 @@ async def test_update_project_section_local_validation_errors_send_nothing(serve
 async def test_update_project_section_has_no_clear_option(server, mock_gorelo):
     for arguments in ({"clear_fields": ["title"]}, {"clear_title": True}):
         text = await call_tool_error(server, "update_project_section", {"project_id": PROJECT, "section_id": SECTION, **arguments})
-        assert "Unexpected keyword argument" in text
+        assert text == await unknown_parameter_text(server, "update_project_section", next(iter(arguments)))
     assert mock_gorelo.requests == []
 
 
@@ -2586,7 +2598,7 @@ async def test_create_project_comment_has_no_body_text_parameter_any_more(server
     # 2026-10-17: BodyText left both comment commands ("Send Body only"), so the old parameter is refused before any request.
     arguments = {"project_id": PROJECT, "body": "<p>Hi</p>", "body_text": "Hi", **({"task_id": TASK} if task else {})}
     text = await call_tool_error(server, "create_project_comment", arguments)
-    assert "body_text" in text and "Unexpected keyword argument" in text
+    assert text == await unknown_parameter_text(server, "create_project_comment", "body_text")
     assert mock_gorelo.requests == []
 
 
@@ -2733,7 +2745,7 @@ async def test_create_project_comment_without_a_type_is_private_on_both_levels(s
 
 async def test_create_project_comment_requires_a_body(server, mock_gorelo):
     text = await call_tool_error(server, "create_project_comment", {"project_id": PROJECT})
-    assert "body" in text and "Missing required argument" in text
+    assert text == "create_project_comment: missing required parameter 'body'."
     assert mock_gorelo.requests == []
 
 
@@ -3361,7 +3373,7 @@ async def test_update_project_comment_has_no_task_id_and_no_clear_option(server,
         text = await call_tool_error(
             server, "update_project_comment", {"project_id": PROJECT, "comment_id": COMMENT, "body": "<p>x</p>", **arguments}
         )
-        assert "Unexpected keyword argument" in text
+        assert text == await unknown_parameter_text(server, "update_project_comment", next(iter(arguments)))
     assert mock_gorelo.requests == []
 
 

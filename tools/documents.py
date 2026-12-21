@@ -101,8 +101,10 @@ unshare_document first. A strict opt-in parameter was considered and not chosen:
 bypasses the check without a separate, visible step, while unshare_document is its own call that the user sees.
 """
 
+import html
 import json
 import re
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal
@@ -488,23 +490,150 @@ def _occurrences(text: str, find: str) -> int:
     return 1 if text.find(find, first + 1) == -1 else 2
 
 
+_ENTITY_OR_SPACE = re.compile(r"(&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);)|(\s+)|([^&\s]+|&)")
+QUOTE_STORED_MAX = 300  # characters of a stored passage an error may quote when the find matches after normalising
+QUOTE_FOLLOW_MAX = 80  # characters of stored text an error shows after the longest matching prefix of a find
+PREFIX_MIN = 8  # a shorter matching prefix says nothing about where the texts part
+COUNT_CAP = 20  # an error counts occurrences up to this many
+
+
+def _normalised(text: str) -> tuple[str, list[int], list[int], list[int], list[bool]]:
+    """`text` with HTML entities decoded and every run of whitespace (non-breaking spaces included) made one space, plus
+    the map back to `text`: per segment, where it starts in the result, where it starts and ends in `text`, and whether it
+    is a plain copy (so a position inside it maps one to one). Built from segments, not characters: a body can run to
+    hundreds of kilobytes. Only used to explain a refusal; nothing normalised is ever matched against an edit."""
+    chunks: list[str] = []
+    norm_starts: list[int] = []
+    orig_starts: list[int] = []
+    orig_ends: list[int] = []
+    linear: list[bool] = []
+    length = 0
+    last_space = False
+    for match in _ENTITY_OR_SPACE.finditer(text):
+        entity, space, plain = match.groups()
+        if plain is not None:
+            piece, is_linear, is_space = plain, True, False
+        else:
+            piece = html.unescape(entity) if entity is not None else space
+            is_linear, is_space = False, piece.isspace()
+        if is_space:
+            if last_space:
+                orig_ends[-1] = match.end()
+                continue
+            piece = " "
+        chunks.append(piece)
+        norm_starts.append(length)
+        orig_starts.append(match.start())
+        orig_ends.append(match.end())
+        linear.append(is_linear)
+        length += len(piece)
+        last_space = is_space
+    return "".join(chunks), norm_starts, orig_starts, orig_ends, linear
+
+
+def _count_upto(text: str, find: str, cap: int) -> int:
+    """How many times find occurs in text (overlapping ones included), counted up to cap."""
+    count = 0
+    at = text.find(find)
+    while at != -1 and count < cap:
+        count += 1
+        at = text.find(find, at + 1)
+    return count
+
+
+def _times(text: str, find: str) -> str:
+    count = _count_upto(text, find, COUNT_CAP)
+    return f"at least {COUNT_CAP} times" if count >= COUNT_CAP else f"{count} times"
+
+
+def _quoted(text: str, limit: int) -> str:
+    """text as a JSON string (so quotes, line breaks and tabs are unambiguous), cut to limit characters with a marker."""
+    if len(text) <= limit:
+        return json.dumps(text, ensure_ascii=False)
+    return f"{json.dumps(text[:limit], ensure_ascii=False)} [cut after {limit} of {len(text)} characters]"
+
+
+def _missing_find_hint(text: str, find: str, where: str) -> tuple[str, bool]:
+    """What to tell the caller about a find that does not occur in `text` (`where` names which text that is). Computed from
+    the text the tool already holds. Returns the sentence and whether it already tells the caller what to send (so the
+    general advice is dropped). The stored text it quotes is the document's own content and goes to the caller in the tool
+    error only (FastMCP logs a ToolError by tool name, never its text). Nothing here changes how a find is matched."""
+    norm, norm_starts, orig_starts, orig_ends, linear = _normalised(text)
+    norm_find = _normalised(find)[0].strip()
+    if norm_find:
+        first = norm.find(norm_find)
+        if first != -1:
+            times = _times(norm, norm_find)
+            if times != "1 times":
+                return (
+                    f"After decoding HTML entities and treating every run of whitespace as one space, the find occurs {times} in "
+                    f"{where}. Include more surrounding text so that it matches one place only.",
+                    False,
+                )
+            last = first + len(norm_find) - 1
+            a = bisect_right(norm_starts, first) - 1
+            b = bisect_right(norm_starts, last) - 1
+            begin = orig_starts[a] + (first - norm_starts[a]) if linear[a] else orig_starts[a]
+            end = orig_starts[b] + (last - norm_starts[b]) + 1 if linear[b] else orig_ends[b]
+            return (
+                "After decoding HTML entities and treating every run of whitespace as one space, the find occurs exactly once "
+                f"in {where}, so it differs from the stored text only in those. The stored form is {_quoted(text[begin:end], QUOTE_STORED_MAX)}: "
+                "use it, copied exactly, as the find.",
+                True,
+            )
+    low, high = 0, len(find)
+    while low < high:  # the longest prefix that occurs: if a prefix occurs, every shorter one does
+        middle = (low + high + 1) // 2
+        if find[:middle] in text:
+            low = middle
+        else:
+            high = middle - 1
+    if low < PREFIX_MIN:
+        return (
+            f"The start of the find does not occur at all in {where}, so the passage may have been changed since it was read: "
+            "call get_document.",
+            False,
+        )
+    at = text.index(find[:low])
+    follow = text[at + low:at + low + QUOTE_FOLLOW_MAX]
+    if not follow:
+        tail = "the text ends there"
+    else:
+        tail = f"the stored text continues {_quoted(follow, QUOTE_FOLLOW_MAX)}" + (
+            " and more" if len(text) > at + low + QUOTE_FOLLOW_MAX and len(follow) == QUOTE_FOLLOW_MAX else ""
+        )
+    return (
+        f"The first {low} characters of the find do occur in {where} (the first place where they occur); after them {tail}, "
+        "which is where the find and the stored text part.",
+        False,
+    )
+
+
 def _edited_body(stored: str, pairs: list[tuple[str, str]]) -> str:
     """The stored Body after the edits, applied in order; each find must occur exactly once in the text as the earlier
-    edits left it. Every refusal names `edits` and the item, never a piece of the document or of a find, and says that
-    nothing was changed (the caller has not written anything yet). For item 2 and later the text is not the stored one,
-    so the refusal says so, and when the find is unique in the stored body it blames the earlier edits of the call."""
+    edits left it. Every refusal names `edits` and the item and says that nothing was changed (the caller has not written
+    anything yet). It never quotes the find. It explains a find that does not occur from the text the tool holds: the stored
+    form when the find matches after normalising entities and whitespace, else where the texts part (a short piece of the
+    stored text), and a count when the find occurs more than once. Matching itself is exact, case-sensitive, exactly once;
+    nothing fuzzy is ever written. For item 2 and later the text is not the stored one, so the refusal says so, and when the
+    find is unique in the stored body it blames the earlier edits of the call (and adds no diagnosis)."""
     text = stored
     for position, (find, replace) in enumerate(pairs, start=1):
         count = _occurrences(text, find)
         if count != 1:
             seen = "does not occur" if count == 0 else "occurs more than once"
             if position == 1:
+                where = "the stored body"
+                hint, settled = _missing_find_hint(text, find, where) if count == 0 else (
+                    f"It occurs {_times(text, find)}. Include more surrounding text so that it matches one place only.", False
+                )
+                advice = "" if settled else " Call get_document and copy a longer, unique piece of the stored body."
                 raise ValueError(
                     f"edits (item 1): its find ({len(find)} characters) {seen} in the stored body, and it must occur "
-                    "exactly once (exact match, case-sensitive, on the HTML text). Call get_document and copy a longer, "
-                    "unique piece of the stored body. Nothing was changed."
+                    f"exactly once (exact match, case-sensitive, on the HTML text). {hint}{advice} Nothing was changed."
                 )
             earlier = "edit 1" if position == 2 else f"edits 1 to {position - 1}"
+            hint = ""
             if _occurrences(stored, find) == 1:
                 cause = "removed it" if count == 0 else "made a second occurrence of it"
                 advice = (
@@ -512,10 +641,19 @@ def _edited_body(stored: str, pairs: list[tuple[str, str]]) -> str:
                     "edits."
                 )
             else:
-                advice = "Call get_document and copy a longer, unique piece; the earlier edits of this call change the text first."
+                where = f"the body as {earlier} left it"
+                hint, settled = _missing_find_hint(text, find, where) if count == 0 else (
+                    f"It occurs {_times(text, find)} there. Include more surrounding text so that it matches one place only.", False
+                )
+                advice = (
+                    ""
+                    if settled
+                    else "Call get_document and copy a longer, unique piece; the earlier edits of this call change the text first."
+                )
+            tail = " ".join(part for part in (hint, advice) if part)
             raise ValueError(
                 f"edits (item {position}): its find ({len(find)} characters) {seen} in the body as {earlier} left it, and "
-                f"it must occur exactly once there (exact match, case-sensitive, on the HTML text). {advice} "
+                f"it must occur exactly once there (exact match, case-sensitive, on the HTML text). {tail} "
                 "Nothing was changed."
             )
         at = text.index(find)

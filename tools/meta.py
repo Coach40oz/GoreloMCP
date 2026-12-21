@@ -36,7 +36,7 @@ from gorelo_client import GoreloAPIError, GoreloClient, Page
 from tools._common import client_of, format_gorelo_error, gorelo_tool, server_info_of
 
 CLIENTS_OP = "GET /v1/clients"
-INFO_KEYS = ("version", "toolsets", "destructive", "gated_tools", "spec_sha256")
+INFO_KEYS = ("version", "toolsets", "destructive", "gated_tools", "spec_sha256", "skills")
 UNAUTHORIZED = 401  # the HTTP status that gets the region hint
 # A 401 names the host that was called and the two settings to check: the key and the host.
 REGION_HINT = (
@@ -73,8 +73,8 @@ def _api_host(client: GoreloClient) -> str | None:
 
 @gorelo_tool(toolset="core", kind="read", ops=[CLIENTS_OP])
 async def health_check(ctx: Context) -> dict:
-    """Check the Gorelo API answers and this server understands it; returns {ok, api, api_host, total_clients, version, toolsets, destructive, gated_tools, spec_sha256}.
-    Call it first when other tools fail. version is the version of this server. total_clients is the number of clients Gorelo lists by default (Archived clients are not counted). gated_tools names the gated tools switched on ([] means none).
+    """Check the Gorelo API answers and this server understands it; returns {ok, api, api_host, total_clients, version, toolsets, destructive, gated_tools, spec_sha256, skills}.
+    Call it first when other tools fail. version is the version of this server. total_clients is the number of clients Gorelo lists by default (Archived clients are not counted). gated_tools names the gated tools switched on ([] means none). skills is how many skills this server serves (0 is a real answer).
     api_host is the Gorelo host this server calls (GORELO_BASE_URL). A Gorelo failure or unexpected response returns {ok: false, error, status, version} instead of a tool error.
     """
     client = client_of(ctx)
@@ -101,6 +101,7 @@ async def health_check(ctx: Context) -> dict:
         "destructive": info["destructive"],
         "gated_tools": info["gated_tools"],
         "spec_sha256": info["spec_sha256"],
+        "skills": info["skills"],
     }
     unavailable = [key for key in INFO_KEYS if info[key] is None]
     if unavailable:

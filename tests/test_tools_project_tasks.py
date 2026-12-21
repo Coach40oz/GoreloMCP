@@ -690,9 +690,18 @@ async def test_list_project_tasks_refuses_values_the_spec_text_does_not_allow(se
     assert mock_gorelo.requests == []
 
 
+async def unknown_parameter_text(server, tool: str, name: str, hint: str = "") -> str:
+    """The alias layer's plain answer to an unknown parameter name (tools/_aliases.py): names only, the optional close spelling, then the
+    tool's own parameter list as tools/list shows it (required ones marked). `hint` is the exact "Did you mean" or "Use ..." sentence."""
+    schema = next(t for t in await list_tools(server) if t.name == tool).input_schema
+    required = set(schema.get("required") or ())
+    listing = ", ".join(f"{p} (required)" if p in required else p for p in schema["properties"])
+    return f"{tool}: unknown parameter '{name}'.{hint} Parameters: {listing}"
+
+
 async def test_list_project_tasks_offers_no_assigned_to_me_filter(server, mock_gorelo):
     text = await call_tool_error(server, "list_project_tasks", {"project_id": PROJECT, "assigned_to_me": True})
-    assert "assigned_to_me" in text and "Unexpected keyword argument" in text
+    assert text == await unknown_parameter_text(server, "list_project_tasks", "assigned_to_me")
     assert mock_gorelo.requests == []
 
 
@@ -902,13 +911,13 @@ async def test_create_project_task_refuses_a_call_without_a_required_field_and_n
     # 2026-10-02: SectionId is required (it used to be left to Gorelo), and no section is picked for the caller.
     call = {k: v for k, v in VALID["create_project_task"].items() if k != missing}
     text = await call_tool_error(server, "create_project_task", call)
-    assert missing in text and "Missing required argument" in text
+    assert text == f"create_project_task: missing required parameter '{missing}'."
     assert mock_gorelo.requests == []
 
 
 async def test_create_project_task_with_neither_title_nor_section_names_both(server, mock_gorelo):
     text = await call_tool_error(server, "create_project_task", {"project_id": PROJECT})
-    assert "title" in text and "section_id" in text and "Missing required argument" in text
+    assert text == "create_project_task: missing required parameter 'title'. missing required parameter 'section_id'."
     assert mock_gorelo.requests == []
 
 
@@ -1753,7 +1762,7 @@ async def test_create_task_side_conversation_never_repeats_a_bad_address_in_the_
 async def test_create_task_side_conversation_requires_name_and_email(server, mock_gorelo, missing):
     call = {k: v for k, v in VALID["create_task_side_conversation"].items() if k != missing}
     text = await call_tool_error(server, "create_task_side_conversation", call)
-    assert missing in text and "Missing required argument" in text
+    assert text == f"create_task_side_conversation: missing required parameter '{missing}'."
     assert mock_gorelo.requests == []
 
 
@@ -1844,7 +1853,7 @@ async def test_create_task_approval_local_validation_errors_send_nothing(server,
 async def test_create_task_approval_requires_name_and_contact_ids(server, mock_gorelo, missing):
     call = {k: v for k, v in VALID["create_task_approval"].items() if k != missing}
     text = await call_tool_error(server, "create_task_approval", call)
-    assert missing in text and "Missing required argument" in text
+    assert text == f"create_task_approval: missing required parameter '{missing}'."
     assert mock_gorelo.requests == []
 
 
@@ -2241,7 +2250,7 @@ async def test_update_task_comment_more_than_100_files_are_refused_before_the_wr
 async def test_update_task_comment_has_no_clear_option_and_no_conversation_parameters(server, mock_gorelo):
     for arguments in ({"clear_fields": ["attachments"]}, {"conversation_type": "public"}, {"conversation_id": CONVERSATION}):
         text = await call_tool_error(server, "update_task_comment", {**EDIT, "body": "<p>x</p>", **arguments})
-        assert "Unexpected keyword argument" in text
+        assert text == await unknown_parameter_text(server, "update_task_comment", next(iter(arguments)))
     assert mock_gorelo.requests == []
 
 

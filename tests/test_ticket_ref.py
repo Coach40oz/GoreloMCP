@@ -8,7 +8,7 @@ import logging
 from typing import Annotated
 
 import pytest
-from conftest import call_tool, call_tool_error, envelope, paged_responder, pagination, uid
+from conftest import call_tool, call_tool_error, envelope, error_envelope, in_order, paged_responder, pagination, uid
 from fastmcp import Context
 from pydantic import Field
 
@@ -20,6 +20,14 @@ pytestmark = pytest.mark.anyio
 
 LIST = "/v1/tickets"
 T1, T2 = uid(1), uid(2)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_ticket_cache():
+    """The ticket number cache is process-wide: every test starts and ends with it empty."""
+    ticket_ref.clear_ticket_cache()
+    yield
+    ticket_ref.clear_ticket_cache()
 
 
 def row(n, **over):
@@ -84,7 +92,7 @@ async def test_a_number_as_text_or_as_an_integer_is_looked_up(server, mock_gorel
     mock_gorelo.on("GET", LIST, envelope([row(1)], pagination(None, 1)))
     assert (await call_tool(server, "demo_resolver", {"ticket_id": "101"})) == {"id": T1}
     assert (await call_tool(server, "demo_resolver", {"ticket_id": 101})) == {"id": T1}
-    assert [r.query["Query"] for r in mock_gorelo.requests] == ["101", "101"]
+    assert [r.query["Query"] for r in mock_gorelo.requests] == ["101"]  # the second call is answered from the cache
 
 
 async def test_the_messages_name_the_parameter_it_was_given(server, mock_gorelo):
@@ -244,3 +252,184 @@ def test_both_docstrings_say_where_ambiguity_is_detected_and_why_that_is_enough(
     assert "a second exact match on a later page is never seen" in function_doc
     assert "tenant prefix plus the ticket number" in module_doc and "do not share a reference" in module_doc
     assert "tenant prefix plus the number" in function_doc and "do not share a reference" in function_doc
+
+
+# --------------------------------------------------------------------------
+# 2.0.0: the in-process ticket number cache
+# --------------------------------------------------------------------------
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = Clock()
+    monkeypatch.setattr(ticket_ref, "_clock", fake)
+    return fake
+
+
+async def test_a_unique_match_is_remembered_so_the_next_call_makes_no_request(server, mock_gorelo):
+    mock_gorelo.on("GET", LIST, envelope([row(1), row(2)], pagination(None, 2)))
+    assert (await call_tool(server, "demo_resolver", {"ticket_id": "TCK-102"})) == {"id": T2}
+    assert len(mock_gorelo.requests) == 1
+    assert (await call_tool(server, "demo_resolver", {"ticket_id": "TCK-102"})) == {"id": T2}
+    assert (await call_tool(server, "demo_resolver", {"ticket_id": "  tck-102 "})) == {"id": T2}  # the key is normalised
+    assert len(mock_gorelo.requests) == 1
+
+
+async def test_a_bare_number_is_remembered_apart_from_the_display_number(server, mock_gorelo):
+    mock_gorelo.on("GET", LIST, envelope([row(1)], pagination(None, 1)))
+    await call_tool(server, "demo_resolver", {"ticket_id": "101"})
+    await call_tool(server, "demo_resolver", {"ticket_id": 101})  # the int 101 is the same reference as "101"
+    assert len(mock_gorelo.requests) == 1
+    await call_tool(server, "demo_resolver", {"ticket_id": "TCK-101"})
+    assert len(mock_gorelo.requests) == 2
+
+
+async def test_a_guid_is_never_stored(server, mock_gorelo):
+    await call_tool(server, "demo_resolver", {"ticket_id": T1})
+    assert ticket_ref._cache == {} and mock_gorelo.requests == []
+
+
+async def test_a_miss_and_an_ambiguous_result_are_never_cached(server, mock_gorelo):
+    mock_gorelo.on("GET", LIST, envelope([row(1)], pagination(None, 1)))
+    for _ in range(2):
+        await call_tool_error(server, "demo_resolver", {"ticket_id": "999"})
+    assert len(mock_gorelo.requests) == 2
+    mock_gorelo._routes.clear()
+    mock_gorelo.on("GET", LIST, envelope([row(1, Number=7), row(2, Number=7)], pagination(None, 2)))
+    for _ in range(2):
+        assert "matches several tickets" in await call_tool_error(server, "demo_resolver", {"ticket_id": "7"})
+    assert len(mock_gorelo.requests) == 4 and ticket_ref._cache == {}
+
+
+async def test_an_entry_expires_after_24_hours_by_the_replaceable_clock(server, mock_gorelo, clock):
+    assert ticket_ref.CACHE_TTL_SECONDS == 24 * 60 * 60
+    mock_gorelo.on("GET", LIST, envelope([row(1)], pagination(None, 1)))
+    await call_tool(server, "demo_resolver", {"ticket_id": "TCK-101"})
+    clock.now += ticket_ref.CACHE_TTL_SECONDS - 1
+    await call_tool(server, "demo_resolver", {"ticket_id": "TCK-101"})
+    assert len(mock_gorelo.requests) == 1
+    clock.now += 1  # exactly 24 hours old
+    await call_tool(server, "demo_resolver", {"ticket_id": "TCK-101"})
+    assert len(mock_gorelo.requests) == 2
+    await call_tool(server, "demo_resolver", {"ticket_id": "TCK-101"})  # stored again with a fresh time
+    assert len(mock_gorelo.requests) == 2
+
+
+async def test_the_cache_keeps_at_most_2000_entries_and_drops_the_oldest(server, mock_gorelo, monkeypatch):
+    assert ticket_ref.CACHE_MAX_ENTRIES == 2000
+    monkeypatch.setattr(ticket_ref, "CACHE_MAX_ENTRIES", 2)
+    mock_gorelo.on("GET", LIST, lambda request: envelope([row(int(request.query["Query"][4:]) - 100)], pagination(None, 1)))
+    for display in ("TCK-101", "TCK-102", "TCK-103"):  # the third drops the first
+        await call_tool(server, "demo_resolver", {"ticket_id": display})
+    assert len(ticket_ref._cache) == 2 and len(mock_gorelo.requests) == 3
+    await call_tool(server, "demo_resolver", {"ticket_id": "TCK-102"})
+    await call_tool(server, "demo_resolver", {"ticket_id": "TCK-103"})
+    assert len(mock_gorelo.requests) == 3
+    await call_tool(server, "demo_resolver", {"ticket_id": "TCK-101"})
+    assert len(mock_gorelo.requests) == 4
+
+
+def test_forget_ticket_reference_removes_one_entry_and_never_raises():
+    ticket_ref._cache_put("TCK-101", T1)
+    assert ticket_ref.forget_ticket_reference(" tck-101 ") is True
+    assert ticket_ref.forget_ticket_reference("TCK-101") is False
+    for odd in (None, "", True, 1.5, [1]):
+        assert ticket_ref.forget_ticket_reference(odd) is False
+
+
+async def test_forgetting_a_reference_makes_the_next_call_search_again(server, mock_gorelo):
+    mock_gorelo.on("GET", LIST, envelope([row(1)], pagination(None, 1)))
+    await call_tool(server, "demo_resolver", {"ticket_id": "TCK-101"})
+    ticket_ref.forget_ticket_reference("TCK-101")
+    await call_tool(server, "demo_resolver", {"ticket_id": "TCK-101"})
+    assert len(mock_gorelo.requests) == 2
+
+
+def stale_registry():
+    registry = Registry()
+
+    @registry.tool(toolset="core", kind="read", ops=[TICKET_LIST_OP, "GET /v1/tickets/{ticketId}"], name="demo_read")
+    async def demo_read(
+        ctx: Context,
+        ticket_id: Annotated[str | StrictId, Field(description="Ticket GUID, display number or number.")],
+    ) -> dict:
+        """Read a ticket the way a tool with the stale-GUID retry does."""
+        client = client_of(ctx)
+        used, data = await ticket_ref.call_with_ticket(
+            client,
+            ticket_id,
+            lambda guid_: client.get_one("GET /v1/tickets/{ticketId}", path_params={"ticketId": guid_}, tool="demo_read"),
+            tool="demo_read",
+        )
+        return {"used": used, "data": data}
+
+    return registry
+
+
+@pytest.fixture
+def stale_server(server_factory):
+    return server_factory(registry=stale_registry(), toolsets={"core"})
+
+
+def not_found():
+    return error_envelope(404, [("070401", "Ticket not found")], trace_id="00-t-404")
+
+
+async def test_a_404_on_a_cached_guid_forgets_it_and_resolves_once_more(stale_server, mock_gorelo):
+    mock_gorelo.on("GET", LIST, in_order(envelope([row(1, DisplayNumber="TCK-7")], pagination(None, 1)), envelope([row(2, DisplayNumber="TCK-7")], pagination(None, 1))))
+    mock_gorelo.on("GET", f"{LIST}/{T1}", in_order(envelope({"Id": T1}), not_found()))
+    mock_gorelo.on("GET", f"{LIST}/{T2}", envelope({"Id": T2}))
+    assert (await call_tool(stale_server, "demo_read", {"ticket_id": "TCK-7"}))["used"] == T1
+    result = await call_tool(stale_server, "demo_read", {"ticket_id": "TCK-7"})  # cached T1 now answers 404
+    assert result == {"used": T2, "data": {"Id": T2}}
+    assert [(r.path, r.query.get("Query")) for r in mock_gorelo.requests] == [
+        (LIST, "TCK-7"), (f"{LIST}/{T1}", None),
+        (f"{LIST}/{T1}", None), (LIST, "TCK-7"), (f"{LIST}/{T2}", None),
+    ]
+    assert (await call_tool(stale_server, "demo_read", {"ticket_id": "TCK-7"}))["used"] == T2  # the new mapping is cached
+    assert len(mock_gorelo.requests) == 6
+
+
+async def test_a_second_404_after_the_fresh_lookup_is_reported_as_today(stale_server, mock_gorelo):
+    mock_gorelo.on("GET", LIST, in_order(envelope([row(1, DisplayNumber="TCK-7")], pagination(None, 1)), envelope([row(2, DisplayNumber="TCK-7")], pagination(None, 1))))
+    mock_gorelo.on("GET", f"{LIST}/{T1}", in_order(envelope({"Id": T1}), not_found()))
+    mock_gorelo.on("GET", f"{LIST}/{T2}", not_found())
+    await call_tool(stale_server, "demo_read", {"ticket_id": "TCK-7"})
+    text = await call_tool_error(stale_server, "demo_read", {"ticket_id": "TCK-7"})
+    assert text == "Gorelo rejected demo_read (HTTP 404, code 070401): Ticket not found [trace 00-t-404]"
+    assert [r.path for r in mock_gorelo.requests].count(f"{LIST}/{T2}") == 1  # one retry, not a loop
+
+
+async def test_a_404_whose_fresh_lookup_gives_the_same_guid_is_not_sent_again(stale_server, mock_gorelo):
+    mock_gorelo.on("GET", LIST, envelope([row(1, DisplayNumber="TCK-7")], pagination(None, 1)))
+    mock_gorelo.on("GET", f"{LIST}/{T1}", in_order(envelope({"Id": T1}), not_found()))
+    await call_tool(stale_server, "demo_read", {"ticket_id": "TCK-7"})
+    text = await call_tool_error(stale_server, "demo_read", {"ticket_id": "TCK-7"})
+    assert "HTTP 404" in text
+    assert [r.path for r in mock_gorelo.requests] == [LIST, f"{LIST}/{T1}", f"{LIST}/{T1}", LIST]
+
+
+async def test_a_404_on_a_guid_that_was_not_cached_is_never_retried(stale_server, mock_gorelo):
+    mock_gorelo.on("GET", f"{LIST}/{T1}", not_found())
+    assert "HTTP 404" in await call_tool_error(stale_server, "demo_read", {"ticket_id": T1})
+    mock_gorelo.on("GET", LIST, envelope([row(2, DisplayNumber="TCK-7")], pagination(None, 1)))
+    mock_gorelo.on("GET", f"{LIST}/{T2}", not_found())
+    mock_gorelo.reset()
+    assert "HTTP 404" in await call_tool_error(stale_server, "demo_read", {"ticket_id": "TCK-7"})  # fresh lookup this call
+    assert [r.path for r in mock_gorelo.requests] == [LIST, f"{LIST}/{T2}"]
+
+
+async def test_an_error_other_than_404_on_a_cached_guid_keeps_the_cache_and_is_not_retried(stale_server, mock_gorelo):
+    mock_gorelo.on("GET", LIST, envelope([row(1, DisplayNumber="TCK-7")], pagination(None, 1)))
+    mock_gorelo.on("GET", f"{LIST}/{T1}", in_order(envelope({"Id": T1}), error_envelope(403, [("070301", "Forbidden")])))
+    await call_tool(stale_server, "demo_read", {"ticket_id": "TCK-7"})
+    assert "HTTP 403" in await call_tool_error(stale_server, "demo_read", {"ticket_id": "TCK-7"})
+    assert len(mock_gorelo.requests) == 3 and "tck-7" in ticket_ref._cache

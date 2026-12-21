@@ -3,20 +3,22 @@
 The instructions are INSTRUCTIONS plus, for each enabled toolset that has one (projects, forms, documents), an extra
 rule: see build_instructions().
 
-`build_server(settings, ...)` has no side effects beyond reading spec/spec_index.json: no network,
-no files written, no process-wide state. The Gorelo client is created when the server's lifespan starts
+`build_server(settings, ...)` has no side effects beyond reading spec/spec_index.json and the skill folders: no network,
+no files written that outlive the call (the skills check always makes a temporary staging folder of links and deletes it before build_server returns), no process-wide state. The Gorelo client is created when the server's lifespan starts
 (for the HTTP server: at startup; for an in-process fastmcp Client: when it connects) and shared by every
 tool call through ctx.lifespan_context.
 
 Lifespan context keys: "gorelo" (the GoreloClient), "toolsets" (sorted list of enabled toolsets),
 "destructive" (bool), "gated_tools" (sorted names of the gated tools that are registered), "spec" (the SpecIndex) and
-"version" (version.VERSION, the version of pyproject.toml; FastMCP reports the same text in the MCP initialize result).
+"version" (version.VERSION, the version of pyproject.toml; FastMCP reports the same text in the MCP initialize result) and
+"skills" (the number of skills served, see skills_serving.py).
 Tools reach the client with tools._common.client_of(ctx).
 
-This module also holds the log filter main.py installs (install_log_value_filter). FastMCP 3.4 logs a rejected tool call as
-a WARNING whose detail is the list of pydantic error dicts, each with the offending argument under `input`, and the
+This module also holds the log filter main.py installs (install_log_value_filter). FastMCP logs a rejected tool call as
+a WARNING (`Invalid arguments for tool %r: %s`; FastMCP 3.4 had `Error validating tool`) whose detail can be the list of
+pydantic error dicts, each with the offending argument under `input`, and the
 filter replaces that detail with the error locations and types (validation_summary), so the argument values of a rejected
-call do not reach the journal through FastMCP's own logging. FastMCP 3.4 logs a ToolError (what every tool of this server
+call do not reach the journal through FastMCP's own logging. FastMCP logs a ToolError (what every tool of this server
 raises) with the tool name only, no exception text; an exception that is not a FastMCPError is still logged with its whole
 chain, and the filter cuts one that says it holds values the journal must not keep (see PRIVATE_LOG_ATTRIBUTE: a custom
 field's previous value can be a password or a licence key, its text is for the model only) down to that summary.
@@ -29,20 +31,27 @@ import logging
 import re
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
 from fastmcp import FastMCP
+from fastmcp.tools.function_tool import FunctionTool
 from fastmcp.server.auth import AuthProvider
 from pydantic import ValidationError as PydanticValidationError
 
+import skills_serving
 from gorelo_client import GoreloClient, is_forbidden_op, is_side_effect_get
 from settings import ENV_DESTRUCTIVE, Settings, SettingsError
 from spec import SpecIndex, load_spec_index
+from tools._aliases import build_alias_middleware
 from tools._common import REGISTRY, Registry, ToolSpec
 from version import VERSION
 
 logger = logging.getLogger("gorelo-mcp")
+
+# The skills shipped with the code: skills/ next to this file. The operator's own folder is settings.skills_dir.
+PUBLIC_SKILLS_DIR = Path(__file__).resolve().parent / "skills"
 
 # Plain ASCII on purpose. This text is what claude.ai reads once per connection.
 INSTRUCTIONS = """\
@@ -220,7 +229,7 @@ _PRINTED_ERROR_LIST = re.compile(r"\[\{'type': .*?'loc': .*", re.DOTALL)
 class LogValueFilter(logging.Filter):
     """Trims the records of the cases below (see the bullets); any other record keeps its text.
 
-    FastMCP 3.4 logs a failed tool call in four ways (fastmcp/server/server.py, `Server.call_tool`): a rejected call
+    FastMCP logs a failed tool call in four ways (fastmcp/server/server.py, `Server.call_tool`): a rejected call
     (argument validation) is a WARNING `Invalid arguments for tool %r: %s` whose detail is the list of pydantic error
     dicts, each with the offending value under `input` and no exc_info; a FastMCPError (a ToolError, which is what every
     tool of this server raises, see `tools._common`) is logged as `Error calling tool <name>` with no exception text at
@@ -437,6 +446,26 @@ def resolve_gated_tools(settings: Settings, registry: Registry | None = None) ->
     return sorted(spec.name for spec in selected if spec.kind == "destructive")
 
 
+class _UntitledFunctionTool(FunctionTool):
+    """A FunctionTool that lists no `title`. FastMCP 4 puts one on every tool in tools/list (`_default_title`: the name with
+    underscores turned into spaces and capitals, so `list_tickets` becomes `List Tickets`) and has no switch for it. It
+    says nothing the name does not, and over the whole list it cost every conversation 3.8 KB, so the tool list leaves it
+    out. Only a title the library derives is dropped; a tool that sets its own title (tools._common `title=`) keeps it."""
+
+    def to_mcp_tool(self, **overrides: Any) -> Any:
+        if not self.title and not (self.annotations and self.annotations.title):
+            overrides.setdefault("title", None)
+        return super().to_mcp_tool(**overrides)
+
+
+def omit_default_title(tool: Any) -> Any:
+    """Make a registered FunctionTool list no derived title (see _UntitledFunctionTool). Done on the registered object, as
+    compact_input_schema is, so everything add_tool did for it stays. What a tool accepts and returns does not change."""
+    if type(tool) is FunctionTool:
+        tool.__class__ = _UntitledFunctionTool
+    return tool
+
+
 def build_server(
     settings: Settings,
     *,
@@ -445,6 +474,7 @@ def build_server(
     event_hooks: dict[str, list[Any]] | None = None,
     spec: SpecIndex | None = None,
     registry: Registry | None = None,
+    server_class: type[FastMCP] = FastMCP,
 ) -> FastMCP:
     """Build the FastMCP server.
 
@@ -454,9 +484,13 @@ def build_server(
     spec:        a spec index (default: spec/spec_index.json).
     registry:    the tools to choose from. Default: the real REGISTRY, which the tool modules fill
                  when they are imported. A custom Registry (tests) ignores the real tools.
+    server_class: the class to instantiate (default: plain FastMCP). main.py passes oauth_guard.LimitedFastMCP, which puts the
+                 idle-session and body limits on the /mcp app; this module imports no login module.
     Raises RuntimeError if a selected tool declares an op that is not in the spec or is forbidden, or if a read
     tool declares a GET that Gorelo records as an event (both decided by shape, whatever the placeholders are called).
     Raises SettingsError when settings.destructive_tools names something resolve_gated_tools refuses.
+    The skills (the folder next to this file plus settings.skills_dir) are read here; see skills_serving.py. A skill problem
+    is logged and never raised.
 
     The server instructions are build_instructions(settings.toolsets): the base rules plus one rule for
     each of the projects, forms and documents toolsets that is enabled.
@@ -474,6 +508,8 @@ def build_server(
     _verify_ops(selected, spec)
 
     toolsets = sorted(settings.toolsets)
+    # Skills: checked here, before anything is mounted; a bad skill is left out with one warning and never stops the build.
+    skills = skills_serving.build_skills_serving(PUBLIC_SKILLS_DIR, settings.skills_dir)
 
     @asynccontextmanager
     async def lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
@@ -491,9 +527,10 @@ def build_server(
                 "gated_tools": list(gated),
                 "spec": spec,
                 "version": VERSION,
+                "skills": skills.count,
             }
 
-    mcp = FastMCP(
+    mcp = server_class(
         "Gorelo PSA",
         version=VERSION,
         instructions=build_instructions(settings.toolsets),
@@ -503,10 +540,19 @@ def build_server(
     for tool in selected:
         registered = mcp.add_tool(tool.fn)
         registered.parameters = compact_input_schema(registered.parameters)
+        omit_default_title(registered)
+    # ALIAS MIDDLEWARE: the wrong-parameter-name middleware (tools/_aliases.py), after the tools and before the skills. A
+    # table that does not fit the tools raises AliasTableError here: the build fails and nothing catches it.
+    mcp.add_middleware(build_alias_middleware(selected, registry))
+    if skills.provider is not None:
+        mcp.add_provider(skills.provider)  # brings the library's SkillsExtension, which declares the capability by itself
+        if skills.extension is not None:
+            mcp.add_extension(skills.extension)  # replaces it with the one that adds ttlMs
     logger.info(
-        "gorelo-mcp ready: version=%s toolsets=%s destructive=%s tools=%d",
+        "gorelo-mcp ready: version=%s toolsets=%s skills=%d destructive=%s tools=%d",
         VERSION,
         ",".join(toolsets),
+        skills.count,
         settings.destructive,
         len(selected),
     )

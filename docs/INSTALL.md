@@ -216,6 +216,7 @@ Fill in each value after the `=` sign. No quotes, no spaces.
 | `GORELO_TOOLSETS` | no | Leave blank for the default: `core,tickets,time,billing,uptime`. See step 8. |
 | `GORELO_ENABLE_DESTRUCTIVE` | no | Leave blank (off). See step 8. |
 | `MCP_EXTRA_REDIRECT_DOMAINS` | no | Leave blank unless an AI client other than claude.ai must sign in. Step 6.1 (ChatGPT) and 6.2 (Microsoft Copilot Studio) say what to put here. |
+| `GORELO_SKILLS_DIR` | no | The template already holds the default, `/etc/gorelo-mcp/skills`, so leave it as it is unless you want another folder (a folder that does not exist is fine; the server then serves only the skills it ships with). A value must be an absolute path; an empty value (`GORELO_SKILLS_DIR=`) turns your own folder off, so do not blank the line. See step 8.4. |
 
 Save with Ctrl+O, Enter, then exit with Ctrl+X.
 
@@ -265,7 +266,7 @@ You should see `Active: active (running)`.
 journalctl -u gorelo-mcp.service --since "5 minutes ago" --no-pager
 ```
 
-You should see a line like `gorelo-mcp ready: version=1.7.5.1 toolsets=billing,core,tickets,time,uptime destructive=False tools=103` (the version is the one you installed; versions older than 1.7.0 print the line without `version=`) and a line containing `oauth state loaded`. Two more lines come before the ready line: `gorelo-mcp settings: api_host=api.usw.gorelo.io extra_redirect_domains=none` (the Gorelo host this server calls, and the extra sign-in domains you added, if any) and `gorelo-mcp gated tools: none` (the gated tools that are switched on: delete, void, approved-invoice, contract-write, sharing and related-item tools; none by default). If the start line's `api_host` is not the host of your region, fix `GORELO_BASE_URL` (step 3.3). If you see `refusing to start`, the line names every setting that is wrong: fix `.env` and run `systemctl restart gorelo-mcp.service`.
+You should see a line like `gorelo-mcp ready: version=2.0.0 toolsets=billing,core,tickets,time,uptime skills=5 destructive=False tools=106` (the version is the one you installed; `skills=` is the number of skills the server hands out, 5 for the skills it ships with and no folder of your own; versions older than 2.0.0 print the line without `skills=`, and versions older than 1.7.0 also without `version=`) and a line containing `oauth state loaded`. Two more lines come before the ready line: `gorelo-mcp settings: api_host=api.usw.gorelo.io extra_redirect_domains=none` (the Gorelo host this server calls, and the extra sign-in domains you added, if any) and `gorelo-mcp gated tools: none` (the gated tools that are switched on: delete, void, approved-invoice, contract-write, sharing and related-item tools; none by default). If the start line's `api_host` is not the host of your region, fix `GORELO_BASE_URL` (step 3.3). If you see `refusing to start`, the line names every setting that is wrong: fix `.env` and run `systemctl restart gorelo-mcp.service`.
 
 ### 4.4 Check the local endpoint
 
@@ -530,6 +531,21 @@ The `gorelo-mcp settings:` line shows the Gorelo host this server calls and the 
 
 The full list of tools is in [tool-catalog.md](tool-catalog.md).
 
+### 8.4 Optional: skills of your own
+
+From 2.0.0 the server hands out skills (short written playbooks that tell Claude how to do a job well) through the MCP Skills extension. It ships five, in the `skills/` folder of the code, and needs nothing from you for them. To add your own, or to replace one of the five, make a folder for them, one sub-folder per skill with a `SKILL.md` inside. The folder is `/etc/gorelo-mcp/skills` unless `GORELO_SKILLS_DIR` in `.env` names another absolute path. A skill of yours with the same name as a shipped skill replaces it as a whole. Keep the folder outside `/home`, because the service cannot read there.
+
+```bash
+install -d -m 0750 -o root -g gorelo-mcp /etc/gorelo-mcp/skills
+install -d -m 0750 -o root -g gorelo-mcp /etc/gorelo-mcp/skills/my-skill
+install -m 0640 -o root -g gorelo-mcp SKILL.md /etc/gorelo-mcp/skills/my-skill/SKILL.md
+systemctl restart gorelo-mcp.service
+sleep 5
+journalctl -u gorelo-mcp.service --since "1 minute ago" --no-pager | grep -E "gorelo-mcp (skills|ready)|refusing"
+```
+
+The folders are read once, at start, so every change needs a restart. The `ready:` line shows `skills=N` with the number the server now serves. A skill that is not valid (a folder name that differs from the `name` in its `SKILL.md`, no description, too large, a symbolic link at any depth, a hard link, a hidden file or folder whose name starts with a dot) is left out with one `gorelo-mcp skills: left out ...` line, and the server starts anyway. The server only ever serves the top-level skill folders it has checked. A client lists skills only on MCP revision 2026-07-28, and claude.ai can take up to a day to show a new one: see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#skills-do-not-show-in-claude).
+
 ## 9. Updating to a new version, and rolling back
 
 Before updating, take a backup (see [OPERATIONS.md](OPERATIONS.md#backups)). Updates are done as root in the code folder.
@@ -561,7 +577,7 @@ UV_PYTHON=/usr/bin/python3.13 UV_PYTHON_DOWNLOADS=never /root/.local/bin/uv sync
 git diff --stat HEAD@{1} HEAD -- deploy/
 ```
 
-Do not leave out the `uv sync --frozen` line: a new version often needs other packages than the old one, and without it the old ones stay. From 1.7.5 the service then refuses to start with a message that names the package and says to run `uv sync --frozen`; older versions crash with an `ImportError` instead.
+Do not leave out the `uv sync --frozen` line: a new version often needs other packages than the old one, and without it the old ones stay. Version 2.0.0 changes the framework packages (`fastmcp` 4.2.10 and `mcp` 2.4.0 instead of 3.4.11 and 1.30.0), so an update to it or from it needs the line. From 1.7.5 the service then refuses to start with a message that names the package and says to run `uv sync --frozen`, and version 2.0.0 does the same when it finds the old packages (a venv that was not rebuilt): one journal line such as `fastmcp 3.4.11 is installed but the gate was checked only against 4.2.x; ...; refusing to start`, exit status 1 and no `Traceback`, because it checks the versions before it loads anything of the new framework. Versions before 1.7.5 crash with an `ImportError` instead.
 
 If the `git diff --stat` line lists files under `deploy/`, the new version changed the service files: install them again as in step 4.1 (and 7.3 if you use the watcher) and run `systemctl daemon-reload` now, before you start the service.
 
@@ -602,7 +618,7 @@ sleep 5
 journalctl -u gorelo-mcp.service --since "1 minute ago" --no-pager | grep -E "ready|refusing"
 ```
 
-If you forgot the old tag, `git reflog | head` shows where you were. The sign-in data in `.oauth-state` is kept across versions. If either version refuses to start because of the sign-in data file, do not delete it: see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#service-will-not-start).
+A rollback from 2.0.0 to an older version needs the `uv sync --frozen` line above too (it builds the older packages again); the sign-in data is read by both. The older version ignores `GORELO_SKILLS_DIR` and serves no skills. If you forgot the old tag, `git reflog | head` shows where you were. The sign-in data in `.oauth-state` is kept across versions. If either version refuses to start because of the sign-in data file, do not delete it: see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#service-will-not-start).
 
 ## 10. Uninstall
 

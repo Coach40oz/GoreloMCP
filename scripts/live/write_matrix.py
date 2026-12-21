@@ -6,7 +6,7 @@
                                         [--with-alert-status] [--with-asset-types] [--with-client-locations]
                                         [--with-client-domains] [--with-contact-tags] [--with-product-charges]
                                         [--with-invoice-update] [--with-contracts] [--with-comment-edits]
-                                        [--with-ticket-source]
+                                        [--with-ticket-source] [--with-closeout]
 
 Run id MCPTEST-<UTC yyyymmddHHMMSS>. Every record the run creates is named with it, announced in the run manifest
 (.live-runs/<run id>.json) BEFORE the create call and recorded with its id right after (the details contract of
@@ -305,6 +305,23 @@ Areas, in this order (--only takes a comma separated list and keeps this order; 
                the run's plain MCPTEST ticket (made here when the area runs alone): update_ticket source_id = another source of 1 to 6 (7
                Messenger is read back only, never written), get_ticket (Source.Id must read back), then update_ticket back to Api. SKIPPED
                unless --with-ticket-source is given
+    closeout   (release 2.0.0, the tool close_out_ticket; 37 live requests when it runs alone) on a ticket of its own on the test client (no
+               contact, so nobody is its audience), in this order: (1) close_out_ticket with time (started_on and actual_hours, billable status
+               No charge, no service line, the operator user), a Private note and a status that is not New and not Closed (the configured
+               updated status), send_email=false: it must answer completed [time_entry, note, status], then get_time_entry, get_ticket_comment
+               (the note is Private) and get_ticket (the status) read it back and list_time_entries counts exactly one entry on the ticket;
+               (2) the SAME call again: refused locally (no HTTP status, names started_on), nothing written, entries stay at one; (2b) the same
+               time said with ended_on and actual_hours and NO started_on: refused locally (names ended_on), which proves on the live account
+               that the repeat check derives the start (ended_on minus actual_hours) and not only compares a given started_on; (3) the status
+               New on the first ticket, which has left New, with ANOTHER start (so the repeat check cannot be what refuses it): refused before
+               any write, names status_id; (5) a note that holds text Gorelo's web firewall blocks (onboot=1): refused before ANY request, names
+               note, and nothing is sent for the call at all; (4) close_out_ticket on a second ticket the area creates in a Closed status
+               (backdated, as in the tickets area, made last so the cleanup removes it first): refused locally, names ticket_id, no entry. Nothing
+               Public is posted and nobody is emailed (send_email=false on every status change, the note is Private). The time entry and the
+               private note are recorded in the manifest before the call (an intent each) and right after it, so the cleanup deletes them
+               (delete_time_entry, delete_ticket_comment) before the tickets; a call that fails after it wrote something is searched for what it
+               left (list_time_entries, list_ticket_comments) and that is recorded too. SKIPPED unless --with-closeout is given, and skipped with
+               a reason when the updated status is New or a Closed status
     uptime     create_uptime_check (http, the probe domain URL, seattle, every 60 minutes), set_uptime_maintenance
                starting now (start is the current UTC time written with an offset, 60 minutes, a reason: Gorelo
                refuses a window without a start), update_uptime_check description, delete_uptime_check
@@ -675,6 +692,44 @@ Live requests per area (method and spec path, in the order they are sent; the te
         GET /v1/tickets/{ticketId}  # get_ticket by GUID
         PATCH /v1/tickets/{ticketId}  # back to Api
         GET /v1/tickets/{ticketId}
+    closeout (--with-closeout):
+        GET /v1/tickets/statuses  # the ticket lookups (cached when an earlier area made them; only with --with-closeout)
+        GET /v1/tickets/types
+        GET /v1/organization/groups
+        GET /v1/tickets/sources
+        GET /v1/tickets/priorities
+        POST /v1/tickets  # the area's own ticket (status New, no contact)
+        GET /v1/tickets/{ticketId}
+        GET /v1/tickets/{ticketId}  # (1) close_out_ticket: the ticket's status
+        GET /v1/tickets/statuses  # the status list, once per call
+        GET /v1/time-entries  # the repeat check (always): this user's entries on the ticket
+        POST /v1/time-entries
+        GET /v1/time-entries/{timeEntryId}
+        POST /v1/tickets/{ticketId}/comments  # the Private note
+        GET /v1/tickets/{ticketId}/comments/{commentId}
+        PATCH /v1/tickets/{ticketId}  # the status, send_email=false
+        GET /v1/tickets/{ticketId}
+        GET /v1/time-entries/{timeEntryId}  # get_time_entry
+        GET /v1/tickets/{ticketId}/comments/{commentId}  # get_ticket_comment
+        GET /v1/tickets/{ticketId}  # get_ticket
+        GET /v1/time-entries  # list_time_entries: exactly one entry
+        GET /v1/tickets/{ticketId}  # (2) the same call again: the ticket's status
+        GET /v1/tickets/statuses
+        GET /v1/time-entries  # the repeat check finds the entry: refused, nothing is written
+        GET /v1/time-entries  # list_time_entries: still one entry
+        GET /v1/tickets/{ticketId}  # (2b) the same time said with ended_on and actual_hours
+        GET /v1/tickets/statuses
+        GET /v1/time-entries  # the repeat check finds it by the derived start: refused
+        GET /v1/time-entries  # list_time_entries: still one entry
+        GET /v1/tickets/{ticketId}  # (3) the status New on a ticket that has left New: refused after the status list, before the repeat check
+        GET /v1/tickets/statuses
+        GET /v1/time-entries  # list_time_entries: still one entry
+        GET /v1/time-entries  # (5) a note with firewall trigger text: refused before any request; this read is only list_time_entries again
+        POST /v1/tickets  # the second ticket, in a Closed status (backdated)
+        GET /v1/tickets/{ticketId}
+        GET /v1/tickets/{ticketId}  # (4) close_out_ticket on the Closed ticket: refused after the status list, nothing is written
+        GET /v1/tickets/statuses
+        GET /v1/time-entries  # list_time_entries: none on the Closed ticket
     uptime:
         GET /v1/clients/{clientId}/locations  # the test client's location (Matrix.location() is cached: not sent when an earlier area in the same run, custom_assets with --with-custom-assets, already read it)
         POST /v1/uptime  # http check, the probe domain URL, seattle, every 60 minutes
@@ -1171,6 +1226,12 @@ OPT_INS: tuple[OptIn, ...] = (
         "ticket_source",
         "sets the source of an MCPTEST ticket of the test client and reads it back",
         frozenset(),
+    ),
+    OptIn(
+        "closeout",
+        "runs close_out_ticket on an MCPTEST ticket of the test client (time entry, Private note, status, never emailed) and checks its "
+        "three refusals (a repeat, the status New, a Closed ticket); the time entry and the note are deleted by the cleanup",
+        frozenset({"close_out_ticket", "list_time_entries"}),
     ),
 )
 OPT_IN_BY_KEY: dict[str, OptIn] = {area.key: area for area in OPT_INS}
@@ -4802,6 +4863,210 @@ async def area_comment_edits(m: Matrix) -> None:
     m.mark_cleaned("task", task_id, "deleted by the write matrix (delete_project_task)")
 
 
+CLOSEOUT_HOURS = 0.25
+CLOSED_BASE_STATUS = 4  # BaseStatus.Id of a Closed status (tools/tickets.py BASE_STATUS_CLOSED)
+
+
+def closeout_arguments(
+    m: Matrix, ticket: str, status: int, timing: dict[str, Any], label: str, *, note: str | None
+) -> dict[str, Any]:
+    """The close_out_ticket arguments of the closeout area: the operator's time (`timing`: started_on and actual_hours, or ended_on and
+    actual_hours), No charge, no service line, send_email=false. `note` None sends no note (the refused calls write nothing)."""
+    arguments: dict[str, Any] = {
+        "ticket_id": ticket,
+        "status_id": status,
+        "user_id": SITE.operator_user,
+        **timing,
+        "billable_status_id": NO_CHARGE,
+        "no_service_line": True,
+        "time_comment": label,
+        "send_email": False,
+    }
+    if note is not None:
+        arguments["note"] = note if note.startswith("<") else f"<p>{note}</p>"
+    return arguments
+
+
+def started_at(started: str) -> dict[str, Any]:
+    return {"started_on": started, "actual_hours": CLOSEOUT_HOURS}
+
+
+def ended_at(started: str) -> dict[str, Any]:
+    """The same time as started_at(started), said with ended_on and actual_hours (the start is derived: ended_on minus actual_hours)."""
+    moment = datetime.fromisoformat(started.replace("Z", "+00:00")) + timedelta(hours=CLOSEOUT_HOURS)
+    return {"ended_on": moment.isoformat().replace("+00:00", "Z"), "actual_hours": CLOSEOUT_HOURS}
+
+
+async def entries_of(m: Matrix, ticket: str) -> list[Any]:
+    """The time entries of one ticket (list_time_entries, every page): the count the closeout steps compare."""
+    listing = await m.tool("list_time_entries", ticket_ids=[ticket], page_size=200)
+    check(listing.get("has_more") is False, "list_time_entries has more pages than one on a ticket the run made: the count is not usable")
+    return list(listing.get("items") or [])
+
+
+async def adopt_what_a_failed_close_out_left(
+    m: Matrix, ticket: str, entry_label: str, note_label: str, entry_intent: int | None, note_intent: int | None
+) -> None:
+    """close_out_ticket failed after sending: it may have logged the time and posted the note before the step that failed, and a failed
+    call returns no ids. Read what the ticket holds and record every entry and Private comment the manifest does not know, so the cleanup
+    deletes them (created() settles the intent); an intent that nothing settled and the ticket shows nothing for is settled as failed
+    (the read says nothing was created)."""
+    entries = comments = 0
+    for row in await entries_of(m, ticket):
+        if isinstance(row, dict) and is_id(row.get("Id")):
+            entries += 1
+            with contextlib.suppress(ValueError):  # already recorded
+                m.manifest.created("time_entry", row["Id"], entry_label, {"ticket_id": ticket})
+    listing = await m.tool("list_ticket_comments", ticket_id=ticket, conversation_types=["private"], page_size=100)
+    for row in listing.get("items") or []:
+        if isinstance(row, dict) and is_guid(row.get("Id")):
+            comments += 1
+            with contextlib.suppress(ValueError):
+                m.manifest.created("comment", row["Id"], note_label, {"ticket_id": ticket, "private": True})
+    for found, intent, what in ((entries, entry_intent, "time entry"), (comments, note_intent, "note")):
+        if not found and intent is not None:
+            with contextlib.suppress(ValueError):  # an intent that is settled already stays as it is
+                m.manifest.intent_failed(intent, f"close_out_ticket failed and the ticket shows no {what}: nothing was created")
+
+
+async def close_out_with_time(m: Matrix, ticket: str, status: int, started: str) -> dict[str, Any]:
+    """The first close_out_ticket call: it writes a time entry and a Private note, so both are announced first (an intent each: the guard
+    refuses a create nobody announced) and recorded as soon as the answer names them."""
+    entry_label = m.manifest.label("closeout time entry")
+    note_label = m.manifest.label("closeout private note")
+    entry_intent = m.manifest.intent("time_entry", entry_label, {"ticket_id": ticket})
+    note_intent = m.manifest.intent("comment", note_label, {"ticket_id": ticket, "private": True})
+    arguments = closeout_arguments(m, ticket, status, started_at(started), entry_label, note=note_label)
+    writes = m.guard.writes_allowed
+    try:
+        record = await m.tool("close_out_ticket", **arguments)
+    except GuardTripped:
+        if m.guard.writes_allowed != writes:  # the guard let a write through (the time entry) and refused a later one: find and record it
+            await adopt_what_a_failed_close_out_left(m, ticket, entry_label, note_label, entry_intent, note_intent)
+        else:
+            for intent in (entry_intent, note_intent):
+                m.manifest.intent_failed(intent, "the guard refused the request; nothing was sent")
+        raise
+    except ToolFailed as exc:
+        if not exc.sent:
+            for intent in (entry_intent, note_intent):
+                m.manifest.intent_failed(intent, exc.text[:200] or "refused")
+        else:  # a step after the first may have failed: whatever was written must still be found again and recorded
+            await adopt_what_a_failed_close_out_left(m, ticket, entry_label, note_label, entry_intent, note_intent)
+        raise
+    entry = record.get("time_entry") if isinstance(record, dict) else None
+    note = record.get("note") if isinstance(record, dict) else None
+    try:
+        m.manifest.created("time_entry", entry["Id"], entry_label, {"ticket_id": ticket})
+        m.manifest.created("comment", note["Id"], note_label, {"ticket_id": ticket, "private": True})
+    except (KeyError, TypeError, ValueError) as exc:
+        await adopt_what_a_failed_close_out_left(m, ticket, entry_label, note_label, entry_intent, note_intent)
+        raise CheckFailed(
+            f"close_out_ticket answered without usable ids for its time entry and note ({type(exc).__name__}): they were looked up and recorded"
+        ) from None
+    return record
+
+
+async def refuse_close_out(
+    m: Matrix,
+    what: str,
+    ticket: str,
+    status: int,
+    timing: dict[str, Any],
+    mention: str,
+    entries: int,
+    *,
+    note: str | None = None,
+    silent: bool = False,
+) -> None:
+    """close_out_ticket must be refused LOCALLY, before any write: a ToolFailed with no HTTP status that names `mention` (the parameter
+    to fix), no write let through by the guard (a write the tool tried without an announcement is refused by the guard and stops the run),
+    and exactly `entries` time entries on the ticket afterwards. `silent` also demands that the call sent no request at all (a refusal
+    of the call's own text, before any read). Anything else is a CheckFailed saying what happened."""
+    writes, requests = m.guard.writes_allowed, m.pacer.requests
+    arguments = closeout_arguments(m, ticket, status, timing, m.manifest.label("closeout refused call"), note=note)
+    try:
+        await m.tool("close_out_ticket", **arguments)
+    except GuardTripped:
+        if m.guard.writes_allowed != writes:  # a write got through before the guard stopped the call: record it so the cleanup deletes it
+            await adopt_what_a_failed_close_out_left(m, ticket, m.manifest.label("closeout refused call entry"), m.manifest.label("closeout refused call note"), None, None)
+        raise
+    except ToolFailed as exc:
+        if m.guard.writes_allowed != writes:
+            await adopt_what_a_failed_close_out_left(m, ticket, m.manifest.label("closeout refused call entry"), m.manifest.label("closeout refused call note"), None, None)
+            raise CheckFailed(f"close_out_ticket ({what}) let a write through to Gorelo: look at ticket {ticket}") from None
+        # a firewall refusal says "(HTTP 403)" in its own words, so a status in the text proves nothing there: nothing sent does
+        if (exc.status is not None and not silent) or mention not in exc.text:
+            shown = f"HTTP {exc.status}" if exc.status is not None else "no HTTP answer"
+            raise CheckFailed(
+                f"close_out_ticket ({what}) was not refused locally by the tool, naming {mention} ({shown}): {exc.text[:FAILURE_LIMIT]}"
+            ) from None
+        if silent and m.pacer.requests != requests:
+            raise CheckFailed(f"close_out_ticket ({what}) was refused but sent {m.pacer.requests - requests} request(s): it should send none")
+    else:
+        raise CheckFailed(f"close_out_ticket ACCEPTED the call ({what}): look at ticket {ticket}, it may hold a second time entry")
+    found = len(await entries_of(m, ticket))
+    check(found == entries, f"close_out_ticket ({what}) was refused but ticket {ticket} holds {found} time entries, expected {entries}")
+    m.note(f"close_out_ticket ({what}): refused by the tool before any write (local, names {mention}); the ticket holds {found} time entries")
+
+
+async def area_closeout(m: Matrix) -> None:
+    """close_out_ticket: one call that logs time, posts a Private note and sets a status, then its three refusals (see the module docstring)."""
+    opt_in(m, "closeout")
+    lookups = await m.lookups()
+    target = lookups.status(SITE.updated_status)  # resolved first: a missing status fails before anything is created
+    new = lookups.status("New")
+    if target == new:
+        raise Skipped("the configured updated status is New: close_out_ticket has no status to move the ticket to that it could leave New with")
+    row = next((r for r in lookups.statuses if isinstance(r, dict) and r.get("Id") == target), None)
+    if dig(row, "BaseStatus", "Id") == CLOSED_BASE_STATUS:
+        raise Skipped("the configured updated status is a Closed status: step 1 needs a status that keeps the ticket open")
+    ticket = full(await m.new_ticket("closeout ticket"), "create_ticket")["Id"]
+    started = m.stamp(timedelta(minutes=90))
+
+    # (1) the whole call: time, Private note, status
+    done = full(await close_out_with_time(m, ticket, target, started), "close_out_ticket")
+    expect("close_out_ticket completed", done.get("completed"), ["time_entry", "note", "status"])
+    entry_id, note_id = dig(done, "time_entry", "Id"), dig(done, "note", "Id")
+    check(is_id(entry_id) and is_guid(note_id), "close_out_ticket answered without the ids of the time entry and the note")
+    expect("close_out_ticket note ConversationType.Id (Private)", dig(done, "note", "ConversationType", "Id"), 2)
+    expect("close_out_ticket ticket Status.Id", dig(done, "ticket", "Status", "Id"), target)
+    entry = await m.tool("get_time_entry", time_entry_id=entry_id)
+    check(same_guid(dig(entry, "Ticket", "Id"), ticket), "the time entry that close_out_ticket logged is not on the ticket")
+    hours = entry.get("ActualHours")
+    check(isinstance(hours, (int, float)) and abs(hours - CLOSEOUT_HOURS) < 0.01, f"the time entry ActualHours is {hours!r}, expected {CLOSEOUT_HOURS}")
+    note = await m.tool("get_ticket_comment", ticket_id=ticket, comment_id=note_id)
+    expect("get_ticket_comment ConversationType.Id (Private)", dig(note, "ConversationType", "Id"), 2)
+    expect("get_ticket Status.Id", dig(await m.tool("get_ticket", ticket_id=ticket), "Status", "Id"), target)
+    expect("time entries on the ticket after close_out_ticket", len(await entries_of(m, ticket)), 1)
+    m.note("close_out_ticket: time entry, Private note and status written and read back; send_email=false on the status change, nobody emailed")
+
+    # (2) the same call again: the repeat is refused (the start is started_on) and no second entry exists
+    await refuse_close_out(m, "the same call again", ticket, target, started_at(started), "started_on", entries=1)
+
+    # (2b) the same close-out said with ended_on and actual_hours, no started_on: the tool derives the start (ended_on minus actual_hours),
+    # so this proves on the live account that the repeat check also sees a call that never names its start
+    await refuse_close_out(m, "the same time said with ended_on and actual_hours", ticket, target, ended_at(started), "ended_on", entries=1)
+
+    # (3) the status New on a ticket that has left New, with another start so that only the status can refuse it
+    await refuse_close_out(
+        m, "the status New on a ticket that has left New", ticket, new, started_at(m.stamp(timedelta(minutes=60))), "status_id", entries=1
+    )
+
+    # (5) a note that holds text Gorelo's web firewall blocks: refused before any request, so nothing is sent at all
+    await refuse_close_out(
+        m, "a note with firewall trigger text", ticket, target, started_at(m.stamp(timedelta(minutes=30))), "note", entries=1,
+        note="onboot=1", silent=True,
+    )
+
+    # (4) a ticket in a Closed status: refused, nothing written (its ticket is made last, so the cleanup removes it first)
+    created_on, closed_on = m.stamp(timedelta(days=3), -5), m.stamp(timedelta(days=2), -5)
+    closed = full(
+        await m.new_ticket("closeout closed ticket", status="Closed", created_on=created_on, closed_on=closed_on), "create_ticket"
+    )["Id"]
+    await refuse_close_out(m, "a Closed ticket", closed, target, started_at(m.stamp(timedelta(minutes=45))), "ticket_id", entries=0)
+
+
 # --------------------------------------------------------------------------
 # Selecting and running areas
 # --------------------------------------------------------------------------
@@ -4837,6 +5102,7 @@ AREAS: tuple[Area, ...] = (
     Area("contracts", area_contracts),
     Area("comment_edits", area_comment_edits),
     Area("ticket_source", area_ticket_source),
+    Area("closeout", area_closeout),
     Area("uptime", area_uptime),
     Area("projects", area_projects),
 )
@@ -5111,6 +5377,7 @@ async def run_matrix(
     with_contracts: bool = False,
     with_comment_edits: bool = False,
     with_ticket_source: bool = False,
+    with_closeout: bool = False,
     approve_via_update: bool = False,
     settings: Settings | None = None,
     transport: Any = None,
@@ -5151,7 +5418,7 @@ async def run_matrix(
                  stopped run left, and the summary tells the operator that they stay in Gorelo. Not allowed beside
                  with_approved_invoice (that run takes no other flag).
     with_alert_status, with_asset_types, with_client_locations, with_client_domains, with_contact_tags, with_product_charges,
-    with_invoice_update, with_contracts, with_comment_edits, with_ticket_source  the opt-in areas of 1.5.0 (OPT_INS; --with-<area>). Each is
+    with_invoice_update, with_contracts, with_comment_edits, with_ticket_source, with_closeout  the opt-in areas of 1.5.0 and 2.0.0 (OPT_INS; --with-<area>). Each is
                  skipped with its reason without its flag, also under --only <area>, and its tools cannot be called then; each flag opens
                  its tools and the matching guard area (guard.OPT_IN_AREAS). Not allowed beside with_approved_invoice.
     approve_via_update  with with_approved_invoice only (UsageError otherwise): the approved invoice is a Draft of $1 approved with
@@ -5190,7 +5457,7 @@ async def run_matrix(
             ("alert_status", with_alert_status), ("asset_types", with_asset_types), ("client_locations", with_client_locations),
             ("client_domains", with_client_domains), ("contact_tags", with_contact_tags), ("product_charges", with_product_charges),
             ("invoice_update", with_invoice_update), ("contracts", with_contracts), ("comment_edits", with_comment_edits),
-            ("ticket_source", with_ticket_source),
+            ("ticket_source", with_ticket_source), ("closeout", with_closeout),
         )
     }
     enabled = [key for key, given in opted.items() if given]

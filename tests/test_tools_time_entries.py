@@ -29,6 +29,7 @@ from tools import _common, time_entries
 from pydantic import Field, Strict
 
 from tools._common import MAX_ID, REGISTRY, StrictId
+from tools._ticket_ref import clear_ticket_cache
 
 pytestmark = pytest.mark.anyio
 
@@ -51,12 +52,15 @@ LATEST_SPEC = Path(__file__).resolve().parent.parent / "backups" / "swagger-late
 # the limit is the new size plus about 1 percent, rounded up to the next 100.
 # 1.7.0, the own service line, the location and date scope and the read-back notes: 38825 bytes measured; the limit still fits and stays.
 # 1.7.0, the other labor lines, the margin refusal and the read-back checks (the create_time_entry description is 900 characters): 38839 bytes measured; the limit still fits and stays.
-MODULE_BUDGET_BYTES = 39200
+# 2.0.0: list_tickets_without_time (1455 bytes), the wider ticket_ids text and the closeout-free group of 15 tools: 40528 bytes measured;
+# the limit is that plus about 1 percent, rounded up to the next 100 (the PM decides whether this cap moves).
+MODULE_BUDGET_BYTES = 41000
 VERIFY_AFTER_SHAPE = "the write may have been applied, so verify it with a read before repeating it"
 
 # What the time entry tools must provide: name -> (kind, ops)
 EXPECTED_TOOLS = {
-    "list_time_entries": ("read", ["GET /v1/time-entries"]),
+    "list_time_entries": ("read", ["GET /v1/time-entries", "GET /v1/tickets"]),
+    "list_tickets_without_time": ("read", ["GET /v1/tickets", "GET /v1/time-entries"]),
     "get_time_entry": ("read", ["GET /v1/time-entries/{timeEntryId}"]),
     "create_time_entry": (
         "write",
@@ -161,6 +165,7 @@ def test_only_update_and_delete_carry_the_destructive_hint():
     hints = {name: spec.destructive_hint for name, spec in module_specs().items()}
     assert hints == {
         "list_time_entries": False,
+        "list_tickets_without_time": False,
         "get_time_entry": False,
         "create_time_entry": False,
         "update_time_entry": True,
@@ -264,6 +269,7 @@ ID_SOURCES = {
         "user_ids": "list_org_users",
         "invoice_ids": "list_invoices",
     },
+    "list_tickets_without_time": {"client_ids": "list_clients"},
     "get_time_entry": {"time_entry_id": "list_time_entries"},
     "create_time_entry": {
         "user_id": "list_org_users",
@@ -417,7 +423,7 @@ def test_the_module_documents_the_two_409_refusals():
 async def test_the_package_tool_list_stays_within_its_budget(server_factory):
     names = {spec.name for spec in REGISTRY.specs if spec.fn.__module__ in MODULE_GROUP}
     package = [t for t in await list_tools(server_factory(destructive=True)) if t.name in names]
-    assert len(package) == len(names) == 14
+    assert len(package) == len(names) == 15  # 2.0.0: list_tickets_without_time (close_out_ticket is in tools/closeout.py)
     size = sum(len(json.dumps(t.model_dump(mode="json", exclude_none=True))) for t in package)
     assert size <= MODULE_BUDGET_BYTES, f"{size} bytes, budget {MODULE_BUDGET_BYTES}"
 
@@ -564,12 +570,12 @@ async def test_a_gorelo_error_names_the_snake_case_parameter(server, mock_gorelo
         ({"location_ids": [-4]}, "location_ids[0]: expected a positive whole number"),
         ({"user_ids": [0]}, "user_ids[0]: expected a positive whole number"),
         ({"ticket_ids": []}, "ticket_ids: expected at least one GUID, got an empty list"),
-        ({"ticket_ids": ["TCK-4242"]}, "ticket_ids[0]: expected a GUID such as"),
         ({"task_ids": ["not-a-guid"]}, "task_ids[0]: expected a GUID"),
-        ({"ticket_ids": ["{" + uid(1) + "}"]}, "ticket_ids[0]: expected a GUID"),
-        ({"ticket_ids": ["urn:uuid:" + uid(1)]}, "ticket_ids[0]: expected a GUID"),
-        ({"ticket_ids": [" " + uid(1)]}, "ticket_ids[0]: expected a GUID"),  # nothing is trimmed or guessed
-        ({"ticket_ids": [uid(1), "TCK-4242"]}, "ticket_ids[1]: expected a GUID"),
+        ({"ticket_ids": ["{" + uid(1) + "}"]}, "ticket_ids[0]: the ticket GUID is malformed"),
+        ({"ticket_ids": ["urn:uuid:" + uid(1)]}, "ticket_ids[0]: the ticket GUID is malformed"),
+        ({"ticket_ids": [uid(1), "  "]}, "ticket_ids[1]: must not be empty"),
+        ({"ticket_ids": [0]}, "ticket_ids[0]: expected a positive whole number"),
+        ({"ticket_ids": [uid(n) for n in range(1, 102)]}, "ticket_ids: Gorelo accepts at most 100 ids in one filter, got 101"),
         ({"task_ids": [""]}, "task_ids[0]: expected a GUID such as"),
         ({"invoice_ids": ["1001"]}, "invoice_ids[0]: expected a GUID"),
         ({"started_since": "2026-10-01T00:00:00"}, "started_since: '2026-10-01T00:00:00' has no UTC offset"),
@@ -1051,7 +1057,7 @@ async def test_create_time_entry_rejects_bad_input_before_any_http_call(server, 
 
 async def test_create_time_entry_needs_a_user(server, mock_gorelo):
     text = await call_tool_error(server, "create_time_entry", make_args(CREATE_BASE, user_id=DROP))
-    assert "user_id" in text and "Missing required argument" in text
+    assert text == "create_time_entry: missing required parameter 'user_id'."  # the alias layer answers before the framework's validator
     assert mock_gorelo.requests == []
 
 
@@ -1124,8 +1130,6 @@ async def test_the_attachment_size_check_accepts_a_list_just_under_the_limit(ser
 @pytest.mark.parametrize(
     "notification, detail",
     [
-        (("070101", "The service line does not belong to the ticket's client.", "ServiceLineId"),
-         "service_line_id: The service line does not belong to the ticket's client."),
         (("070101", "ActualHours does not match the span between StartedOn and EndedOn.", "ActualHours"),
          "actual_hours: ActualHours does not match the span between StartedOn and EndedOn."),
         (("070101", "Unknown user.", "UserId"), "user_id: Unknown user."),
@@ -1331,10 +1335,71 @@ async def test_a_task_entry_makes_no_lookup(server, mock_gorelo):
     assert request_log(mock_gorelo) == [("POST", "/v1/time-entries"), ("GET", "/v1/time-entries/501")]
 
 
-async def test_the_ticket_id_filter_of_the_list_stays_guid_only(server, mock_gorelo):
-    text = await call_tool_error(server, "list_time_entries", {"ticket_ids": ["TCK-1234"]})
-    assert "ticket_ids[0]: expected a GUID" in text
+async def test_the_ticket_id_filter_of_the_list_takes_a_display_number_a_number_and_a_guid(server, mock_gorelo):
+    rows = [{"Id": uid(5), "Number": 1234, "DisplayNumber": "TCK-1234", "Title": "x"}]
+    mock_gorelo.on("GET", "/v1/tickets", paged_envelope(rows))
+    mock_gorelo.on("GET", "/v1/time-entries", paged_envelope([]))
+    result = await call_tool(server, "list_time_entries", {"ticket_ids": ["TCK-1234", uid(7).upper(), "tck-1234"]})
+    # A GUID costs no request. "TCK-1234" is one lookup, and that lookup stores the number in the ticket number cache (the key is the
+    # reference trimmed and case-folded), so "tck-1234" later in the same call is answered from the cache with no second lookup.
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", "/v1/tickets"), ("GET", "/v1/time-entries")]
+    assert mock_gorelo.requests[0].query["Query"] == "TCK-1234"
+    assert mock_gorelo.last.query["TicketIds"] == f"{uid(5)},{uid(7)}"  # the repeat is dropped
+    assert result["filters"] == {"ticket_ids": [uid(5), uid(7)]}
+
+
+async def test_a_bare_number_in_the_list_filter_is_resolved_too(server, mock_gorelo):
+    rows = [{"Id": uid(5), "Number": 1234, "DisplayNumber": "TCK-1234", "Title": "x"}]
+    mock_gorelo.on("GET", "/v1/tickets", paged_envelope(rows))
+    mock_gorelo.on("GET", "/v1/time-entries", paged_envelope([]))
+    await call_tool(server, "list_time_entries", {"ticket_ids": [1234]})
+    assert mock_gorelo.last.query["TicketIds"] == uid(5)
+
+
+def _numbers(count):
+    return [f"TCK-{n}" for n in range(1000, 1000 + count)]
+
+
+async def test_ten_references_that_are_not_guids_are_allowed_and_a_guid_does_not_count(server, mock_gorelo):
+    rows = [{"Id": uid(n), "Number": n, "DisplayNumber": f"TCK-{n}", "Title": "x"} for n in range(1000, 1010)]
+    mock_gorelo.on("GET", "/v1/tickets", lambda request: paged_envelope([r for r in rows if r["DisplayNumber"] == request.query["Query"]]))
+    mock_gorelo.on("GET", "/v1/time-entries", paged_envelope([]))
+    await call_tool(server, "list_time_entries", {"ticket_ids": [*_numbers(10), uid(7)]})
+    assert len(mock_gorelo.calls("GET", "/v1/tickets")) == 10 and len(mock_gorelo.calls("GET", "/v1/time-entries")) == 1
+
+
+async def test_eleven_references_that_are_not_guids_are_refused_with_zero_requests(server, mock_gorelo):
+    text = await call_tool_error(server, "list_time_entries", {"ticket_ids": _numbers(11)})
+    assert text.startswith("ticket_ids: 11 of the references are numbers or display numbers")
+    assert "looks up at most 10" in text and "up to 20 requests" in text and "pass ticket GUIDs" in text
     assert mock_gorelo.requests == []
+
+
+async def test_a_hundred_guids_are_still_allowed_and_cost_no_lookup(server, mock_gorelo):
+    mock_gorelo.on("GET", "/v1/time-entries", paged_envelope([]))
+    await call_tool(server, "list_time_entries", {"ticket_ids": [uid(n) for n in range(1, 101)]})
+    assert [r.path for r in mock_gorelo.requests] == ["/v1/time-entries"]
+
+
+async def test_a_repeated_number_counts_once_toward_the_cap(server, mock_gorelo):
+    rows = [{"Id": uid(1000), "Number": 1000, "DisplayNumber": "TCK-1000", "Title": "x"}]
+    mock_gorelo.on("GET", "/v1/tickets", paged_envelope(rows))
+    mock_gorelo.on("GET", "/v1/time-entries", paged_envelope([]))
+    await call_tool(server, "list_time_entries", {"ticket_ids": ["TCK-1000", "tck-1000"] * 8})
+    assert len(mock_gorelo.calls("GET", "/v1/tickets")) == 1
+
+
+async def test_the_list_filter_refuses_locally_before_a_lookup(server, mock_gorelo):
+    text = await call_tool_error(server, "list_time_entries", {"ticket_ids": ["TCK-1234"], "started_since": "yesterday"})
+    assert "started_since" in text
+    assert mock_gorelo.requests == []  # every local check first, so a refusal costs no lookup
+
+
+async def test_an_unknown_display_number_in_the_list_filter_names_the_item(server, mock_gorelo):
+    mock_gorelo.on("GET", "/v1/tickets", paged_envelope([]))
+    text = await call_tool_error(server, "list_time_entries", {"ticket_ids": [uid(1), "TCK-9999"]})
+    assert "ticket_ids[1]" in text and "TCK-9999" in text
+    assert [r.path for r in mock_gorelo.requests] == ["/v1/tickets"]
 
 
 async def test_the_ticket_id_parameter_says_what_it_takes(server_factory):
@@ -1343,7 +1408,8 @@ async def test_the_ticket_id_parameter_says_what_it_takes(server_factory):
     text = properties["ticket_id"]["description"]
     assert "GUID" in text and "TCK-1234" in text and "1234" in text and "list_tickets" in text
     assert "ticket_ids" in listed["list_time_entries"].inputSchema["properties"]
-    assert "not display numbers" in listed["list_time_entries"].inputSchema["properties"]["ticket_ids"]["description"]
+    text = listed["list_time_entries"].inputSchema["properties"]["ticket_ids"]["description"]
+    assert "display numbers" in text and "at most 100" in text
 
 
 # --------------------------------------------------------------------------
@@ -2836,15 +2902,13 @@ async def test_update_time_entry_rejects_bad_input_before_any_http_call(server, 
 
 async def test_update_time_entry_needs_the_entry_id(server, mock_gorelo):
     text = await call_tool_error(server, "update_time_entry", {"comment": "x"})
-    assert "time_entry_id" in text and "Missing required argument" in text
+    assert text == "update_time_entry: missing required parameter 'time_entry_id'."  # the alias layer answers before the framework's validator
     assert mock_gorelo.requests == []
 
 
 @pytest.mark.parametrize(
     "notification, detail",
     [
-        (("070101", "The service line does not belong to the entry's client.", "ServiceLineId"),
-         "service_line_id: The service line does not belong to the entry's client."),
         (("070101", "Unknown work type.", "WorkTypeId"), "work_type_id: Unknown work type."),
         (("070101", "Unknown user.", "UserId"), "user_id: Unknown user."),
         (("070101", "Must be later than the start.", "EndedOn"), "ended_on: Must be later than the start."),
@@ -3239,6 +3303,7 @@ async def test_each_tool_sends_exactly_the_operations_it_declares(server_factory
     mock_gorelo.on("GET", "/v1/work-types", envelope(WORK_TYPES))
     calls = {
         "list_time_entries": {},
+        "list_tickets_without_time": {"closed_since": "2026-12-01T00:00:00Z"},
         "get_time_entry": {"time_entry_id": 501},
         "create_time_entry": CREATE_BASE,
         "update_time_entry": {"time_entry_id": 501, "comment": "x"},
@@ -3253,6 +3318,7 @@ async def test_each_tool_sends_exactly_the_operations_it_declares(server_factory
     # create_time_entry has three paths: a GUID (POST and re-read), a display number (the ticket lookup) and auto_service_line
     # (the ticket and the contracts); together they send exactly what it declares
     variants = {
+        "list_time_entries": [{}, {"ticket_ids": ["TCK-1234"]}],
         "create_time_entry": [
             CREATE_BASE,
             {**CREATE_BASE, "ticket_id": "TCK-1234"},
@@ -3262,7 +3328,347 @@ async def test_each_tool_sends_exactly_the_operations_it_declares(server_factory
     for name, args in calls.items():
         mock_gorelo.reset()
         for variant in variants.get(name, [args]):
+            # a lookup stores the number in the process wide ticket number cache; empty it so that every variant that names a display
+            # number really sends its own lookup (the point of this test is to see each path's requests)
+            clear_ticket_cache()
             await call_tool(server, name, variant)
         sent = {f"{r.method} {r.path}" for r in mock_gorelo.requests}
         declared = {op.replace("{timeEntryId}", "501").replace("{ticketId}", uid(1)) for op in specs[name].ops}
         assert sent == declared, (name, sent, declared)
+
+
+# --------------------------------------------------------------------------
+# 2.0.0: advice on a refused service line (HTTP 400, code 070101, service_line_id)
+# --------------------------------------------------------------------------
+
+LINE_REFUSAL = (
+    "Service line 12 is not available for client 5001: it must exist, be active, fall within its "
+    "contract dates and cover labour"
+)
+
+
+def line_refusal(property_name="ServiceLineId", message=LINE_REFUSAL, code="070101"):
+    return error_envelope(400, [(code, message, property_name)])
+
+
+async def test_create_time_entry_adds_advice_to_the_070101_service_line_refusal(server, mock_gorelo):
+    mock_gorelo.on("POST", "/v1/time-entries", line_refusal())
+    text = await call_tool_error(server, "create_time_entry", make_args(CREATE_BASE, service_line_id=12))
+    assert text.startswith(f"Gorelo rejected create_time_entry (HTTP 400, code 070101): service_line_id: {LINE_REFUSAL}")  # Gorelo's own message kept
+    assert "Do not repeat this call unchanged" in text
+    for fragment in (
+        "get_contract",
+        "status",
+        "start and end day",
+        "contract dates are whole days",
+        "an entry dated before the start day is refused",
+        "covers labour",
+        "lists the billing role",
+        "auto_service_line",
+    ):
+        assert fragment in text, fragment
+    assert text.endswith(f" [trace {TEST_TRACE_ID}]")
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("POST", "/v1/time-entries")]  # no request builds the advice
+
+
+async def test_the_advice_is_given_when_only_the_message_names_service_line_id(server, mock_gorelo):
+    mock_gorelo.on("POST", "/v1/time-entries", line_refusal(property_name=None, message=f"service_line_id: {LINE_REFUSAL}"))
+    text = await call_tool_error(server, "create_time_entry", make_args(CREATE_BASE, service_line_id=12))
+    assert "Do not repeat this call unchanged" in text and LINE_REFUSAL in text
+
+
+async def test_the_advice_follows_an_auto_service_line_pick_too(server, mock_gorelo):
+    on_auto(mock_gorelo, [contract(10, [line(901)])])
+    mock_gorelo.on("POST", "/v1/time-entries", line_refusal())
+    text = await call_tool_error(server, "create_time_entry", make_args(CREATE_BASE, auto_service_line=True))
+    assert "Do not repeat this call unchanged" in text
+    # the refused line came from auto_service_line, so it is not offered again
+    assert "pass auto_service_line=true" not in text and "or pass auto_service_line" not in text
+    assert text.endswith(f"leave auto_service_line out and pass the service_line_id that fits. [trace {TEST_TRACE_ID}]")
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        error_envelope(400, [("070101", "Unknown user.", "UserId")]),  # another 070101
+        error_envelope(400, [("070102", LINE_REFUSAL, "ServiceLineId")]),  # another code
+        error_envelope(409, [("070101", LINE_REFUSAL, "ServiceLineId")]),  # another status
+    ],
+)
+async def test_other_refusals_get_no_service_line_advice(server, mock_gorelo, response):
+    mock_gorelo.on("POST", "/v1/time-entries", response)
+    text = await call_tool_error(server, "create_time_entry", CREATE_BASE)
+    assert "Do not repeat" not in text and "get_contract" not in text
+
+
+async def test_update_time_entry_adds_the_advice_without_auto_service_line(server, mock_gorelo):
+    mock_gorelo.on("PATCH", "/v1/time-entries/55", line_refusal())
+    text = await call_tool_error(server, "update_time_entry", {"time_entry_id": 55, "service_line_id": 12})
+    assert text.startswith(f"Gorelo rejected update_time_entry (HTTP 400, code 070101): service_line_id: {LINE_REFUSAL}")
+    assert "Do not repeat this call unchanged" in text and "get_contract" in text
+    assert "auto_service_line" not in text  # update_time_entry has no such parameter
+    assert len(mock_gorelo.requests) == 1
+
+
+async def test_update_time_entry_other_070101_has_no_advice(server, mock_gorelo):
+    mock_gorelo.on("PATCH", "/v1/time-entries/55", error_envelope(400, [("070101", "Unknown role.", "BillingRoleId")]))
+    text = await call_tool_error(server, "update_time_entry", {"time_entry_id": 55, "billing_role_id": 4})
+    assert text == rejected("update_time_entry", 400, "070101", "billing_role_id: Unknown role.")
+
+
+# --------------------------------------------------------------------------
+# 2.0.0: list_tickets_without_time
+# --------------------------------------------------------------------------
+
+WINDOW = {"closed_since": "2026-12-14T00:00:00Z", "closed_before": "2026-12-21T00:00:00Z"}
+
+
+def closed_row(n):
+    return {
+        "Id": uid(n),
+        "Number": n,
+        "DisplayNumber": f"TCK-{n}",
+        "Title": f"Ticket {n}",
+        "ClientId": 5001,
+        "Status": {"Id": 9, "Name": "Closed"},
+        "ClosedOn": "2026-12-15T10:00:00Z",
+        "LeadAssigneeId": 9201,
+        "Priority": {"Id": 3, "Name": "Normal"},
+    }
+
+
+def serve_rows(rows):
+    """A responder for GET /v1/tickets that pages `rows` by the PageSize and Cursor it is sent."""
+
+    def respond(request):
+        size = int(request.query["PageSize"])
+        start = int(request.query.get("Cursor", "0"))
+        chunk = rows[start : start + size]
+        more = start + size < len(rows)
+        return paged_envelope(chunk, next_cursor=str(start + size) if more else None, total_count=len(rows))
+
+    return respond
+
+
+def time_row(ticket_n, entry_id=1):
+    return entry(entry_id, Ticket=reference(ticket_n))
+
+
+def serve_time(rows_for):
+    """A responder for GET /v1/time-entries: the entries (a list of rows in order) of the tickets named in TicketIds, paged."""
+
+    def respond(request):
+        wanted = set(request.query["TicketIds"].split(","))
+        rows = [row for row in rows_for if row["Ticket"]["Id"] in wanted]
+        size = int(request.query["PageSize"])
+        start = int(request.query.get("Cursor", "0"))
+        more = start + size < len(rows)
+        return paged_envelope(rows[start : start + size], next_cursor=str(start + size) if more else None, total_count=len(rows))
+
+    return respond
+
+
+def on_window(mock_gorelo, closed, with_time):
+    """`closed` ticket numbers; `with_time` the numbers that have one time entry each."""
+    mock_gorelo.on("GET", "/v1/tickets", serve_rows([closed_row(n) for n in closed]))
+    mock_gorelo.on("GET", "/v1/time-entries", serve_time([time_row(n, 1000 + n) for n in with_time]))
+
+
+def batches(mock_gorelo):
+    return [len(r.query["TicketIds"].split(",")) for r in mock_gorelo.calls("GET", "/v1/time-entries")]
+
+
+async def test_it_lists_the_closed_tickets_that_have_no_time(server, mock_gorelo):
+    on_window(mock_gorelo, [1, 2, 3, 4], [2, 4])
+    result = await call_tool(server, "list_tickets_without_time", {**WINDOW, "client_ids": [5001, 5002]})
+    assert [row["Id"] for row in result["items"]] == [uid(1), uid(3)]
+    assert result["items"][0] == {
+        "Id": uid(1), "Number": 1, "DisplayNumber": "TCK-1", "Title": "Ticket 1", "ClientId": 5001,
+        "Status": {"Id": 9, "Name": "Closed"}, "ClosedOn": "2026-12-15T10:00:00Z", "LeadAssigneeId": 9201,
+    }
+    assert (result["count"], result["tickets_checked"], result["tickets_with_time"], result["truncated"]) == (2, 4, 2, False)
+    assert result["note"] == "Any time entry counts as time, even a void or reopened one."  # always present, and short
+    assert result["filters"] == {
+        "closed_since": "2026-12-14T00:00:00Z", "closed_before": "2026-12-21T00:00:00Z", "client_ids": [5001, 5002], "limit": 200,
+    }
+    first = mock_gorelo.requests[0]
+    assert (first.method, first.path) == ("GET", "/v1/tickets")
+    assert first.query == {
+        "ClosedSince": "2026-12-14T00:00:00Z", "ClosedBefore": "2026-12-21T00:00:00Z", "ClientIds": "5001,5002", "PageSize": "200",
+        "SortBy": "createdOn", "SortOrder": "asc",  # a created date never changes while the scan runs
+    }
+    assert mock_gorelo.last.query["TicketIds"] == ",".join(uid(n) for n in (1, 2, 3, 4))
+
+
+async def test_the_window_end_and_the_clients_are_optional(server, mock_gorelo):
+    on_window(mock_gorelo, [1], [])
+    result = await call_tool(server, "list_tickets_without_time", {"closed_since": "2026-12-14T00:00:00+02:00"})
+    assert mock_gorelo.requests[0].query == {
+        "ClosedSince": "2026-12-13T22:00:00Z", "PageSize": "200", "SortBy": "createdOn", "SortOrder": "asc"
+    }
+    assert result["filters"] == {"closed_since": "2026-12-13T22:00:00Z", "limit": 200}
+    assert result["count"] == 1
+
+
+async def test_no_closed_ticket_reads_no_time_entries(server, mock_gorelo):
+    on_window(mock_gorelo, [], [])
+    result = await call_tool(server, "list_tickets_without_time", WINDOW)
+    assert result["items"] == [] and (result["count"], result["tickets_checked"], result["tickets_with_time"]) == (0, 0, 0)
+    assert result["truncated"] is False
+    assert mock_gorelo.calls("GET", "/v1/time-entries") == []
+
+
+@pytest.mark.parametrize(
+    "closed, expected_batches",
+    [(1, [1]), (100, [100]), (101, [100, 1]), (250, [100, 100, 50])],
+)
+async def test_the_time_entries_are_read_in_batches_of_at_most_100_ticket_ids(server, mock_gorelo, closed, expected_batches):
+    numbers = list(range(1, closed + 1))
+    with_time = [n for n in numbers if n % 3 == 0]
+    on_window(mock_gorelo, numbers, with_time)
+    result = await call_tool(server, "list_tickets_without_time", WINDOW)
+    assert batches(mock_gorelo) == expected_batches
+    assert result["tickets_checked"] == closed and result["tickets_with_time"] == len(with_time)
+    assert [row["Number"] for row in result["items"]] == [n for n in numbers if n % 3 != 0]
+    assert result["count"] == closed - len(with_time) and result["truncated"] is False
+
+
+async def test_a_ticket_whose_entry_is_on_the_second_page_of_a_batch_counts_as_having_time(server, mock_gorelo):
+    numbers = [1, 2, 3]
+    mock_gorelo.on("GET", "/v1/tickets", serve_rows([closed_row(n) for n in numbers]))
+    # 200 entries of ticket 1 fill the first page; the only entry of ticket 3 is the 201st row
+    rows = [time_row(1, 2000 + i) for i in range(200)] + [time_row(3, 3000)]
+    mock_gorelo.on("GET", "/v1/time-entries", serve_time(rows))
+    result = await call_tool(server, "list_tickets_without_time", WINDOW)
+    time_calls = mock_gorelo.calls("GET", "/v1/time-entries")
+    assert len(time_calls) == 2 and time_calls[1].query["Cursor"] == "200"
+    assert [row["Number"] for row in result["items"]] == [2]
+    assert result["tickets_with_time"] == 2
+
+
+async def test_the_scan_cap_is_said_loudly(server, mock_gorelo, monkeypatch):
+    monkeypatch.setattr(time_entries, "TICKET_SCAN_CAP", 5)
+    on_window(mock_gorelo, list(range(1, 9)), [1])
+    result = await call_tool(server, "list_tickets_without_time", WINDOW)
+    assert result["truncated"] is True
+    assert result["tickets_checked"] == 5 and result["tickets_with_time"] == 1 and result["count"] == 4
+    assert "NOT complete" in result["note"] and "first 5 closed tickets" in result["note"] and "8 in all" in result["note"]
+    assert result["note"].endswith(time_entries.NO_TIME_COUNTED_NOTE)
+    assert batches(mock_gorelo) == [5]  # the tickets beyond the cap were never asked about
+
+
+async def test_exactly_as_many_tickets_as_the_cap_is_not_truncated(server, mock_gorelo, monkeypatch):
+    monkeypatch.setattr(time_entries, "TICKET_SCAN_CAP", 5)
+    on_window(mock_gorelo, list(range(1, 6)), [])
+    result = await call_tool(server, "list_tickets_without_time", WINDOW)
+    assert result["truncated"] is False and result["count"] == 5 and result["note"] == time_entries.NO_TIME_COUNTED_NOTE
+
+
+async def test_the_limit_stops_the_reading_and_says_so(server, mock_gorelo):
+    on_window(mock_gorelo, list(range(1, 251)), [])  # none has time: every ticket is a hit
+    result = await call_tool(server, "list_tickets_without_time", {**WINDOW, "limit": 3})
+    assert result["count"] == 3 and [row["Number"] for row in result["items"]] == [1, 2, 3]
+    assert result["truncated"] is True and "limit=3" in result["note"]
+    assert batches(mock_gorelo) == [100]  # reading stopped after the first batch had more hits than the limit
+    assert result["tickets_checked"] == 100
+
+
+async def test_hitting_the_limit_exactly_is_not_truncated(server, mock_gorelo):
+    on_window(mock_gorelo, [1, 2, 3], [])
+    result = await call_tool(server, "list_tickets_without_time", {**WINDOW, "limit": 3})
+    assert result["count"] == 3 and result["truncated"] is False and result["note"] == time_entries.NO_TIME_COUNTED_NOTE
+
+
+async def test_a_ticket_seen_twice_in_the_scan_is_a_shape_error_not_merged(server, mock_gorelo):
+    rows = [closed_row(1), closed_row(2), closed_row(1)]  # a ticket that moved while the pages were read
+    mock_gorelo.on("GET", "/v1/tickets", paged_envelope(rows))
+    mock_gorelo.on("GET", "/v1/time-entries", paged_envelope([]))
+    text = await call_tool_error(server, "list_tickets_without_time", WINDOW)
+    assert f"ticket {uid(1)} appears twice in the scan" in text and "no list was made" in text
+    assert mock_gorelo.calls("GET", "/v1/time-entries") == []
+
+
+async def test_the_scan_is_sorted_by_the_created_date_on_every_page(server, mock_gorelo):
+    on_window(mock_gorelo, list(range(1, 251)), list(range(1, 251)))
+    await call_tool(server, "list_tickets_without_time", WINDOW)
+    pages = mock_gorelo.calls("GET", "/v1/tickets")
+    assert len(pages) == 2
+    assert all((p.query["SortBy"], p.query["SortOrder"]) == ("createdOn", "asc") for p in pages)  # published values, never updatedOn
+
+
+async def test_a_void_or_reopened_entry_counts_as_time_and_the_note_says_so(server, mock_gorelo):
+    on_window(mock_gorelo, [1, 2], [1])
+    result = await call_tool(server, "list_tickets_without_time", WINDOW)
+    assert [row["Number"] for row in result["items"]] == [2]
+    assert "void or reopened" in result["note"] and len(result["note"]) < 80
+
+
+async def test_a_failed_batch_fails_the_whole_call(server, mock_gorelo):
+    mock_gorelo.on("GET", "/v1/tickets", serve_rows([closed_row(n) for n in range(1, 151)]))
+    mock_gorelo.on(
+        "GET",
+        "/v1/time-entries",
+        in_order(
+            paged_envelope([time_row(1, 1)]),
+            error_envelope(400, [("070101", "That value is not valid.", "TicketIds")]),
+        ),
+    )
+    text = await call_tool_error(server, "list_tickets_without_time", WINDOW)
+    assert text == rejected("list_tickets_without_time", 400, "070101", "ticket_ids: That value is not valid.")
+    assert len(mock_gorelo.calls("GET", "/v1/time-entries")) == 2  # nothing is retried
+
+
+async def test_a_failed_ticket_read_fails_the_call(server, mock_gorelo):
+    mock_gorelo.on("GET", "/v1/tickets", error_envelope(400, [("070101", "Bad window.", "ClosedSince")]))
+    text = await call_tool_error(server, "list_tickets_without_time", WINDOW)
+    assert text == rejected("list_tickets_without_time", 400, "070101", "closed_since: Bad window.")
+    assert mock_gorelo.calls("GET", "/v1/time-entries") == []
+
+
+async def test_an_entry_of_a_ticket_that_was_not_asked_for_is_a_shape_error(server, mock_gorelo):
+    mock_gorelo.on("GET", "/v1/tickets", serve_rows([closed_row(1)]))
+    mock_gorelo.on("GET", "/v1/time-entries", paged_envelope([time_row(7, 1)]))
+    text = await call_tool_error(server, "list_tickets_without_time", WINDOW)
+    assert "TicketIds filter did not hold" in text
+
+
+async def test_an_entry_row_without_a_ticket_is_a_shape_error_not_no_time(server, mock_gorelo):
+    mock_gorelo.on("GET", "/v1/tickets", serve_rows([closed_row(1)]))
+    mock_gorelo.on("GET", "/v1/time-entries", paged_envelope([entry(1, Ticket=None)]))
+    text = await call_tool_error(server, "list_tickets_without_time", WINDOW)
+    assert "names no ticket" in text
+
+
+@pytest.mark.parametrize(
+    "args, fragment",
+    [
+        ({"closed_since": "2026-12-14T00:00:00"}, "closed_since: '2026-12-14T00:00:00' has no UTC offset"),
+        ({"closed_since": "2026-12-14T00:00:00Z", "closed_before": "2026-12-14"}, "closed_before: '2026-12-14' has no UTC offset"),
+        (
+            {"closed_since": "2026-12-14T00:00:00Z", "closed_before": "2026-12-13T00:00:00Z"},
+            "closed_before: must be later than closed_since",
+        ),
+        ({"closed_since": "2026-12-14T00:00:00Z", "client_ids": []}, "client_ids: expected at least one id"),
+        ({"closed_since": "2026-12-14T00:00:00Z", "limit": 0}, "limit: must be a whole number from 1 to 500"),
+        ({"closed_since": "2026-12-14T00:00:00Z", "limit": 501}, "limit: must be a whole number from 1 to 500"),
+        ({"closed_since": "yesterday"}, "closed_since: 'yesterday' is not an ISO 8601 datetime"),
+    ],
+)
+async def test_list_tickets_without_time_refuses_bad_input_before_any_request(server, mock_gorelo, args, fragment):
+    text = await call_tool_error(server, "list_tickets_without_time", args)
+    assert fragment in text
+    assert mock_gorelo.requests == []
+
+
+async def test_closed_since_is_required(server, mock_gorelo):
+    text = await call_tool_error(server, "list_tickets_without_time", {})
+    assert "closed_since" in text and mock_gorelo.requests == []
+
+
+async def test_the_tool_has_the_documented_schema(server_factory):
+    listed = {t.name: t for t in await list_tools(server_factory())}
+    tool = listed["list_tickets_without_time"]
+    assert tool.inputSchema["required"] == ["closed_since"]
+    assert tool.inputSchema["properties"]["limit"]["default"] == 200
+    assert tool.annotations.readOnlyHint is True
+    assert "NOT complete" in tool.description and "Friday" in tool.description

@@ -2192,13 +2192,13 @@ def test_unknown_areas_and_empty_selections_are_usage_errors():
     assert [a.key for a in write_matrix.AREAS] == [
         "clients", "contacts", "tickets", "comments", "email", "time", "items", "custom_assets", "custom_properties",
         "documents", "invoices", "approved_invoice", "alert_status", "asset_types", "client_locations", "client_domains",
-        "contact_tags", "product_charges", "invoice_update", "contracts", "comment_edits", "ticket_source", "uptime", "projects",
+        "contact_tags", "product_charges", "invoice_update", "contracts", "comment_edits", "ticket_source", "closeout", "uptime", "projects",
     ]
     assert [a.key for a in write_matrix.AREAS if a.key in NEW_AREAS] == list(NEW_AREAS)  # the 1.5.0 areas, in the order of OPT_INS
     areas = (
         "clients, contacts, tickets, comments, email, time, items, custom_assets, custom_properties, documents, invoices, "
         "approved_invoice, alert_status, asset_types, client_locations, client_domains, contact_tags, product_charges, invoice_update, "
-        "contracts, comment_edits, ticket_source, uptime, projects"
+        "contracts, comment_edits, ticket_source, closeout, uptime, projects"
     )
     with pytest.raises(write_matrix.UsageError, match=f"the areas are {areas}"):
         write_matrix.select_areas(["bogus"], False)
@@ -6550,10 +6550,10 @@ def test_the_help_names_the_flags_and_the_areas(capsys):
                  "which pushes it to the connected accounting system, then voids it", "also under --only approved_invoice",
                  "clients, contacts, tickets, comments, email, time, items, custom_assets, custom_properties, documents, invoices, "
                  "approved_invoice, alert_status, asset_types, client_locations, client_domains, contact_tags, product_charges, "
-                 "invoice_update, contracts, comment_edits, ticket_source, uptime, projects",
+                 "invoice_update, contracts, comment_edits, ticket_source, closeout, uptime, projects",
                  "--approve-via-update", "approve_invoice (a PATCH of StatusId 5)", "void the accounting system's copy by hand",
                  "--with-alert-status", "--with-asset-types", "--with-client-locations", "--with-client-domains", "--with-contact-tags",
-                 "--with-product-charges", "--with-invoice-update", "--with-contracts", "--with-comment-edits", "--with-ticket-source",
+                 "--with-product-charges", "--with-invoice-update", "--with-contracts", "--with-comment-edits", "--with-ticket-source", "--with-closeout",
                  "also under --only alert_status", "It needs the test client Active, like every write run",
                  "--with-custom-assets", "this harness never deletes a custom asset (the spec's soft DELETE is not used)", "also under --only custom_assets",
                  "--with-asset-move", "MOVE the custom asset of the custom_assets area to the second client and back",

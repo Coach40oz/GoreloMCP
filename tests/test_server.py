@@ -362,8 +362,10 @@ def test_the_data_rule_names_the_places_a_third_party_can_write_into_and_the_act
 async def test_the_server_carries_the_name_and_instructions(make_settings, server_factory):
     server = server_factory(registry=Registry(), toolsets=set(DEFAULT_TOOLSETS))
     assert server.name == "Gorelo PSA" and server.instructions == INSTRUCTIONS
-    async with Client(server) as client:
+    async with Client(server, mode="legacy") as client:  # the initialize handshake of 2025-11-25 and older clients
         assert client.initialize_result.instructions == INSTRUCTIONS
+    async with Client(server) as client:  # fastmcp 4 negotiates 2026-07-28 (server/discover) by default
+        assert client.protocol_version == "2026-07-28" and client.instructions == INSTRUCTIONS
 
 
 @pytest.mark.parametrize(
@@ -385,8 +387,10 @@ async def test_the_server_instructions_follow_the_enabled_toolsets(server_factor
     assert expected.startswith(INSTRUCTIONS)
     for rule in (PROJECTS_INSTRUCTIONS, FORMS_INSTRUCTIONS):
         assert (rule in server.instructions) is (rule in rules)
-    async with Client(server) as client:  # and that is what a client is told at initialize
+    async with Client(server, mode="legacy") as client:  # and that is what a client is told at initialize
         assert client.initialize_result.instructions == expected
+    async with Client(server) as client:  # and what a 2026-07-28 client reads from server/discover
+        assert client.instructions == expected
 
 
 async def test_destructive_gating_does_not_change_the_instructions(server_factory):
@@ -663,18 +667,22 @@ async def test_the_lifespan_exposes_toolsets_destructive_and_the_spec(make_setti
     info = (await call_tool(server, "demo_identity"))["info"]
     assert info == {
         "toolsets": ["core", "tickets"], "destructive": False, "gated_tools": [], "spec_sha256": spec_index.sha256,
-        "version": VERSION,
+        "version": VERSION, "skills": info["skills"],
     }
+    assert isinstance(info["skills"], int) and info["skills"] >= 0
     assert spec_index.sha256 and len(spec_index.sha256) == 64
 
 
 async def test_the_mcp_initialize_result_reports_the_project_version(make_settings, server_factory):
     server = server_factory(registry=demo_registry(), settings=make_settings(toolsets={"core"}))
     assert server.version == VERSION
-    async with Client(server) as client:
+    async with Client(server, mode="legacy") as client:  # initialize handshake (2025-11-25 and older)
         result = client.initialize_result
-    assert result is not None and result.serverInfo.name == "Gorelo PSA"
-    assert result.serverInfo.version == VERSION == read_version()  # the text of pyproject.toml, not FastMCP's own version
+    assert result is not None and result.server_info.name == "Gorelo PSA"
+    assert result.server_info.version == VERSION == read_version()  # the text of pyproject.toml, not FastMCP's own version
+    async with Client(server) as client:  # 2026-07-28: server/discover, no InitializeResult
+        info = client.server_info
+    assert info is not None and info.name == "Gorelo PSA" and info.version == VERSION
 
 
 async def test_tools_reach_gorelo_with_the_configured_key_and_base_url(make_settings, server_factory, mock_gorelo):
@@ -752,15 +760,19 @@ async def test_the_auth_provider_is_handed_to_fastmcp(make_settings, spec_index,
     assert build_server(make_settings(), transport=mock_gorelo.transport, spec=spec_index, registry=Registry()).auth is None
 
 
-def test_the_ready_line_is_logged(make_settings, spec_index, mock_gorelo, caplog):
+def test_the_ready_line_is_logged(make_settings, spec_index, mock_gorelo, caplog, monkeypatch):
+    monkeypatch.setenv("GORELO_SKILLS_DIR", "")  # no operator skills folder: the count below is the public skills only, whatever the host has
+    public_skills = len([p for p in (Path(__file__).resolve().parent.parent / "skills").iterdir() if p.is_dir() and not p.name.startswith(".")])
     caplog.set_level(logging.INFO, logger="gorelo-mcp")
     build_server(
         make_settings(toolsets={"tickets", "core"}, destructive=True),
         transport=mock_gorelo.transport, spec=spec_index, registry=demo_registry(),
     )
     lines = [r.getMessage() for r in caplog.records if r.name == "gorelo-mcp"]
-    assert lines == [f"gorelo-mcp ready: version={VERSION} toolsets=core,tickets destructive=True tools=3"]
-    assert re.search(r"tools=[0-9]*$", lines[0])  # a script that greps tools=[0-9]* keeps working: that part of the line stays as it was
+    # skills=N sits before destructive=, so the end of the line (destructive=... tools=N) stays as it was; the registry here is custom,
+    # the shipped skills/ folder is served, counted from the folders (settings.skills_dir is None for a Settings made by hand)
+    assert lines == [f"gorelo-mcp ready: version={VERSION} toolsets=core,tickets skills={public_skills} destructive=True tools=3"]
+    assert re.search(r"destructive=(True|False) tools=[0-9]*$", lines[0])  # a script that greps tools=[0-9]* keeps working
 
 
 # --------------------------------------------------------------------------
@@ -897,6 +909,7 @@ def test_main_wires_settings_auth_and_the_http_server(monkeypatch):
     monkeypatch.setenv("MCP_AUTH_PASSWORD", "pw-abc")
     monkeypatch.setenv("GORELO_TOOLSETS", "core,tickets")
     monkeypatch.setenv("GORELO_ENABLE_DESTRUCTIVE", "1")
+    monkeypatch.delenv("GORELO_SKILLS_DIR", raising=False)  # unset: the default operator folder
     monkeypatch.setattr(main_module, "load_dotenv", lambda *a, **k: calls.setdefault("dotenv", True))
     monkeypatch.setattr(main_module.logging, "basicConfig", lambda **kwargs: calls.setdefault("logging", kwargs))
     monkeypatch.setattr(main_module, "install_log_value_filter", lambda *a, **k: calls.setdefault("log_filter", len(calls)))
@@ -914,10 +927,10 @@ def test_main_wires_settings_auth_and_the_http_server(monkeypatch):
     }
     assert calls["settings"] == Settings(
         api_key="key-abc", public_base_url="https://mcp.example.test", mcp_auth_password="pw-abc",
-        toolsets=frozenset({"core", "tickets"}), destructive=True,
+        toolsets=frozenset({"core", "tickets"}), destructive=True, skills_dir="/etc/gorelo-mcp/skills",
     )
     assert isinstance(calls["build_kwargs"]["auth"], FakeAuth)
-    assert calls["run"] == {"transport": "http", "host": "127.0.0.1", "port": 8765}
+    assert calls["run"] == {"transport": "http", "host": "127.0.0.1", "port": 8765, "host_origin_protection": False}
 
 
 def test_main_installs_the_log_value_filter_before_it_reads_settings(monkeypatch):
@@ -938,7 +951,7 @@ def test_main_installs_the_log_value_filter_before_it_reads_settings(monkeypatch
 
 def test_main_py_is_thin():
     source = (REPO_ROOT / "main.py").read_text(encoding="utf-8")
-    assert len(source.splitlines()) < 70
+    assert len(source.splitlines()) < 80  # 70 before the 4.2 upgrade added the Host guard note and the startup check
     assert 'if __name__ == "__main__":' in source and source.rstrip().endswith("main()")
     for removed in ("@mcp.tool", "FastMCP(", "merge_update_body", "unwrap_list"):
         assert removed not in source
@@ -996,3 +1009,81 @@ async def test_the_http_app_answers_401_without_a_token_when_auth_is_configured(
     assert reply.status_code == 401
     assert mock_gorelo.requests == []
     assert (tmp_path / "oauth-state").is_dir() and not (REPO_ROOT / ".oauth-state").exists()
+
+
+# --------------------------------------------------------------------------
+# The parameter alias middleware (tools/_aliases.py), mounted by build_server
+# --------------------------------------------------------------------------
+
+LIST_DOCUMENTS = "/v1/documents"
+
+
+def _alias_mounts(server):
+    from tools._aliases import AliasMiddleware
+
+    return [m for m in server.middleware if isinstance(m, AliasMiddleware)]
+
+
+def test_build_server_mounts_the_alias_middleware_exactly_once(server_factory):
+    assert len(_alias_mounts(server_factory())) == 1
+    assert len(_alias_mounts(server_factory(registry=demo_registry()))) == 1
+
+
+async def test_a_renamed_read_parameter_reaches_gorelo_under_its_real_name(server_factory, mock_gorelo):
+    mock_gorelo.on("GET", LIST_DOCUMENTS, envelope([], {"NextCursor": None, "HasMore": False, "TotalCount": 0}))
+    server = server_factory(toolsets=set(TOOLSETS))
+    result = await call_tool_outcome(server, "list_documents", {"client_id": 7001})
+    assert not result.is_error, result.error
+    assert mock_gorelo.last.query_multi.get("ClientIds") == ["7001"] or mock_gorelo.last.query.get("ClientIds") == "7001", mock_gorelo.last.query
+
+
+async def test_a_write_with_a_single_id_for_a_list_is_refused_with_the_plain_message_and_sends_nothing(server_factory, mock_gorelo):
+    server = server_factory(toolsets=set(TOOLSETS))
+    error = await call_tool_error(server, "update_ticket", {"ticket_id": uid_for_alias(1), "tag_id": 5})
+    assert error.startswith("update_ticket: unknown parameter 'tag_id'.") and "'tag_ids'" in error
+    assert mock_gorelo.requests == []
+
+
+def uid_for_alias(n):
+    return f"{n:08d}-aaaa-4bbb-8ccc-{n:012d}"
+
+
+async def test_the_middleware_changes_no_tool_in_the_tool_list(server_factory):
+    with_it = server_factory(toolsets=set(TOOLSETS), destructive=True)
+    without = server_factory(toolsets=set(TOOLSETS), destructive=True)
+    without.middleware[:] = [m for m in without.middleware if m not in _alias_mounts(without)]
+    assert _alias_mounts(without) == [] and len(_alias_mounts(with_it)) == 1
+    dump = lambda tools: json.dumps([t.model_dump(mode="json") for t in tools], sort_keys=False)  # noqa: E731
+    assert dump(await list_tools(with_it)) == dump(await list_tools(without))
+
+
+def test_a_bad_alias_table_fails_the_build_loudly(server_factory, monkeypatch):
+    from tools import _aliases
+
+    monkeypatch.setattr(_aliases, "ALIAS_TABLE", {**_aliases.ALIAS_TABLE, "list_clients": {"nothing": "no_such_parameter"}})
+    with pytest.raises(_aliases.AliasTableError, match="no_such_parameter"):
+        server_factory()
+
+
+@pytest.mark.parametrize("mode", [None, "legacy"], ids=["2026-07-28", "2025-11-25"])
+async def test_an_alias_refusal_is_an_error_result_on_both_protocol_revisions_and_logs_no_value(server_factory, mock_gorelo, mode, caplog):
+    secret = "CANARY-ARGUMENT-VALUE-7731"
+    server = server_factory(toolsets=set(TOOLSETS))
+    kwargs = {"mode": mode} if mode else {}
+    for name in ("fastmcp", "mcp", "gorelo-mcp"):
+        logging.getLogger(name).setLevel(logging.DEBUG)
+    with caplog.at_level(logging.DEBUG):
+        async with Client(server, **kwargs) as client:
+            if mode is None:
+                assert client.protocol_version == "2026-07-28"
+            result = await client.call_tool("update_ticket", {"ticket_id": uid_for_alias(1), "tag_id": secret}, raise_on_error=False)
+    assert result.is_error is True
+    text = "\n".join(getattr(block, "text", "") for block in result.content)
+    assert text.startswith("update_ticket: unknown parameter 'tag_id'.") and secret not in text
+    assert mock_gorelo.requests == []
+    # FastMCP's own DEBUG line "Handler called: call_tool <name> with <arguments>" prints the arguments (known and documented:
+    # the service logs at INFO). Everything this server logs, and every record at INFO or above, must hold no value.
+    own = [r for r in caplog.records if r.name.startswith("gorelo-mcp") or r.levelno >= logging.INFO]
+    assert all(secret not in r.getMessage() for r in own)
+    other = [r for r in caplog.records if secret in r.getMessage()]
+    assert all(r.name.startswith("fastmcp") and r.levelno == logging.DEBUG and "Handler called" in r.getMessage() for r in other)

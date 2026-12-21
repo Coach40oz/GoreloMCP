@@ -13,6 +13,7 @@ Fixtures
                      renders a Rich traceback for every ToolError (40 to 115 ms per error-path test). A test that
                      asserts on those loggers lowers the level itself inside the test (the fixture still restores
                      the previous level at teardown), or sits in a module listed in LOGGING_TEST_MODULES.
+                     _ticket_cache_is_empty: clear_ticket_cache() before every test (the cache is process-wide).
     anyio_backend    "asyncio" (mark async tests with `pytestmark = pytest.mark.anyio`).
     spec_index       the real spec/spec_index.json, loaded once.
     mock_gorelo      a fresh MockGorelo; at teardown it fails the test if a request had no route.
@@ -150,6 +151,15 @@ def quiet_loggers(names: Iterable[str] = QUIET_LOGGERS, level: int = logging.CRI
     finally:
         for logger, before in zip(loggers, previous):
             logger.setLevel(before)
+
+
+@pytest.fixture(autouse=True)
+def _ticket_cache_is_empty() -> None:
+    """The ticket number cache (tools/_ticket_ref.py) is process-wide: it is cleared before every test, so no test sees the
+    number another test cached."""
+    from tools._ticket_ref import clear_ticket_cache
+
+    clear_ticket_cache()
 
 
 @pytest.fixture(autouse=True)

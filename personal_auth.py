@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
+from mcp.server.auth.handlers.metadata import MetadataHandler
 from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
@@ -45,6 +46,7 @@ from mcp.server.auth.provider import (
     TokenError,
     construct_redirect_uri,
 )
+from mcp.server.auth.routes import build_metadata, cors_middleware
 from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
 from mcp.shared.auth import (
     InvalidRedirectUriError,
@@ -77,6 +79,10 @@ DEFAULT_REUSE_GRACE_SECONDS = 5 * 60
 DEFAULT_STATE_LOCK_WAIT_SECONDS = 5.0
 
 AUTHORIZATION_PATH = "/authorize"
+METADATA_PATH = "/.well-known/oauth-authorization-server"
+# The client authentication methods the metadata document lists for /token and /revoke: what mcp 1.30 listed and what this
+# server has always advertised. mcp 2.4 also lists "none" (public clients), which this server does not advertise.
+ADVERTISED_AUTH_METHODS = ["client_secret_post", "client_secret_basic"]
 # What the consent page shows of a client's name: printable characters only, at most this many.
 CLIENT_NAME_DISPLAY_CHARS = 100
 
@@ -191,7 +197,8 @@ class PersonalAuthProvider(InMemoryOAuthProvider):
                 module's own decisions use it; the framework's checks read the real clock.
 
         Raises:
-            oauth_guard.VersionGuardError: fastmcp or fastmcp-slim is not 3.4.x, or mcp is not 1.30.x.
+            oauth_guard.VersionGuardError: fastmcp or fastmcp-slim is not 4.2.x, mcp or mcp-types is not 2.4.x, or mcp and
+                mcp-types are not the same version.
             oauth_guard.GateError: no usable password.
             oauth_store.StateFileError: the state file or directory cannot be used (not JSON, wrong
                 shape, unknown version, not readable, locked by another process). The file is left
@@ -368,6 +375,10 @@ class PersonalAuthProvider(InMemoryOAuthProvider):
         be saved. The checks come before anything is touched: the framework writes its 201 answer after this returns, and a
         client whose answer cannot be written must not be left in the table and the file."""
         ip = oauth_guard.safe(oauth_guard.REQUEST_IP.get())
+        if oauth_guard.grant_types_problem(client_info.grant_types):
+            # mcp 1.30 refused a registration without both grants; mcp 2.4 takes authorization_code alone. Refused as before.
+            logger.warning("register outcome=refused reason=grant_types ip=%s", ip)
+            raise RegistrationError("invalid_client_metadata", oauth_guard.GRANT_TYPES_REFUSED_DESCRIPTION)
         found = oauth_guard.registration_problem(client_info.redirect_uris, self.allowed_redirect_domains)
         if found is not None:
             reason, host = found
@@ -668,6 +679,7 @@ class PersonalAuthProvider(InMemoryOAuthProvider):
             self._guarded(route) if isinstance(route, Route) and route.path in oauth_guard.BODY_LIMITED_PATHS else route
             for route in found
         ]
+        routes = self._with_advertised_auth_methods(routes)
         ours = [
             route for route in routes
             if getattr(route, "path", None) == AUTHORIZATION_PATH and isinstance(getattr(route, "endpoint", None), oauth_guard.BodyLimit)
@@ -675,6 +687,46 @@ class PersonalAuthProvider(InMemoryOAuthProvider):
         if len(ours) != 1 or sum(1 for route in routes if getattr(route, "path", None) == AUTHORIZATION_PATH) != 1:
             raise GateError("the consent endpoint is not the one /authorize route; refusing to serve")
         return routes
+
+    def _with_advertised_auth_methods(self, routes: list[Route]) -> list[Route]:
+        """The routes with the authorization server metadata route rebuilt so that its document lists, for /token and for
+        /revoke, exactly ADVERTISED_AUTH_METHODS (no "none"), as mcp 1.30 did. The framework bakes the document into the route
+        when it builds it, so the route is rebuilt the way FastMCP builds it (same builder, same handler, same `issuer`) and
+        the one list that differs is set. Raises GateError if there is not exactly one such route, if the document cannot be
+        built, or if a list holds anything but the three methods mcp 2.4 is known to put there (a later mcp that adds
+        another is not advertised blindly): refusing to start is the safe answer."""
+        wanted = [route for route in routes if isinstance(route, Route) and route.path == METADATA_PATH]
+        if len(wanted) != 1:
+            raise GateError(
+                f"expected exactly one {METADATA_PATH} route from the OAuth framework and found {len(wanted)}; "
+                "refusing to serve metadata that cannot be checked"
+            )
+        old = wanted[0]
+        try:
+            metadata = build_metadata(
+                self.base_url,
+                self.service_documentation_url,
+                self.client_registration_options or ClientRegistrationOptions(),
+                self.revocation_options or RevocationOptions(),
+            )
+            metadata.issuer = self.issuer_url
+        except Exception as exc:
+            raise GateError(
+                f"the authorization server metadata cannot be built ({type(exc).__name__})"
+            ) from None
+        for field in ("token_endpoint_auth_methods_supported", "revocation_endpoint_auth_methods_supported"):
+            listed = getattr(metadata, field, None)
+            if not isinstance(listed, list) or not set(ADVERTISED_AUTH_METHODS) <= set(listed) <= {*ADVERTISED_AUTH_METHODS, "none"}:
+                raise GateError(f"the authorization server metadata lists {listed!r} in {field}, which this server was not checked against")
+            setattr(metadata, field, [method for method in listed if method in ADVERTISED_AUTH_METHODS])
+        rebuilt = Route(
+            path=old.path,
+            endpoint=cors_middleware(MetadataHandler(metadata).handle, ["GET", "OPTIONS"]),
+            methods=old.methods or ["GET", "OPTIONS"],
+            name=old.name,
+            include_in_schema=old.include_in_schema,
+        )
+        return [rebuilt if route is old else route for route in routes]
 
     def _guarded(self, route: Route) -> Route:
         """The route with its body cap on (for /register also the gate with the limiter; for /token and /revoke the form

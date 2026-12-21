@@ -481,11 +481,12 @@ async def test_fastmcps_own_log_of_a_rejected_call_carries_no_argument_values():
     arguments = {"name": {"first": SECRET}, "phone": SECRET}
     try:
         server = _server()
-        # control: as FastMCP 3.4 ships, the WARNING of a rejected call prints the list of pydantic error dicts with `input`
+        # control: FastMCP 3.4 printed the list of pydantic error dicts with `input` here (the filter was needed); FastMCP 4.2
+        # logs its own summary (`error_count`, `error_types`) with no value, so the control now pins that it still does
         result = await call_tool_raw(server, "make_client", arguments)
         assert result.is_error
         raw = [r for r in handler.records if "Invalid arguments for tool 'make_client'" in r.getMessage()]
-        assert raw and SECRET in raw[0].getMessage() and raw[0].levelno == logging.WARNING
+        assert raw and SECRET not in raw[0].getMessage() and raw[0].levelno == logging.WARNING
 
         handler.records.clear()
         install_log_value_filter()
@@ -498,8 +499,8 @@ async def test_fastmcps_own_log_of_a_rejected_call_carries_no_argument_values():
             assert record.exc_text is None or SECRET not in record.exc_text
         sanitized = [r for r in handler.records if "Invalid arguments for tool 'make_client'" in r.getMessage()]
         assert sanitized and sanitized[0].getMessage() == (
-            "Invalid arguments for tool 'make_client': 1 validation error(s), argument values omitted: name: string_type"
-        )
+            "Invalid arguments for tool 'make_client': {'error_count': 1, 'error_types': ['string_type']}"
+        )  # FastMCP 4.2's own summary, passed through unchanged (3.4's list of error dicts became the filter's summary text)
     finally:
         fastmcp_logger.removeHandler(handler)
 

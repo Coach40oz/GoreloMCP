@@ -17,6 +17,7 @@ from tools import (  # noqa: F401
     attachments,
     catalog,
     clients,
+    closeout,
     contacts,
     contracts,
     conversations,

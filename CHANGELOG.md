@@ -2,6 +2,43 @@
 
 All notable changes to this project are listed here, newest first, in the plain style of Keep a Changelog.
 
+## 2.0.0 (2026-12-21)
+
+A major release, because the framework under the server changes: `fastmcp` goes from 3.4.11 to 4.2.10 and `mcp` from 1.30.0 to 2.4.0. The server now speaks MCP revision 2026-07-28 and still serves the older revisions, so a client on 2025-11-25 keeps its handshake and its session id. The server also hands out skills (short written playbooks for Claude) through the official MCP Skills extension, accepts the parameter names a model is most likely to get wrong, and gains three tools. Gorelo's API description did not change: the spec index is the one of 1.7.5.1 (173 operations, 444 schemas). The server goes from 166 to 169 tools (151 regular and 18 gated). With the default toolsets it registers 106 tools, or 120 with `GORELO_ENABLE_DESTRUCTIVE`; with every toolset it registers 151, or 169 with the flag.
+
+An update of an existing install needs `uv sync --frozen`, because the packages change (INSTALL step 9.1). A server that still has the old packages refuses to start: the journal has one line that names the package (`fastmcp 3.4.11 is installed but the gate was checked only against 4.2.x; ...; refusing to start`) and the service exits with status 1, with no `Traceback`, because the versions are checked before anything of the new framework is loaded.
+
+### Added
+
+- Skills. The server serves the skills in its `skills/` folder (`gorelo-writes`, `gorelo-time-entry`, `gorelo-close-out-ticket`, `gorelo-weekly-time-check` and `gorelo-device-health-review`) and the skills in an optional folder of your own, set by `GORELO_SKILLS_DIR` (default `/etc/gorelo-mcp/skills`; an empty value turns the folder off). A skill of your own replaces a shipped skill of the same name as a whole. Each skill folder is checked at start: a bad one (a wrong name, no description, too large, nested too deep, a symbolic link at any depth, a hard link, or a hidden file or folder, that is a name that starts with a dot) is left out with one warning line in the journal and never stops the start; the server only ever serves the top-level skill folders it has checked. The folders are read once, at start, so a change needs a restart. The ready line gains `skills=N` after `toolsets=...`, and `health_check` reports `skills`. A client sees the skills only on revision 2026-07-28; claude.ai can take up to a day to show a new skill and hours to show a change ([docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)).
+- `close_out_ticket` (time toolset, write, not gated) closes out one ticket in one call: it logs the time, adds an optional private note and sets the status, in that order.
+  The note is always Private and emails nobody. When a step fails or is not confirmed, the run stops and nothing is retried or undone; the message says what was done and names the tools for the steps still open (`create_ticket_comment` for the note, `update_ticket` for the status), and says that `close_out_ticket` must not be called again.
+- `list_tickets_without_time` (time toolset, read) lists the tickets closed in a window that have no time entry at all. Any time entry counts as time, even a void one.
+- `client_device_report` (core toolset, read) gives the health of one client's devices in one call: how many there are, by operating system, which are offline, which fail antivirus, firewall, patches or apps, and which rows lack a field. The pending updates of Windows devices are read only when you ask for them (`include_pending_updates`).
+- `get_ticket` takes `include_comments` and `comments_limit`, so a ticket and its latest comments come back in one call.
+
+### Changed
+
+- Fewer stumbles for the model. On read tools an exact rename of a parameter is accepted: a single `x_id` where the tool takes `x_ids`, `comment`, `body_html` or `text` for `body` on `create_ticket_comment`, `items` for `related_items`, `started_from` and `started_to` on `list_time_entries`, and `old_string` and `new_string` for `find` and `replace` in the edits of `update_document`. On write tools a single `x_id` is refused with a plain message, because the list would replace what is stored. An unknown or missing parameter gets a plain message with the nearest name.
+- A time up to 5 minutes ahead of the server clock is taken as now, so a clock that runs a little fast no longer refuses a time entry. `create_ticket` with an `idempotency_key` is the exception: it sends times exactly as given and refuses a future time, with no 5 minute tolerance, so that a repeated call with the same key sends the same bytes. A `create_ticket` that Gorelo did not confirm names the key and the exact values to repeat the call with.
+- `close_out_ticket` always refuses a repeat (the same user and the same start, which it works out from the two time values given), and it refuses, before any write, a note or time comment that Gorelo's web firewall would block and a move back to New.
+- `list_time_entries` takes at most 10 ticket references that are not GUIDs per call (display numbers need one lookup each).
+- Ticket display numbers (`TCK-1234`) are remembered in the process for 24 hours, so a repeated lookup costs no request; a remembered number that Gorelo no longer finds is looked up again.
+- `list_time_entries` takes display numbers in `ticket_ids`.
+- `search_agents` lists a client's devices, or the devices of a name, without a row condition.
+- A failed `update_document` edit says how the stored text differs from the `find` text (the same text after a normalised comparison, or the longest start that does match). Matching itself is unchanged.
+- A time entry whose service line Gorelo refuses now says what to pass.
+- Tool titles that only repeated the tool name are no longer listed, which makes the tool list smaller.
+- Framework. The idle session limit (6 hours) and the request body limit (16 MiB) are now passed to the framework as settings and proven when the server starts; a start that cannot prove them refuses with the usual "refusing to start" line and exit status 1. The framework's Host header guard is switched off on purpose: the server binds to `127.0.0.1` and is reached through a tunnel that carries the public host name, as before. The sign-in metadata advertises the same client authentication methods as before (the framework's new `none` is not advertised), and a registration without the `refresh_token` grant is refused as before. The framework logs a rejected call as `Invalid arguments for tool ...` (it was `Error validating tool ...`). The saved logins are readable by the old and the new version, so a rollback keeps the sessions.
+- A hand-rolled client (for example a `curl` health check) that sends revision 2026-07-28 must send the new request headers and the `_meta` envelope, or the server answers 400. A `curl` to `/mcp` without a token still gets 401. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+- The login gate message names the new package versions: "the gate was checked only against 4.2.x" for `fastmcp` and "2.4.x" for `mcp`.
+- `docs/tool-catalog.md` is regenerated.
+
+### Documentation
+
+- README: "What's new in 2.0.0", the new tool counts, a "Skills" section, and two entries under "Common blockers and what to change" (the update step and skills that do not show yet).
+- `docs/INSTALL.md`, `docs/TROUBLESHOOTING.md`, `docs/OPERATIONS.md`, `docs/OVERVIEW.md` and `docs/GATED-TOOLS.md` describe the new ready line, the skills folders and the framework change.
+
 ## 1.7.5.1 (2026-12-20)
 
 A hotfix for Gorelo's contract `b20ea105cdf6` (first seen 2026-12-18 at 00:23 UTC; Gorelo's release notes of 2026-12-18 call it a

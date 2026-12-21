@@ -11,6 +11,7 @@ import base64
 import collections
 import re
 import runpy
+import sys
 from pathlib import Path
 
 import httpx
@@ -139,7 +140,7 @@ class ReadFake:
         on("/v1/tickets/{ticketId}/approvals/{approvalId}", lambda q: envelope(row(last(q, 5))))
         on("/v1/billing-roles", Items([row(11)]))
         on("/v1/work-types", Items([row(21)]))
-        on("/v1/time-entries", Pages([row(5001)]))
+        on("/v1/time-entries", self.list_time_entries)
         on("/v1/time-entries/{timeEntryId}", lambda q: envelope(row(int(last(q, 3)))))
         on("/v1/contracts", Pages([row(61)]))
         on("/v1/contracts/{contractId}", lambda q: envelope(row(int(last(q, 3)))))
@@ -246,6 +247,15 @@ class ReadFake:
             return paged_envelope([])
         return paged_envelope([row(201), row(202)], next_cursor="c2", total_count=5)  # more pages than this one
 
+    def list_time_entries(self, q):
+        """A time entry read by TicketIds (list_tickets_without_time): only TICKET_COMMENTED has time, as Ticket.Id like the real rows."""
+        if "/v1/time-entries" in self.empty:
+            return paged_envelope([])
+        if "TicketIds" in q.query:
+            asked = q.query["TicketIds"].split(",")
+            return paged_envelope([row(5001, Ticket={"Id": TICKET_COMMENTED, "Number": 3002, "Title": SECRET}) for t in asked if t == TICKET_COMMENTED])
+        return paged_envelope([row(5001)])
+
     def list_tickets(self, q):
         rows = TICKETS
         if "ClientIds" in q.query:
@@ -281,7 +291,7 @@ def outcomes(report) -> dict[str, smoke.Row]:
 
 def test_the_plan_covers_exactly_the_registered_read_tools_once_get_ticket_three_times_and_get_client_twice():
     reads = smoke.read_tools()
-    assert len(reads) == 90 and "export_invoice_pdf" not in reads
+    assert len(reads) == 92 and "export_invoice_pdf" not in reads
     assert {"list_alerts", "get_invoice", "get_custom_asset", "list_deletions", "export_document_pdf"} <= set(reads)
     assert {name for name, toolset in reads.items() if toolset == "documents"} == {
         "list_documents", "get_document", "export_document_pdf", "list_document_versions", "get_document_version",
@@ -292,12 +302,12 @@ def test_the_plan_covers_exactly_the_registered_read_tools_once_get_ticket_three
     assert smoke.plan_problems(smoke.CASES, reads) == ([], [])
     tools = [case.tool for case in smoke.CASES]
     assert {name: count for name, count in collections.Counter(tools).items() if count > 1} == {
-        "get_ticket": 3, "get_client": 2, "list_client_locations": 2,
+        "get_ticket": 4, "get_client": 2, "list_client_locations": 2, "search_agents": 2, "list_time_entries": 2,
     }
     labels = [case.row for case in smoke.CASES]
-    assert len(labels) == len(set(labels)) == 94
+    assert len(labels) == len(set(labels)) == 99
     assert [case.row for case in smoke.CASES if case.tool == "get_ticket"] == [
-        "get_ticket (guid)", "get_ticket (number)", "get_ticket (display number)",
+        "get_ticket (guid)", "get_ticket (number)", "get_ticket (display number)", "get_ticket (comments)",
     ]
     assert [case.row for case in smoke.CASES if case.tool == "get_client"] == ["get_client", "get_client (test client)"]
 
@@ -322,15 +332,18 @@ async def test_a_full_run_calls_every_read_tool_once_sends_only_gets_and_passes(
     fake = ReadFake()
     report = await run(fake)
     assert report.ok, "\n".join(lines)
-    assert len(report.rows) == 94 and all(r.outcome == smoke.OK for r in report.rows), [
+    assert len(report.rows) == 99 and all(r.outcome == smoke.OK for r in report.rows), [
         (r.label, r.outcome, r.note) for r in report.rows if r.outcome != smoke.OK
     ]
     assert {r.method for r in fake.mock.requests} == {"GET"}
-    # 94 calls with HTTP (90 read tools, list_sla_policies among them since 1.6.0 and search_agents since 1.7.0; the priorities and the sources are network reads since 1.5.0, there are no local cases left)
-    # plus the search behind get_ticket by number and by display number
-    assert report.requests == len(fake.mock.requests) == 96 and report.refused == 0
-    assert report.counts() == {smoke.OK: 94, smoke.SCOPE_MISSING: 0, smoke.SKIPPED: 0, smoke.FAILED: 0}
-    assert lines[-1] == "result: PASSED" and "94 checks: 94 ok, 0 scope missing, 0 skipped, 0 FAILED; 96 requests sent" in lines[-2]
+    # 99 cases = 92 read tools + 7 further cases of a tool already in the plan (get_ticket 3 more, get_client, list_client_locations,
+    # search_agents (client only) and list_time_entries (display number) one each); each case is one request, plus:
+    # +2 the searches behind get_ticket by number and by display number, +1 the comments page behind get_ticket (comments),
+    # +1 the time entry batch read behind list_tickets_without_time; the display number in list_time_entries costs no lookup here
+    # (the ticket number cache learned it in the get_ticket display number case). 99 + 2 + 1 + 1 = 103
+    assert report.requests == len(fake.mock.requests) == 103 and report.refused == 0
+    assert report.counts() == {smoke.OK: 99, smoke.SCOPE_MISSING: 0, smoke.SKIPPED: 0, smoke.FAILED: 0}
+    assert lines[-1] == "result: PASSED" and "99 checks: 99 ok, 0 scope missing, 0 skipped, 0 FAILED; 103 requests sent" in lines[-2]
     assert not fake.mock.unmatched
 
 
@@ -346,8 +359,8 @@ async def test_the_rows_are_printed_as_they_complete_and_make_up_the_rendered_ta
     }
     assert by_start["tool"] == 0  # the header is out before the first request
     assert by_start["health_check"] == 1 and by_start["list_clients"] == 2  # each row appears when its call is done
-    assert by_start["list_form_responses"] == 86  # the forms are not the last any more: 6 document requests and 4 structured follow
-    assert by_start["list_document_related_items"] == 92  # the four structured document reads follow it
+    assert by_start["list_form_responses"] == 93  # 86 + the 7 requests of the 2.0.0 cases that run before the forms; the forms are not the last any more: 6 document requests and 4 structured follow
+    assert by_start["list_document_related_items"] == 99  # the four structured document reads follow it
 
 
 async def test_get_ticket_is_called_with_the_guid_the_number_and_the_display_number_of_a_listed_ticket(run):
@@ -529,6 +542,79 @@ async def test_search_agents_is_one_read_of_the_agent_list_that_asks_for_a_faili
     row = outcomes(report)["search_agents"]
     assert row.outcome == smoke.OK and row.note == "count=0 total_count=2 matched=0 scanned=2"  # the fake agents have no SecurityPosture
     assert all(r.method == "GET" for r in fake.mock.requests)
+
+
+async def test_the_2_0_0_cases_ask_for_the_right_requests_and_print_counts_and_flags_only(run, lines):
+    fake = ReadFake()
+    report = await run(fake)
+    assert report.ok, "\n".join(lines)
+    found = outcomes(report)
+    # list_tickets_without_time: the last 7 days ending now (UTC), limit 5, then ONE batch read of the time entries of the two tickets read
+    scan = next(r for r in fake.mock.requests if r.path == "/v1/tickets" and "ClosedSince" in r.query)
+    since = smoke.datetime.fromisoformat(scan.query["ClosedSince"].replace("Z", "+00:00"))
+    before = smoke.datetime.fromisoformat(scan.query["ClosedBefore"].replace("Z", "+00:00"))
+    assert before - since == smoke.timedelta(days=7) and scan.query["PageSize"] == "200"
+    assert scan.query["SortBy"] == "createdOn" and scan.query["SortOrder"] == "asc"  # a stable order for the scan
+    assert smoke.datetime.now(smoke.UTC) - before < smoke.timedelta(minutes=5)
+    batch = next(r for r in fake.mock.requests if r.path == "/v1/time-entries" and r.query.get("PageSize") == "200")
+    assert batch.query["TicketIds"] == f"{TICKET_QUIET},{TICKET_COMMENTED}"
+    assert found["list_tickets_without_time"].note == "count=1; tickets_checked=2 tickets_with_time=1 count=1 truncated=False"
+    # client_device_report: the test client, no pending updates read (no request to a device)
+    agents = [r for r in fake.mock.requests if r.path == "/v1/assets/agents" and r.query.get("ClientIds") == str(TEST_CLIENT_ID)]
+    assert [r.query["PageSize"] for r in agents] == ["200", "200"]  # the report and the client-only search
+    assert not any("patches/available" in r.path for r in fake.mock.requests if r.path.startswith(f"/v1/assets/agents/{uid(31)}"))
+    assert found["client_device_report"].note == "keys=10; devices_total=2 offline=0 healthy_count=0 scan_truncated=False"
+    assert found["search_agents (client only)"].note == "count=2 total_count=2 matched=2 scanned=2"
+    # get_ticket with the comments: Comments and comments_has_more ride along, limit 5, newest first
+    assert found["get_ticket (comments)"].note == "Id matches; 1 comments, comments_has_more=False"
+    comments = next(r for r in fake.mock.requests if r.path.endswith("/comments") and r.query.get("PageSize") == "5")
+    assert comments.query["SortOrder"] == "desc"
+    # list_time_entries with one display number: the number is resolved to the GUID before the read
+    entries = next(r for r in fake.mock.requests if r.path == "/v1/time-entries" and r.query.get("PageSize") == "5")
+    assert entries.query == {"TicketIds": TICKET_COMMENTED, "PageSize": "5"}
+    assert found["list_time_entries (display number)"].note == "count=1 total_count=1"
+    assert SECRET not in "\n".join(lines).replace(f"{SECRET} broke", "")
+
+
+async def test_the_new_cases_that_need_a_ticket_are_skipped_with_the_reason_when_there_is_none(run, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "TICKETS", [])  # the fake's ticket list is empty
+    report = await run(ReadFake())
+    found = outcomes(report)
+    assert found["get_ticket (comments)"].outcome == smoke.SKIPPED
+    assert found["get_ticket (comments)"].note == "needs a ticket: list_tickets returned no rows"
+    assert found["list_time_entries (display number)"].outcome == smoke.SKIPPED
+    assert found["list_time_entries (display number)"].note == "needs a ticket: list_tickets returned no rows"
+    assert found["list_tickets_without_time"].outcome == smoke.OK and found["list_tickets_without_time"].note.startswith("count=0;")
+
+
+@pytest.mark.parametrize(
+    "result, problem",
+    [
+        ({"items": [], "count": 0, "tickets_checked": 1, "tickets_with_time": 2, "truncated": False, "note": "n"}, "do not add up"),
+        ({"items": [], "count": 0, "tickets_checked": 2, "tickets_with_time": 1, "truncated": False, "note": "n"}, "do not add up"),
+        ({"items": [], "count": 0, "tickets_checked": "2", "tickets_with_time": 1, "truncated": False, "note": "n"}, "not a whole number"),
+        ({"items": [], "count": 0, "tickets_checked": 0, "tickets_with_time": 0, "truncated": "no", "note": "n"}, "truncated is not a boolean"),
+        ({"items": [], "count": 0, "tickets_checked": 0, "tickets_with_time": 0, "truncated": False}, "note is missing"),
+        ({"items": [], "count": 0, "tickets_checked": 0, "tickets_with_time": 0, "truncated": False, "note": "  "}, "note is missing"),
+    ],
+)
+def test_the_no_time_note_refuses_numbers_that_do_not_add_up(result, problem):
+    with pytest.raises(ShapeError, match=problem):
+        smoke.no_time_note(result)
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"devices_total": "2", "offline": [], "healthy_count": 0, "scan_truncated": False},
+        {"devices_total": 2, "offline": None, "healthy_count": 0, "scan_truncated": False},
+        {"devices_total": 2, "offline": [], "healthy_count": 0, "scan_truncated": None},
+        {"devices_total": 1, "offline": [], "healthy_count": 2, "scan_truncated": False},
+    ],
+)
+def test_the_device_report_note_refuses_a_wrong_shape(result):
+    with pytest.raises(ShapeError):
+        smoke.device_report_note(result)
 
 
 def test_the_shape_check_returns_the_fields_and_names_the_first_problem():
@@ -804,8 +890,8 @@ async def test_the_requests_are_paced_one_second_apart(run, monkeypatch):
     monkeypatch.setattr(smoke, "Pacer", lambda interval: _env.Pacer(interval, clock=time.clock, sleep=time.sleep))
     assert smoke.PACE_SECONDS == 1.0
     report = await run(ReadFake(), pace=smoke.PACE_SECONDS)
-    assert report.ok and report.requests == 96
-    assert time.sleeps == [1.0] * 95  # one second between two requests, none before the first
+    assert report.ok and report.requests == 103
+    assert time.sleeps == [1.0] * 102  # one second between two requests, none before the first
 
 
 # --------------------------------------------------------------------------
@@ -1267,7 +1353,7 @@ async def test_an_active_test_client_gets_an_ok_row_before_the_cases(run, lines)
     assert report.test_client.outcome == smoke.OK and report.test_client.note == "Active (status 1): the write matrix may start"
     assert lines[1].startswith("tool") and lines[2].startswith("test client status") and lines[3].startswith("health_check")
     assert report.render()[:2] == lines[1:3] and "write matrix: BLOCKED" not in "\n".join(lines)
-    assert len(report.rows) == 94  # the status row is not one of the cases: counts and the summary line keep their shape
+    assert len(report.rows) == 99  # the status row is not one of the cases: counts and the summary line keep their shape
 
 
 # --------------------------------------------------------------------------

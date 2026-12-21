@@ -10,6 +10,7 @@ registry is used for the list of five gated tools and for every real gated tool 
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Annotated
 
 import pytest
@@ -26,6 +27,8 @@ from version import VERSION
 pytestmark = pytest.mark.anyio
 
 EM_DASH, EN_DASH = chr(0x2014), chr(0x2013)
+# The skills that ship with the code, counted from the folders like tests/test_skills_serving.py does.
+PUBLIC_SKILL_COUNT = len([p for p in (Path(__file__).resolve().parent.parent / "skills").iterdir() if p.is_dir() and not p.name.startswith(".")])
 
 # The five gated tools that the tests below switch on; the other gated tools stay off.
 FIVE_GATED = (
@@ -279,7 +282,8 @@ async def test_a_list_the_registry_cannot_honor_stops_the_build_before_any_serve
     assert mock_gorelo.requests == []
 
 
-def test_the_ready_line_keeps_its_shape_with_a_list_and_counts_what_is_registered(make_settings, spec_index, mock_gorelo, caplog):
+def test_the_ready_line_keeps_its_shape_with_a_list_and_counts_what_is_registered(make_settings, spec_index, mock_gorelo, caplog, monkeypatch):
+    monkeypatch.setenv("GORELO_SKILLS_DIR", "")  # no operator skills folder: the count below is the public skills only, whatever the host has
     caplog.set_level(logging.INFO, logger="gorelo-mcp")
     build_server(
         settings_for(make_settings, toolsets={"core", "tickets", "time", "uptime"}, names={"delete_time"}),
@@ -287,7 +291,7 @@ def test_the_ready_line_keeps_its_shape_with_a_list_and_counts_what_is_registere
     )
     lines = [r.getMessage() for r in caplog.records if r.name == "gorelo-mcp"]
     # the gated tools are logged by main.py ("gorelo-mcp gated tools: ..."); the build adds no second line
-    assert lines == [f"gorelo-mcp ready: version={VERSION} toolsets=core,tickets,time,uptime destructive=True tools=4"]
+    assert lines == [f"gorelo-mcp ready: version={VERSION} toolsets=core,tickets,time,uptime skills={PUBLIC_SKILL_COUNT} destructive=True tools=4"]
 
 
 def test_the_server_instructions_do_not_depend_on_which_gated_tools_are_registered(make_settings, spec_index, mock_gorelo):
