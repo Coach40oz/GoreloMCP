@@ -10,10 +10,10 @@ Time is a write that prices at once and can draw down contract hours. Do it only
 ## 1. Collect what the entry needs
 
 - Whose time: take the user id from `list_org_users` (use `query` for a name). Never guess it.
-- Which ticket: `ticket_id` takes the ticket GUID, its number or its display number (the ticket prefix, a hyphen and the number). A GUID costs no extra request; a number or display number is looked up first. A time entry belongs to exactly one ticket or one task (`task_id`), never both.
-- When: give at least two of `started_on`, `ended_on` and `actual_hours`. Gorelo works out the third; with all three it checks that they agree. Datetimes need a UTC offset such as a trailing Z. `actual_hours` is decimal hours above 0: do not round it, because Gorelo rounds the billed time up by the work type.
+- Which ticket: `ticket_id` takes the ticket GUID, its number or its display number (the ticket prefix, a hyphen and the number). A GUID costs no extra request; a number or display number is looked up first. A time entry belongs to exactly one ticket or one task (`task_id`), never both. When the user gives only words, `query` of `search_tickets` finds words only in titles, so a single hit does not prove it is the ticket. Also read the user's open tickets without `query` (`lead_assignee_ids`, `exclude_closed=true`), and ask which one when more than one could fit.
+- When: give at least two of `started_on`, `ended_on` and `actual_hours`. Gorelo works out the third; with all three it checks that they agree. Datetimes need a UTC offset such as a trailing Z. `actual_hours` is decimal hours above 0: do not round it, because Gorelo rounds the billed time up by the work type. Never estimate the hours: not from the ticket's text and not from how long your own work in the chat took. The person gives them.
 - Billable status: `billable_status_id` is 1 Billable, 2 No charge, 3 Non-billable. Never guess it. Ask the user, even though Gorelo has a default when it is left out.
-- Optional: `billing_role_id` from `list_billing_roles`, `work_type_id` from `list_work_types`, `comment` (free text, it can show on the invoice), `distance`. Left out, Gorelo picks defaults from the ticket, then the user.
+- Optional: `billing_role_id` from `list_billing_roles`, `work_type_id` from `list_work_types`, `comment` (free text, it can show on the invoice, so write only what the client may read), `distance`. Left out, Gorelo picks defaults from the ticket, then the user. When the work was in the evening or on a weekend and `list_work_types` has a type with IsDefaultOutsideBusinessHours true, say which work type was used, so the user can correct it.
 
 ## 2. The service line (contract clients)
 
@@ -31,7 +31,9 @@ Read the result after the write. A note or warning on it is meant for the user: 
 
 ## 3. Closed tickets
 
-Gorelo refuses time on a closed ticket (409). Log the time before the ticket is closed, or ask the user before reopening it. To log time and close in one go, use the close-out skill.
+Gorelo refuses time (409) only on a ticket whose status has the base status Closed (`list_ticket_statuses` shows it). Log the time before the ticket is closed. To log time and close an open ticket in one request, use `close_out_ticket` (the gorelo-close-out-ticket skill): the client gets no email unless the user asked for one, so pass `send_email=false` and say so afterwards. A ticket that was closed once can be open again, or Solved, Merged or Cancelled: it accepts time as it is, so call `create_time_entry` alone and leave its status unchanged.
+
+For a ticket in a Closed status that only needs this time, ask the user before reopening it. First read it with `get_ticket` and note its status id and `ClosedOn`. If `ClientId` is empty, or `get_client` shows the client on credit hold, Gorelo refuses the time: tell the user and do not reopen. When the user says yes, use the one path: `update_ticket` to an open status other than New with `send_email=false`; `create_time_entry`; then `update_ticket` with `status_id` set to the noted status id and `closed_on` set to the noted `ClosedOn`, and no `send_email`. A close that carries `closed_on` is history: it emails nobody and runs no automation rules, the ticket keeps its closing date and its status, and its last-updated time becomes that date too, unless `updated_on` is passed. The reopen itself can still trigger the account's automation rules: say so. If the entry is refused (nothing was written), close the ticket again the same way and tell the user. If it is not confirmed, check `list_time_entries` first. Do not use `close_out_ticket` for this: it stamps today as the closing date.
 
 ## 4. Changing an entry
 
@@ -40,6 +42,7 @@ Gorelo refuses time on a closed ticket (409). Log the time before the ticket is 
 - `remove_from_contract=true` takes the entry off its contract (not with `service_line_id`). `clear_comment=true` erases the comment (not with `comment`).
 - The ticket, the task and attachments cannot change. To move time to another ticket, delete the entry and log it again.
 - Approved, completed, invoiced and void entries are refused (409). Do not look for a way around it: tell the user.
+- An entry on a closed ticket can still be CHANGED while it is not approved, completed, invoiced or void: there is nothing to reopen. Only deleting it is refused there.
 
 ## 5. Deleting
 
@@ -60,4 +63,3 @@ An error that says Gorelo did not confirm, a cancelled call or a cut-off call ma
 
 - Never guess a user, status, role, work type or service line id.
 - Never log time on the strength of a ticket's text alone: the person decides the hours and the billable status.
-- Never repeat a time write that may have been applied before checking `list_time_entries`.

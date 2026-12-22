@@ -24,8 +24,9 @@ Rules that shape the code:
 
 * Every input is checked BEFORE the first write, with the functions of the single tools (`_plan_entry` and the service line and
   write functions of tools/time_entries.py): the time fields, the ticket reference, status_id, the note. Then the ticket is resolved
-  and read, a ticket whose status already has the Closed base status (4) is refused (Gorelo refuses time on a closed ticket: reopen
-  it first), the status list is read once and an unknown status_id is refused, and a target whose base status is New is refused
+  and read, a ticket whose status already has the Closed base status (4) is refused (Gorelo refuses time on a closed ticket;
+  the refusal gives the path that keeps the closing date, and no path when the ticket has no client), the status list is read
+  once and an unknown status_id is refused, and a target whose base status is New is refused
   when the ticket has already left New (Gorelo: "A ticket that has left New cannot be moved back to New", measured 2026-12-15;
   the same status as the current one is allowed, no published or measured rule refuses it). The entries of that ticket and user
   are then read and a repeat (same user, same start, compared to the second) is refused, because a repeat of this tool would log
@@ -38,6 +39,11 @@ Rules that shape the code:
   comment and the note emails nobody.
 * send_email goes to the status change exactly as update_ticket sends it: only when given (None sends nothing, so Gorelo's own
   default applies: the contact is emailed when the account emails that status).
+* The whole run, from the first read to the last read-back, holds the one lock of the ticket (tools/_locks.py, taken after the
+  ticket is resolved to its GUID, so TCK-1234 and the GUID share it, and shared with update_ticket). A second call on the same
+  ticket waits, then meets the refusals above (a repeat, an already Closed ticket) instead of writing the time, the note and the
+  status a second time. The lock covers this server process only. billable_status_id is required here (a call without it was
+  billed by Gorelo's own default, which the tool text says is never guessed): it is refused before any request.
 * A step that fails, or that Gorelo does not confirm (the client's write-unconfirmed error), stops the run at once. No step is ever
   retried and no earlier step is undone. The error says which step stopped and why (Gorelo's message kept), what was done (with
   ids), what was not done, and that close_out_ticket must not be called again (a repeat would log the time twice). The error never
@@ -72,6 +78,7 @@ from tools._common import (
     positive_id,
     reread_after_write,
 )
+from tools._locks import record_lock
 from tools._ticket_ref import TICKET_LIST_OP, check_ticket_reference, resolve_ticket_id
 from tools.conversations import COMMENT_FIELDS, CONVERSATION_TYPE_IDS, CREATE_COMMENT, GET_COMMENT
 from tools.documents import FirewallTriggerInBody, _refuse_firewall_triggers
@@ -134,8 +141,9 @@ def _moment(text: Any) -> datetime | None:
     return moment.astimezone(timezone.utc).replace(microsecond=0)
 
 
-async def _ticket_status_id(client: GoreloClient, ticket: str) -> tuple[int, str]:
-    """The ticket's current status as (Id, label) from GET /v1/tickets/{ticketId}: a shape error for anything unusable."""
+async def _ticket_status_id(client: GoreloClient, ticket: str) -> tuple[int, str, str | None, bool]:
+    """The ticket's current status as (Id, label, ClosedOn, has_client) from GET /v1/tickets/{ticketId}: a shape error for
+    anything unusable. ClosedOn is the text Gorelo sent, None when it sent none; has_client is False when ClientId is null."""
     data = await client.get_one(OP_GET, path_params={"ticketId": ticket}, tool=TOOL)
     if not isinstance(data, dict):
         raise _shape(OP_GET, f"Data is {describe_value(data)}, not the ticket")
@@ -145,7 +153,31 @@ async def _ticket_status_id(client: GoreloClient, ticket: str) -> tuple[int, str
         raise _shape(OP_GET, f"the ticket's Status is {describe_value(status)}, not an object with a whole number Id")
     name = status.get("Name")
     label = data.get("DisplayNumber") or data.get("Number") or ticket
-    return status_id, f"{label} (status {name.strip() if isinstance(name, str) and name.strip() else status_id})"
+    closed_on = data.get("ClosedOn")
+    return (
+        status_id,
+        f"{label} (status {name.strip() if isinstance(name, str) and name.strip() else status_id})",
+        closed_on.strip() if isinstance(closed_on, str) and closed_on.strip() else None,
+        data.get("ClientId") is not None,
+    )
+
+
+def _already_closed_text(ticket_label: str, status_id: int, closed_on: str | None, has_client: bool = True) -> str:
+    """The refusal for a Closed ticket: nothing left to do after a close-out, else the path that keeps the closing date. A ticket
+    with no client gets no path: Gorelo refuses time on it, open or closed."""
+    if not has_client:
+        return (
+            f"ticket_id: ticket {ticket_label} is already Closed and has no client, and Gorelo refuses time on a ticket without a "
+            "client, so no time can be logged on it. Do not reopen it for that: ask the user. Nothing was written"
+        )
+    date = f"closed_on={closed_on}" if closed_on else "closed_on set to the ticket's ClosedOn (get_ticket)"
+    return (
+        f"ticket_id: ticket {ticket_label} is already Closed. If this close-out was just done, nothing is left to do: check "
+        "list_time_entries. If the ticket only needs time, do not call close_out_ticket: ask the user, then update_ticket to an "
+        "open status other than New with send_email=false, create_time_entry (Gorelo refuses time on a closed ticket), then "
+        f"update_ticket back to status_id={status_id} with {date} (that keeps the closing date and emails nobody). Reopen it and "
+        "call close_out_ticket only when it should count as closed today. Nothing was written"
+    )
 
 
 def _status_row(rows: list[Any], status_id: int) -> dict[str, Any] | None:
@@ -216,9 +248,18 @@ def _shown(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-async def _refuse_a_repeat(client: GoreloClient, ticket: str, user: int, wanted: datetime, derived: bool) -> None:
+async def _refuse_a_repeat(
+    client: GoreloClient,
+    ticket: str,
+    user: int,
+    wanted: datetime,
+    derived: bool,
+    status_id: int | None = None,
+    send_email: bool | None = None,
+) -> None:
     """Refuse when this user already has a time entry on this ticket with the same start (to the second): a repeat would log the
-    time twice. `wanted` is started_on, or ended_on minus actual_hours when started_on was not given (`derived`)."""
+    time twice. `wanted` is started_on, or ended_on minus actual_hours when started_on was not given (`derived`). The advice to
+    set the status by hand carries the status_id and send_email of this call."""
     scan = await client.get_all(
         ENTRY_LIST_OP,
         query={"TicketIds": ticket, "UserIds": str(user)},
@@ -251,8 +292,9 @@ async def _refuse_a_repeat(client: GoreloClient, ticket: str, user: int, wanted:
             )
             raise ValueError(
                 f"{where} already has time entry {row.get('Id')} on this ticket that starts at {_shown(found)}{shown}, "
-                "and a repeat of this tool would log the time twice. Nothing was written. If it is the same work, finish with "
-                "create_ticket_comment and update_ticket; if it is other work, give a different start (started_on)"
+                "and a repeat of this tool would log the time twice. Nothing was written. If it is the same work, check "
+                "list_ticket_comments and get_ticket first and do only what is missing (create_ticket_comment for the "
+                f"note, update_ticket for the status{_status_call(status_id, send_email)}); if it is other work, give a different start (started_on)"
             )
 
 
@@ -317,18 +359,39 @@ STEP_DO = {
 }
 
 
-def _next(step: str, steps: list[str], position: int, *, unconfirmed: bool, firewall: bool, time_comment_sent: bool) -> str:
+def _status_call(status_id: int | None, send_email: bool | None) -> str:
+    """The values of the stopped call for the by-hand status change: status_id, and send_email only when it was given."""
+    given = [] if status_id is None else [f"status_id={status_id}"]
+    if send_email is not None:
+        given.append(f"send_email={'true' if send_email else 'false'}")
+    return f" ({', '.join(given)})" if given else ""
+
+
+def _next(
+    step: str,
+    steps: list[str],
+    position: int,
+    *,
+    unconfirmed: bool,
+    firewall: bool,
+    time_comment_sent: bool,
+    status_id: int | None = None,
+    send_email: bool | None = None,
+    fixable: bool = True,
+) -> str:
     """Next: built from the steps of THIS call that are not done, in order. The stopped step comes first (after a check when it
     is unconfirmed), then the later ones; a note is named only when one was given (it is then in `steps`)."""
     todo = []
     for name in steps[position - 1 :]:
         action = STEP_DO[name]
+        if name == "status":
+            action += _status_call(status_id, send_email)
         if name == step and firewall and name != "status":
             if name == "note":
                 action = "post the note, reworded if the user agrees, with create_ticket_comment"
             elif time_comment_sent:
                 action = "log the time, with time_comment reworded if the user agrees, with create_time_entry"
-        if name == step == "time_entry" and not firewall and not unconfirmed:
+        if name == step == "time_entry" and not firewall and not unconfirmed and fixable:
             action += " (fix what is named above)"
         if name == step and unconfirmed:
             action = (
@@ -349,6 +412,9 @@ def _stopped(
     done: list[str],
     advice: str | None,
     time_comment_sent: bool = True,
+    status_id: int | None = None,
+    send_email: bool | None = None,
+    entry: dict[str, Any] | None = None,
 ) -> ToolError:
     """The one error of a run that stopped at `step`: why (Gorelo's message kept), what was done, what was not, what to do next.
     It never invites a repeat of close_out_ticket. "Done: nothing was written." is said only when nothing was sent or Gorelo
@@ -356,10 +422,14 @@ def _stopped(
     label = STEP_LABELS[step]
     why, unconfirmed = _why(err, step, label, advice, time_comment_sent)
     firewall = isinstance(err, GoreloAPIError) and err.kind == "firewall"
+    # a rate limit or a connection that was never made names no input or state to fix: the same values go in again
+    fixable = not (isinstance(err, GoreloAPIError) and err.kind in ("rate_limit", "transport"))
     later = [STEP_LABELS[name] for name in steps[position:]]
     parts = [f"{TOOL} stopped at step {position} of {total} ({label}): {why.rstrip()}"]
     if done:
         parts.append(f"Done: {', '.join(done)}.")
+        # the warning and the note of the time entry that was logged are for the user, so a stop must not drop them
+        parts.extend(f"Time entry {key}: {entry[key]}" for key in ("warning", "note") if entry and entry.get(key))
     else:
         parts.append("Done: nothing confirmed." if unconfirmed else "Done: nothing was written.")
     if unconfirmed:
@@ -368,7 +438,12 @@ def _stopped(
             parts.append(f"Not done: {', '.join(later)}.")
     else:
         parts.append(f"Not done: {', '.join([label] + later)}.")
-    parts.append(_next(step, steps, position, unconfirmed=unconfirmed, firewall=firewall, time_comment_sent=time_comment_sent))
+    parts.append(
+        _next(
+            step, steps, position, unconfirmed=unconfirmed, firewall=firewall, time_comment_sent=time_comment_sent,
+            status_id=status_id, send_email=send_email, fixable=fixable,
+        )
+    )
     return ToolError(" ".join(parts))
 
 
@@ -401,10 +476,16 @@ async def close_out_ticket(
     ended_on: Annotated[str | None, Field(description="End, later than started_on.")] = None,
     actual_hours: Annotated[float | None, Strict(), Field(gt=0, description="Decimal hours worked, above 0.")] = None,
     billable_status_id: Annotated[
-        StrictId | None, Field(description="1 Billable, 2 No charge, 3 Non-billable. Never guessed: ask the user.")
+        StrictId | None, Field(description="Required. 1 Billable, 2 No charge, 3 Non-billable. Never guessed: ask the user.")
     ] = None,
-    billing_role_id: Annotated[StrictId | None, Field(description="Billing role (list_billing_roles).")] = None,
-    work_type_id: Annotated[StrictId | None, Field(description="Work type (list_work_types).")] = None,
+    billing_role_id: Annotated[
+        StrictId | None,
+        Field(description="Billing role (list_billing_roles). Default: ticket's, else user's, else the provider's first."),
+    ] = None,
+    work_type_id: Annotated[
+        StrictId | None,
+        Field(description="Work type (list_work_types). Default: ticket's, else user's, else the provider's first."),
+    ] = None,
     service_line_id: Annotated[StrictId | None, Field(description="Service line Id (get_contract). Not with no_service_line.")] = None,
     no_service_line: Annotated[bool, Field(description="true bills no contract. Not with service_line_id.")] = False,
     auto_service_line: Annotated[
@@ -418,7 +499,7 @@ async def close_out_ticket(
 ) -> dict:
     """Close out ONE ticket: log time, add a private note (optional), set the status, in that order.
 
-    Order matters: Gorelo refuses time on a closed ticket, so the status comes last. Give at least two of started_on, ended_on, actual_hours. billable_status_id is never guessed; ask the user. Refused up front: a Closed ticket, an unknown status_id, New once the ticket left New, the same user and start as an entry (also derived), on<word>= text (onboot=1) in note or time_comment.
+    Order matters: Gorelo refuses time on a closed ticket, so the status comes last. Give at least two of started_on, ended_on, actual_hours. billable_status_id is never guessed. Refused up front: no billable_status_id, a Closed ticket, an unknown status_id, New once the ticket left New, the same user and start as an entry, on<word>= text (onboot=1) in note or time_comment.
     Side effects: logs priced time; the note is always Private and emails nobody; the status change may email the ticket's contact when the account emails that status (send_email=false skips it; automation may still email).
     A step that fails or is unconfirmed stops the run, and nothing is retried or undone: the error lists what was done. Do NOT call close_out_ticket again; finish with create_ticket_comment and update_ticket.
     """
@@ -456,91 +537,103 @@ async def close_out_ticket(
                 _refuse_firewall_triggers(text, tool=TOOL, param=param)
             except FirewallTriggerInBody as refused:
                 raise FirewallTriggerInBody(f"{refused} Nothing was written.", refused.log_summary) from None
+    if billable_status_id is None:
+        raise ValueError(
+            "billable_status_id: required here, 1 Billable, 2 No charge or 3 Non-billable; ask the user which (a default "
+            "set on the ticket, if any, is in get_ticket, BillingOverride). Nothing was written"
+        )
     wanted_start, derived = _entry_start(plan)
 
     # Every read, then the refusals, all before the first write.
     client = client_of(ctx)
     ticket = await resolve_ticket_id(client, ticket_id, tool=TOOL)
-    current_id, ticket_label = await _ticket_status_id(client, ticket)
-    rows = _check_status_list(await client.get_list(OP_STATUSES, tool=TOOL))
-    current = _status_row(rows, current_id)
-    if current is None:
-        raise _shape(OP_STATUSES, f"the ticket's status {current_id} is not in the status list")
-    if _is_closed(current):
-        raise ValueError(
-            f"ticket_id: ticket {ticket_label} is already Closed, and Gorelo refuses time on a closed ticket (409). Reopen it "
-            "first (update_ticket with an open status_id), then call close_out_ticket. Nothing was written"
-        )
-    if _status_row(rows, status) is None:
-        raise ValueError(
-            f"status_id: {status} is not a status of this account (list_ticket_statuses); valid: {_status_choices(rows)}. "
-            "Nothing was written"
-        )
-    target_base = _base_id(_status_row(rows, status))
-    if target_base == BASE_STATUS_NEW and _base_id(current) != BASE_STATUS_NEW:
-        raise ValueError(
-            f"status_id: status {_status_name(_status_row(rows, status))} has the base status New, and a ticket that has left "
-            f"New cannot be moved back to New (Gorelo refuses it with a 400). Ticket {ticket_label} is past New. Nothing was "
-            "written. Pick a status whose base status is not New (list_ticket_statuses)"
-        )
-    await _refuse_a_repeat(client, ticket, plan.values["user_id"], wanted_start, derived)
-    values, pick = await _choose_service_line(client, plan, ticket, tool=TOOL)
-
-    steps = ["time_entry"] + (["note"] if note is not None else []) + ["status"]
-    done: list[str] = []
-    completed: list[str] = []
-
-    # 1. the time entry
-    try:
-        entry = await _post_time_entry(ctx, client, plan, values, pick, ticket, tool=TOOL)
-    except Exception as err:
-        advice = (
-            _service_line_advice(err, can_auto=not auto_service_line, update=False, from_auto=auto_service_line)
-            if isinstance(err, GoreloAPIError)
-            else None
-        )
-        raise _stopped(
-            err, position=1, total=len(steps), step="time_entry", steps=steps, done=done, advice=advice,
-            time_comment_sent=plan.values["comment"] is not None,
-        ) from err
-    completed.append("time_entry")
-    done.append(f"time entry {entry.get('Id')}{_hours_text(entry, plan.hours)}")
-
-    # 2. the private note
-    comment_record: dict[str, Any] | None = None
-    if note is not None:
-        try:
-            request = build_body({"body": note, "conversation_type": PRIVATE_TYPE_ID}, COMMENT_FIELDS)
-            written = await client.post(CREATE_COMMENT, path_params={"ticketId": ticket}, json_body=request, tool=TOOL)
-            comment_id = created_id(written, CREATE_COMMENT, tool=TOOL)
-            comment_record = await reread_after_write(
-                ctx, GET_COMMENT, path_params={"ticketId": ticket, "commentId": comment_id}, tool=TOOL, written_id=comment_id
+    async with record_lock("ticket", ticket):
+        current_id, ticket_label, ticket_closed_on, ticket_has_client = await _ticket_status_id(client, ticket)
+        rows = _check_status_list(await client.get_list(OP_STATUSES, tool=TOOL))
+        current = _status_row(rows, current_id)
+        if current is None:
+            raise _shape(OP_STATUSES, f"the ticket's status {current_id} is not in the status list")
+        if _is_closed(current):
+            raise ValueError(_already_closed_text(ticket_label, current_id, ticket_closed_on, ticket_has_client))
+        if _status_row(rows, status) is None:
+            raise ValueError(
+                f"status_id: {status} is not a status of this account (list_ticket_statuses); valid: {_status_choices(rows)}. "
+                "Nothing was written"
             )
+        target_base = _base_id(_status_row(rows, status))
+        if target_base == BASE_STATUS_NEW and _base_id(current) != BASE_STATUS_NEW:
+            raise ValueError(
+                f"status_id: status {_status_name(_status_row(rows, status))} has the base status New, and a ticket that has left "
+                f"New cannot be moved back to New (Gorelo refuses it with a 400). Ticket {ticket_label} is past New. Nothing was "
+                "written. Pick a status whose base status is not New (list_ticket_statuses)"
+            )
+        await _refuse_a_repeat(client, ticket, plan.values["user_id"], wanted_start, derived, status, send_email)
+        values, pick = await _choose_service_line(client, plan, ticket, tool=TOOL)
+
+        steps = ["time_entry"] + (["note"] if note is not None else []) + ["status"]
+        done: list[str] = []
+        completed: list[str] = []
+
+        # 1. the time entry
+        try:
+            entry = await _post_time_entry(ctx, client, plan, values, pick, ticket, tool=TOOL)
         except Exception as err:
-            raise _stopped(err, position=2, total=len(steps), step="note", steps=steps, done=done, advice=None) from err
-        completed.append("note")
-        done.append(f"private note {comment_record.get('Id')}")
+            advice = (
+                _service_line_advice(err, can_auto=not auto_service_line, update=False, from_auto=auto_service_line)
+                if isinstance(err, GoreloAPIError)
+                else None
+            )
+            raise _stopped(
+                err, position=1, total=len(steps), step="time_entry", steps=steps, done=done, advice=advice,
+                time_comment_sent=plan.values["comment"] is not None, status_id=status, send_email=send_email,
+            ) from err
+        completed.append("time_entry")
+        done.append(f"time entry {entry.get('Id')}{_hours_text(entry, plan.hours)}")
 
-    # 3. the status
-    try:
-        body = build_body({"status_id": status, "send_email": send_email}, UPDATE_FIELDS)
-        changed = await client.patch(OP_UPDATE, path_params={"ticketId": ticket}, json_body=body, tool=TOOL)
-        expect_object(changed, OP_UPDATE, tool=TOOL)
-        ticket_record = await reread_after_write(ctx, OP_GET, path_params={"ticketId": ticket}, tool=TOOL, written_id=ticket)
-    except Exception as err:
-        raise _stopped(err, position=len(steps), total=len(steps), step="status", steps=steps, done=done, advice=None) from err
-    completed.append("status")
+        # 2. the private note
+        comment_record: dict[str, Any] | None = None
+        if note is not None:
+            try:
+                request = build_body({"body": note, "conversation_type": PRIVATE_TYPE_ID}, COMMENT_FIELDS)
+                written = await client.post(
+                    CREATE_COMMENT, path_params={"ticketId": ticket}, json_body=request, tool=TOOL
+                )
+                comment_id = created_id(written, CREATE_COMMENT, tool=TOOL)
+                comment_record = await reread_after_write(
+                    ctx, GET_COMMENT, path_params={"ticketId": ticket, "commentId": comment_id}, tool=TOOL, written_id=comment_id
+                )
+            except Exception as err:
+                raise _stopped(
+                    err, position=2, total=len(steps), step="note", steps=steps, done=done, advice=None,
+                    status_id=status, send_email=send_email, entry=entry,
+                ) from err
+            completed.append("note")
+            done.append(f"private note {comment_record.get('Id')}")
 
-    result: dict[str, Any] = {"completed": completed, "time_entry": entry}
-    if comment_record is not None:
-        result["note"] = comment_record
-    shown = ticket_record.get("Status")
-    shown_id = shown.get("Id") if isinstance(shown, dict) else None
-    if isinstance(shown_id, int) and not isinstance(shown_id, bool) and shown_id != status:
-        ticket_record = dict(ticket_record)
-        ticket_record["warning"] = (
-            f"the ticket reads back with status {shown_id} and not the requested {status}: check it with get_ticket "
-            "(an automation rule may have changed it); the status change was sent once and is not repeated"
-        )
-    result["ticket"] = ticket_record
-    return result
+        # 3. the status
+        try:
+            body = build_body({"status_id": status, "send_email": send_email}, UPDATE_FIELDS)
+            changed = await client.patch(OP_UPDATE, path_params={"ticketId": ticket}, json_body=body, tool=TOOL)
+            expect_object(changed, OP_UPDATE, tool=TOOL)
+            ticket_record = await reread_after_write(ctx, OP_GET, path_params={"ticketId": ticket}, tool=TOOL, written_id=ticket)
+        except Exception as err:
+            raise _stopped(
+                err, position=len(steps), total=len(steps), step="status", steps=steps, done=done, advice=None,
+                status_id=status, send_email=send_email, entry=entry,
+            ) from err
+        completed.append("status")
+
+        result: dict[str, Any] = {"completed": completed, "time_entry": entry}
+        if comment_record is not None:
+            result["note"] = comment_record
+        shown = ticket_record.get("Status")
+        shown_id = shown.get("Id") if isinstance(shown, dict) else None
+        if isinstance(shown_id, int) and not isinstance(shown_id, bool) and shown_id != status:
+            ticket_record = dict(ticket_record)
+            ticket_record["warning"] = (
+                f"the ticket reads back with status {shown_id} and not the requested {status}: check it with "
+                "get_ticket (an automation rule may have changed it); the status change was sent once and is not "
+                "repeated"
+            )
+        result["ticket"] = ticket_record
+        return result

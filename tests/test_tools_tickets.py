@@ -65,6 +65,11 @@ TAGS_PATH = "/v1/tickets/tags"
 T1, T2, T3 = uid(1), uid(2), uid(3)
 OPEN_STATUS_IDS = [1, 2, 3, 6, 7301]  # the ids of STATUSES whose BaseStatus is not 4 (Closed), in the order Gorelo lists them
 OPEN_STATUS_CSV = "1,2,3,6,7301"
+# the note when the ClosedOn check dropped 2 of the 5 rows of mixed_rows()
+DROPPED_NOTE_2 = (
+    "exclude_closed left out 2 of the tickets read because they have a ClosedOn time; a ticket that was closed and "
+    "reopened keeps that time, so repeat without exclude_closed if one is missing"
+)
 
 # What the shared positive_id / positive_ids / guid / guids helpers say (tools/_common.py).
 NOT_POSITIVE = "expected a positive whole number such as 123, got zero or a negative number"
@@ -416,7 +421,7 @@ def test_the_docstrings_carry_what_the_documentation_requires():
     ):
         assert fragment in doc["list_tickets"], fragment
     for fragment in (
-        "awaiting_client, unassigned_only, unread_only and the ClosedOn check of exclude_closed run on the rows read",
+        "awaiting_client, unassigned_only and unread_only run on the rows read",
         "complete_scan",
         "truncated",
         "total_count",
@@ -432,9 +437,10 @@ def test_the_docstrings_carry_what_the_documentation_requires():
         "stopped_early",
         "The scan stops once it holds limit + 1 matches: stopped_early is true and matched is a minimum",
         "total_count is Gorelo's count for the server-side filters",
-        # what exclude_closed really does: without a status it asks only for non-Closed statuses; with one only ClosedOn applies
-        "exclude_closed without status asks only for non-Closed statuses; with status it drops only tickets with a ClosedOn time",
-        "so a Closed status can still be listed",
+        # what exclude_closed really does: it leaves out Closed statuses by status, so a reopened ticket stays; only a status id
+        # or a Closed status falls back to the ClosedOn check
+        "exclude_closed leaves out Closed statuses (a reopened ticket stays)",
+        "with a status id or a Closed status it drops tickets with a ClosedOn time instead",
     ):
         assert fragment in doc["search_tickets"], fragment
     assert "exclude_closed" not in doc["list_tickets"]
@@ -600,9 +606,10 @@ async def test_the_parameter_descriptions_carry_the_warnings_and_the_scales(serv
     assert "Not also a watcher: " + conflict in describe["update_ticket"]["assisting_assignee_ids"]
     assert "Not also lead or assisting: " + conflict in describe["update_ticket"]["watcher_ids"]
     exclude_closed_text = describe["search_tickets"]["exclude_closed"]
-    assert "with no status, ask only for non-Closed statuses" in exclude_closed_text
-    assert "with a status, that is the only check" in exclude_closed_text and len(exclude_closed_text) <= 220
-    assert "drop tickets in a Closed status" not in exclude_closed_text  # that is not what happens when a status is given
+    assert exclude_closed_text.startswith("True: leave out Closed tickets, by status; a reopened ticket is kept.")
+    assert "With a status id or a Closed status it drops tickets with a ClosedOn time instead" in exclude_closed_text
+    assert len(exclude_closed_text) <= 220
+    assert "always drop" not in exclude_closed_text  # a reopened ticket keeps its ClosedOn and is no longer dropped by it
     assert describe["update_ticket"]["ticket_id"] == describe["get_ticket"]["ticket_id"] == "Ticket GUID, display number (TCK-1234) or number (1234)"
     assert "needs created_on and a closed status_id" in describe["create_ticket"]["closed_on"]
     assert "needs a closed status" in describe["update_ticket"]["closed_on"]
@@ -1419,12 +1426,14 @@ SEARCH_VALIDATION = [
     ),
     pytest.param(
         {"exclude_closed": True, "closed_since": "2026-10-01T00:00:00Z"},
-        "exclude_closed: cannot be combined with closed_since or closed_before",
+        "exclude_closed: cannot be combined with closed_since or closed_before (they keep only tickets with a ClosedOn "
+        "time, exclude_closed is for open tickets); use one of them",
         id="exclude-closed-with-closed-since",
     ),
     pytest.param(
         {"exclude_closed": True, "closed_before": "2026-10-01T00:00:00Z"},
-        "exclude_closed: cannot be combined with closed_since or closed_before",
+        "exclude_closed: cannot be combined with closed_since or closed_before (they keep only tickets with a ClosedOn "
+        "time, exclude_closed is for open tickets); use one of them",
         id="exclude-closed-with-closed-before",
     ),
 ]
@@ -1459,8 +1468,9 @@ def mixed_rows():
         pytest.param({"awaiting_client": True}, [2, 3, 5], id="awaiting-true"),
         pytest.param({"awaiting_client": False}, [1, 4], id="awaiting-false"),
         pytest.param({"unread_only": True}, [1, 4, 5], id="unread"),
-        pytest.param({"exclude_closed": True}, [1, 2, 5], id="open-only"),
-        pytest.param({"unassigned_only": True, "awaiting_client": True, "exclude_closed": True}, [5], id="three-combined"),
+        # the search is narrowed to the non-Closed statuses, so a ticket with a ClosedOn time is a reopened one and stays
+        pytest.param({"exclude_closed": True}, [1, 2, 3, 4, 5], id="open-only"),
+        pytest.param({"unassigned_only": True, "awaiting_client": True, "exclude_closed": True}, [3, 5], id="three-combined"),
         pytest.param({"unread_only": True, "exclude_closed": True, "unassigned_only": True}, [1, 5], id="unread-open-unassigned"),
         pytest.param({"unread_only": True, "awaiting_client": False}, [1, 4], id="unread-not-waiting"),
         pytest.param({"unassigned_only": False, "unread_only": False, "exclude_closed": False}, [1, 2, 3, 4, 5], id="all-false-is-no-filter"),
@@ -1652,6 +1662,15 @@ async def test_search_tickets_returns_gorelo_records_unchanged(server, mock_gore
     assert (await call_tool(server, "search_tickets"))["items"] == [row]
 
 
+async def test_search_tickets_puts_items_last_after_the_scan_flags_and_the_note(server, mock_gorelo):
+    mock_gorelo.on("GET", LIST, paged_envelope([ticket_row(1), ticket_row(2), ticket_row(3)]))
+    result = await call_tool(server, "search_tickets", {"limit": 1})
+    assert "note" in result and result["truncated"] is True
+    keys = list(result)
+    assert keys[-1] == "items" and len(result["items"]) == 1
+    assert {"truncated", "matched", "scanned", "stopped_early", "note"} <= set(keys[:-1])
+
+
 @pytest.mark.parametrize(
     "args, param, field",
     [
@@ -1659,7 +1678,7 @@ async def test_search_tickets_returns_gorelo_records_unchanged(server, mock_gore
         ({"awaiting_client": False}, "awaiting_client", "IsWaitingOnThem"),
         ({"unassigned_only": True}, "unassigned_only", "LeadAssigneeId"),
         ({"unread_only": True}, "unread_only", "IsUnread"),
-        ({"exclude_closed": True}, "exclude_closed", "ClosedOn"),
+        ({"exclude_closed": True, "status": 4}, "exclude_closed", "ClosedOn"),  # a status id: the ClosedOn check runs
     ],
 )
 async def test_search_tickets_refuses_a_filter_whose_field_no_row_carries_and_names_the_parameter(
@@ -1702,7 +1721,7 @@ async def test_search_tickets_a_row_that_lacks_a_nullable_field_is_treated_as_nu
     sparse = ticket_row(2)
     del sparse["ClosedOn"]
     mock_gorelo.on("GET", LIST, paged_envelope([ticket_row(1, ClosedOn="2026-09-01T00:00:00Z"), sparse]))
-    result = await call_tool(server, "search_tickets", {"exclude_closed": True})
+    result = await call_tool(server, "search_tickets", {"exclude_closed": True, "status": 4})  # the ClosedOn check runs
     assert ids_of(result) == [uid(2)]
 
 
@@ -1725,8 +1744,9 @@ async def test_search_tickets_refuses_a_flag_that_is_not_a_boolean_and_names_the
     "args, names",
     [
         ({"unread_only": True}, "unread_only"),
-        ({"awaiting_client": False, "exclude_closed": True}, "awaiting_client, exclude_closed"),
-        ({"unassigned_only": True, "unread_only": True, "awaiting_client": True, "exclude_closed": True}, "awaiting_client, unassigned_only, unread_only, exclude_closed"),
+        ({"awaiting_client": False, "exclude_closed": True}, "awaiting_client"),  # narrowed by status: no ClosedOn check
+        ({"awaiting_client": False, "exclude_closed": True, "status": 4}, "awaiting_client, exclude_closed"),
+        ({"unassigned_only": True, "unread_only": True, "awaiting_client": True, "exclude_closed": True, "status": 4}, "awaiting_client, unassigned_only, unread_only, exclude_closed"),
     ],
 )
 async def test_search_tickets_refuses_a_row_that_is_not_an_object_and_names_the_filters_it_blocks(server, mock_gorelo, args, names):
@@ -2019,7 +2039,7 @@ async def test_search_tickets_stopping_early_still_refuses_a_filter_whose_field_
     for row in rows:
         del row["ClosedOn"]
     mock_gorelo.on("GET", LIST, paged_responder([rows, [ticket_row(4)]]))
-    text = await call_tool_error(server, "search_tickets", {"exclude_closed": True, "limit": 1})
+    text = await call_tool_error(server, "search_tickets", {"exclude_closed": True, "status": 4, "limit": 1})
     assert "none of the 3 scanned ticket rows has a ClosedOn field, so the exclude_closed filter cannot be applied" in text
     assert len(mock_gorelo.calls("GET", LIST)) == 1
 
@@ -2044,8 +2064,8 @@ async def test_search_tickets_exclude_closed_without_a_status_sends_every_status
     assert mock_gorelo.last.query == {"StatusIds": OPEN_STATUS_CSV, "PageSize": "200"}
     assert result["filters"] == {"exclude_closed": True, "exclude_closed_status_ids": OPEN_STATUS_IDS, "limit": 50}
     assert "status_id" not in result["filters"] and "status" not in result["filters"]
-    # the ClosedOn check stays the authority: tickets 3 and 4 have a close time whatever their status
-    assert ids_of(result) == [uid(1), uid(2), uid(5)] and "note" not in result
+    # the status settles it: tickets 3 and 4 have a close time but were asked for in a non-Closed status (reopened), so they stay
+    assert ids_of(result) == [uid(n) for n in (1, 2, 3, 4, 5)] and "note" not in result
 
 
 async def test_search_tickets_exclude_closed_keeps_a_status_whose_base_is_not_closed_even_when_it_is_named_closed_like(server, mock_gorelo):
@@ -2067,15 +2087,28 @@ async def test_search_tickets_exclude_closed_next_to_other_filters_adds_the_stat
     assert result["filters"]["exclude_closed_status_ids"] == OPEN_STATUS_IDS
 
 
-@pytest.mark.parametrize("status, sent", [(4, "4"), ("In Progress", "2")])
-async def test_search_tickets_exclude_closed_with_a_status_changes_nothing(server, mock_gorelo, status, sent):
+async def test_search_tickets_exclude_closed_with_a_status_id_still_drops_the_rows_with_a_close_time_and_says_how_many(server, mock_gorelo):
+    # a status id has no known base status and costs no extra request, so the ClosedOn check runs and the note counts what it dropped
     lookups(mock_gorelo)
     mock_gorelo.on("GET", LIST, paged_envelope(mixed_rows()))
-    result = await call_tool(server, "search_tickets", {"exclude_closed": True, "status": status})
-    assert mock_gorelo.calls("GET", LIST)[0].query == {"StatusIds": sent, "PageSize": "200"}
-    assert len(mock_gorelo.calls("GET", STATUSES_PATH)) == (1 if isinstance(status, str) else 0)  # the name lookup only
-    assert "exclude_closed_status_ids" not in result["filters"] and "note" not in result
+    result = await call_tool(server, "search_tickets", {"exclude_closed": True, "status": 4})
+    assert mock_gorelo.calls("GET", LIST)[0].query == {"StatusIds": "4", "PageSize": "200"}
+    assert not mock_gorelo.calls("GET", STATUSES_PATH)
+    assert "exclude_closed_status_ids" not in result["filters"]
     assert ids_of(result) == [uid(1), uid(2), uid(5)]
+    assert result["note"] == DROPPED_NOTE_2
+    assert (result["matched"], result["scanned"]) == (3, 5)
+
+
+async def test_search_tickets_exclude_closed_with_a_status_name_that_is_not_closed_keeps_a_reopened_ticket(server, mock_gorelo):
+    lookups(mock_gorelo)
+    mock_gorelo.on("GET", LIST, paged_envelope(mixed_rows()))
+    result = await call_tool(server, "search_tickets", {"exclude_closed": True, "status": "In Progress"})
+    assert mock_gorelo.calls("GET", LIST)[0].query == {"StatusIds": "2", "PageSize": "200"}
+    assert len(mock_gorelo.calls("GET", STATUSES_PATH)) == 1  # the name lookup only
+    assert "exclude_closed_status_ids" not in result["filters"] and "note" not in result
+    assert ids_of(result) == [uid(n) for n in (1, 2, 3, 4, 5)]  # tickets 3 and 4 were closed once and are open again
+    assert (result["matched"], result["scanned"]) == (5, 5)
 
 
 async def test_search_tickets_exclude_closed_with_a_status_name_whose_base_status_is_closed_says_it_removed_no_closed_status(server, mock_gorelo):
@@ -2090,22 +2123,24 @@ async def test_search_tickets_exclude_closed_with_a_status_name_whose_base_statu
     assert result["filters"]["status"] == "Closed" and result["filters"]["status_id"] == 4 and "exclude_closed_status_ids" not in result["filters"]
     assert result["note"] == (
         "status 'Closed' is a Closed status (BaseStatus 4): exclude_closed did not remove its tickets, it only dropped those "
-        "with a ClosedOn time, so closed tickets without one can still be listed"
+        "with a ClosedOn time, so closed tickets without one can still be listed; " + DROPPED_NOTE_2
     )
 
 
-async def test_search_tickets_exclude_closed_with_a_status_id_has_no_status_row_and_adds_no_note(server, mock_gorelo):
+async def test_search_tickets_exclude_closed_with_a_status_id_has_no_status_row_and_makes_no_claim_about_the_status(server, mock_gorelo):
     lookups(mock_gorelo)
     mock_gorelo.on("GET", LIST, paged_envelope(mixed_rows()))
     result = await call_tool(server, "search_tickets", {"exclude_closed": True, "status": 4})
-    assert not mock_gorelo.calls("GET", STATUSES_PATH) and "note" not in result  # nothing was read, so nothing is claimed
+    assert not mock_gorelo.calls("GET", STATUSES_PATH)  # nothing was read, so no "Closed status" note, only the count note
+    assert result["note"] == DROPPED_NOTE_2 and "is a Closed status" not in result["note"]
 
 
 async def test_search_tickets_the_closed_status_note_needs_both_a_closed_base_status_and_exclude_closed(server, mock_gorelo):
     lookups(mock_gorelo)
     mock_gorelo.on("GET", LIST, paged_envelope(mixed_rows()))
     assert "note" not in await call_tool(server, "search_tickets", {"status": "Closed"})  # no exclude_closed
-    assert "note" not in await call_tool(server, "search_tickets", {"status": "Solved", "exclude_closed": True})  # BaseStatus 3
+    solved = await call_tool(server, "search_tickets", {"status": "Solved", "exclude_closed": True})  # BaseStatus 3
+    assert "note" not in solved and len(solved["items"]) == 5  # no ClosedOn check: a reopened ticket stays
 
 
 async def test_search_tickets_an_early_stop_on_the_last_page_with_a_different_total_count_is_a_count_mismatch(server, mock_gorelo):
@@ -2159,7 +2194,7 @@ async def test_search_tickets_exclude_closed_does_not_narrow_when_the_statuses_c
     assert result["filters"] == {"exclude_closed": True, "limit": 50}
     assert result["note"] == (
         f"exclude_closed did not narrow the search by status ({why}), so every status was read and only the ClosedOn "
-        "check applied"
+        "check applied; " + DROPPED_NOTE_2
     )
     assert ids_of(result) == [uid(1), uid(2), uid(5)]  # the ClosedOn check still drops the closed ones
 
@@ -2193,18 +2228,76 @@ async def test_search_tickets_exclude_closed_notes_join_the_other_notes_of_the_r
     assert "; the scan stopped early after 3 tickets because more than 1 matched" in result["note"]
 
 
-async def test_search_tickets_exclude_closed_stops_early_on_the_rows_that_have_no_close_time(server, mock_gorelo):
-    lookups(mock_gorelo)
-    pages = [
+def reopened_pages():
+    return [
         [ticket_row(1, ClosedOn="2026-09-01T00:00:00Z"), ticket_row(2, ClosedOn="2026-09-01T00:00:00Z"), ticket_row(3)],
         [ticket_row(4), ticket_row(5), ticket_row(6)],
         [ticket_row(7)],
     ]
-    mock_gorelo.on("GET", LIST, paged_responder(pages))
-    result = await call_tool(server, "search_tickets", {"exclude_closed": True, "limit": 2})
-    assert len(mock_gorelo.calls("GET", LIST)) == 2  # 1 open ticket after page 1, 4 after page 2
+
+
+async def test_search_tickets_exclude_closed_with_a_status_id_stops_early_on_the_rows_that_have_no_close_time(server, mock_gorelo):
+    mock_gorelo.on("GET", LIST, paged_responder(reopened_pages()))
+    result = await call_tool(server, "search_tickets", {"exclude_closed": True, "status": 4, "limit": 2})
+    assert len(mock_gorelo.calls("GET", LIST)) == 2  # 1 ticket without a close time after page 1, 4 after page 2
     assert ids_of(result) == [uid(3), uid(4)] and (result["matched"], result["scanned"]) == (4, 6)
     assert result["stopped_early"] is True
+    assert "exclude_closed left out 2 of the tickets read because they have a ClosedOn time" in result["note"]
+
+
+async def test_search_tickets_exclude_closed_narrowed_by_status_counts_every_row_for_the_early_stop(server, mock_gorelo):
+    # no ClosedOn check any more, so the first page already holds 3 matches (more than limit 2) and the scan stops there
+    lookups(mock_gorelo)
+    mock_gorelo.on("GET", LIST, paged_responder(reopened_pages()))
+    result = await call_tool(server, "search_tickets", {"exclude_closed": True, "limit": 2})
+    assert len(mock_gorelo.calls("GET", LIST)) == 1
+    assert ids_of(result) == [uid(1), uid(2)] and (result["matched"], result["scanned"]) == (3, 3)
+    assert result["stopped_early"] is True and result["truncated"] is True and result["count"] == 2
+    assert "ClosedOn" not in result["note"]  # nothing was dropped by a ClosedOn check
+
+
+async def test_search_tickets_exclude_closed_narrowed_by_status_returns_a_reopened_ticket(server, mock_gorelo):
+    lookups(mock_gorelo)
+    mock_gorelo.on("GET", LIST, paged_envelope([ticket_row(1, ClosedOn="2026-09-01T00:00:00Z"), ticket_row(2)]))
+    result = await call_tool(server, "search_tickets", {"exclude_closed": True})
+    assert mock_gorelo.last.query == {"StatusIds": OPEN_STATUS_CSV, "PageSize": "200"}
+    assert ids_of(result) == [uid(1), uid(2)] and "note" not in result and result["scanned"] == result["matched"] == 2
+
+
+async def test_search_tickets_exclude_closed_not_narrowed_drops_a_reopened_ticket_and_the_note_gives_the_number(server, mock_gorelo):
+    lookups(mock_gorelo, statuses=[status_row(4, "Closed", 4)])  # no status would remain: the search cannot be narrowed
+    mock_gorelo.on("GET", LIST, paged_envelope([ticket_row(1, ClosedOn="2026-09-01T00:00:00Z"), ticket_row(2), ticket_row(3)]))
+    result = await call_tool(server, "search_tickets", {"exclude_closed": True})
+    assert ids_of(result) == [uid(2), uid(3)]
+    assert result["note"].endswith(
+        "exclude_closed left out 1 of the tickets read because they have a ClosedOn time; a ticket that was closed and "
+        "reopened keeps that time, so repeat without exclude_closed if one is missing"
+    )
+
+
+async def test_search_tickets_exclude_closed_makes_no_count_note_when_the_check_dropped_nothing(server, mock_gorelo):
+    mock_gorelo.on("GET", LIST, paged_envelope([ticket_row(1), ticket_row(2)]))
+    result = await call_tool(server, "search_tickets", {"exclude_closed": True, "status": 4})  # the check runs, nothing to drop
+    assert ids_of(result) == [uid(1), uid(2)] and "note" not in result
+
+
+async def test_search_tickets_the_close_count_leaves_out_rows_another_filter_removed_anyway(server, mock_gorelo):
+    # ticket 3 has a close time but is also assigned: unassigned_only removes it, so the close check is not why it is missing
+    rows = [
+        ticket_row(1, ClosedOn="2026-09-01T00:00:00Z"),
+        ticket_row(2),
+        ticket_row(3, LeadAssigneeId=9201, ClosedOn="2026-09-01T00:00:00Z"),
+    ]
+    mock_gorelo.on("GET", LIST, paged_envelope(rows))
+    result = await call_tool(server, "search_tickets", {"exclude_closed": True, "status": 4, "unassigned_only": True})
+    assert ids_of(result) == [uid(2)]
+    assert "left out 1 of the tickets read" in result["note"]
+
+
+async def test_search_tickets_the_exclude_closed_reason_for_closed_since_stays_true(server, mock_gorelo):
+    text = await call_tool_error(server, "search_tickets", {"exclude_closed": True, "closed_since": "2026-10-01T00:00:00Z"})
+    assert "they keep only tickets with a ClosedOn time, exclude_closed is for open tickets" in text
+    assert "they keep only closed tickets" not in text and mock_gorelo.requests == []
 
 
 # --------------------------------------------------------------------------
@@ -2212,7 +2305,7 @@ async def test_search_tickets_exclude_closed_stops_early_on_the_rows_that_have_n
 # --------------------------------------------------------------------------
 
 SUMMARY_FIELDS = [
-    "Id", "Number", "DisplayNumber", "Title", "ClientId", "Status", "Priority", "Type", "LeadAssigneeId", "ContactId",
+    "Id", "Number", "DisplayNumber", "Title", "ClientId", "Status", "Priority", "Type", "LeadAssigneeId", "ContactId", "CcContactIds",
     "CreatedOn", "UpdatedOn", "ClosedOn", "IsWaitingOnThem", "IsUnread",
 ]
 
@@ -2227,8 +2320,9 @@ async def test_the_view_parameter_is_full_or_summary_in_that_order_with_full_as_
     for name in ("list_tickets", "search_tickets"):
         view = props[name]["view"]
         assert view["enum"] == ["full", "summary"] and view["default"] == "full" and view["type"] == "string", name
-        assert view["description"].startswith("summary: only Id, Number, DisplayNumber, Title, ClientId, Status")
-        assert view["description"].endswith("IsUnread. full: every field")
+        assert view["description"].startswith("summary (best for long lists): Id, Number, DisplayNumber, Title, ClientId, Status")
+        assert view["description"].endswith("IsUnread. full: ~1.4K chars/row")
+        assert len(view["description"]) <= 220, name  # the cap of tests/test_integration.py
 
 
 @pytest.mark.parametrize("tool", ["list_tickets", "search_tickets"])
@@ -2248,6 +2342,12 @@ async def test_list_tickets_view_summary_keeps_only_the_summary_fields_in_the_do
     assert (result["count"], result["total_count"], result["has_more"], result["next_cursor"], result["page_size"]) == (2, 40, True, "c9", 2)
     assert result["filters"] == {"view": "summary"}
     assert mock_gorelo.last.query == {"PageSize": "2"}  # the view is never sent to Gorelo
+
+
+async def test_list_tickets_view_summary_keeps_the_cc_contact_ids_of_each_row(server, mock_gorelo):
+    mock_gorelo.on("GET", LIST, paged_envelope([ticket_row(1, CcContactIds=[7001, 7002]), ticket_row(2)]))
+    result = await call_tool(server, "list_tickets", {"view": "summary"})
+    assert [row["CcContactIds"] for row in result["items"]] == [[7001, 7002], []]
 
 
 async def test_list_tickets_view_full_is_the_default_and_leaves_the_rows_and_filters_alone(server, mock_gorelo):
@@ -4323,13 +4423,12 @@ PARAM_LIMIT = 220  # the longest texts (measured in 1.7.5 after its second fix r
 # Measured 23076 bytes in 1.7.5 (send_email on update_ticket, the idempotency_key of create_ticket and the texts that go with them,
 # HalfwayOn and ResolutionDetails in list_tickets); the limit is that plus about 1 percent, rounded up to the next 100. Measured
 # 23105 bytes after the second fix round of 1.7.5 (the idempotency_key texts of create_ticket): below the limit, so it stays.
-# Measured 23534 bytes in 2.0.0 (include_comments and comments_limit on get_ticket and the comment line of its text); the limit is
-# that plus about 0.3 percent, rounded up to the next 100.
-# Re-measured 23622 bytes on 2026-12-21 (release 2.0.0): no text of the tickets module changed (tools/tickets.py is the same as when 23534 was
-# measured). The 88 bytes come from the size probe itself: on mcp 2.4.0 `Tool.model_dump` writes the snake_case field names (`input_schema`,
-# `output_schema`, `meta`, `read_only_hint`, ...) where mcp 1.x wrote the camelCase ones (23545 bytes with by_alias=True: 77 bytes of names;
-# the other 11 are one byte per tool of the framework's own tool metadata, no text of ours). The limit is the measured size rounded up to the next 100.
-MODULE_BYTES_LIMIT = 23700
+# Measured 23726 bytes in 2.0.0 (include_comments and comments_limit on get_ticket and the comment line of its text, and the view
+# text VIEW_HELP on list_tickets and search_tickets, which says that summary is best for long lists and that a full row is about
+# 1,400 characters). On mcp 2.4.0 `Tool.model_dump` writes the snake_case field names (`input_schema`, `output_schema`, `meta`,
+# `read_only_hint`, ...) where mcp 1.x wrote the camelCase ones, so the probe counts a few more bytes than it did on mcp 1.x.
+# The limit is the measured size rounded up to the next 100.
+MODULE_BYTES_LIMIT = 23800
 
 
 async def test_the_tool_list_keeps_to_the_concision_limits(server):
@@ -5083,6 +5182,15 @@ async def test_get_ticket_include_comments_all_adds_the_newest_first_page_and_ha
     ticket_read, comments_read = mock_gorelo.requests
     assert ticket_read.path == f"{LIST}/{T1}" and ticket_read.query == {}
     assert (comments_read.method, comments_read.query) == ("GET", {"SortOrder": "desc", "PageSize": "30"})  # no type filter
+
+
+async def test_get_ticket_puts_comments_last_so_that_a_cut_answer_keeps_comments_has_more(server, mock_gorelo):
+    mock_gorelo.on("GET", f"{LIST}/{T1}", envelope(ticket_detail(1)))
+    mock_gorelo.on("GET", COMMENTS_PATH, paged_envelope([comment_row(2), comment_row(1)], next_cursor="c1", total_count=40))
+    result = await call_tool(server, "get_ticket", {"ticket_id": T1, "include_comments": "all"})
+    keys = list(result)
+    assert keys[-2:] == ["comments_has_more", "Comments"]
+    assert keys.index("comments_has_more") < keys.index("Comments")
 
 
 @pytest.mark.parametrize("which, type_id", [("private", "2"), ("public", "1")])

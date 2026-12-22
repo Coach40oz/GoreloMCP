@@ -36,9 +36,13 @@ Rules this module follows:
 * Every integer id is typed StrictId (JSON true or "5" is refused) and checked with the shared
   positive_id/positive_ids; GUIDs go through guid/guids. This module keeps no copies of those helpers.
 * GET /v1/tickets filters on the server (ids, text, dates, close dates, sources). search_tickets sends everything the API can
-  filter and applies only IsWaitingOnThem, LeadAssigneeId, IsUnread and ClosedOn on the rows it read; its
-  errors name the filter parameter involved. It stops reading as soon as it holds limit + 1 matches (stopped_early; matched
-  is then a minimum), and exclude_closed without a status sends every status whose BaseStatus is not Closed (4).
+  filter and applies only IsWaitingOnThem, LeadAssigneeId and IsUnread on the rows it read (and ClosedOn, only in the cases
+  below); its errors name the filter parameter involved. It stops reading as soon as it holds limit + 1 matches
+  (stopped_early; matched is then a minimum). exclude_closed leaves Closed tickets out by status: without a status it sends
+  every status whose BaseStatus is not Closed (4), with a status NAME whose row is not Closed it sends that status; either
+  way no ClosedOn check runs, because a ticket that was closed once and is open again keeps its ClosedOn (Gorelo does not
+  clear it) and must stay. Only when the search cannot be narrowed, with a Closed status, and with a status id (its base
+  status is not known and costs no request) the ClosedOn check runs, and the note says how many rows it left out.
 * list_tickets and search_tickets take view="summary": the rows keep only TICKET_SUMMARY_FIELDS (summary_rows).
 * A tool that takes one ticket (get_ticket, update_ticket) accepts a GUID, a number or a display number through
   resolve_ticket_id (tools/_ticket_ref.py) and declares TICKET_LIST_OP. A list of ticket ids would stay GUID only.
@@ -72,7 +76,7 @@ Rules this module follows:
   checks everything and builds its body first, and resolves a ticket number only then). The requests a call may spend before
   its main one: search_tickets reads GET /v1/tickets/statuses or /types for a status or type NAME (ids go through as they are),
   and GET /v1/tickets/statuses for exclude_closed without a status (it sends the ids of the statuses whose BaseStatus is not
-  Closed; with a status given by NAME the status row is read anyway and only decides a note); get_ticket and update_ticket
+  Closed; with a status given by NAME the status row is read anyway and decides whether the ClosedOn check runs); get_ticket and update_ticket
   look a ticket number or display number up with GET /v1/tickets (Query, at most 20 pages, see tools/_ticket_ref.py), a GUID
   costs nothing; and a partial billing override in update_ticket needs a read of the ticket before the write.
 * The read tools that take filters pass the query parameter names as their field_map, so a Gorelo 400 on
@@ -116,6 +120,7 @@ from tools._common import (
     summary_rows,
     utc_iso,
 )
+from tools._locks import record_lock
 from tools._ticket_ref import QUERY_MAX_CHARS, TICKET_LIST_OP, call_with_ticket, check_ticket_reference
 from tools.conversations import CONVERSATION_TYPE_IDS, LIST_COMMENTS, read_comments_page
 
@@ -239,17 +244,19 @@ DEVICE_IDS_HELP = "Agent asset GUIDs (list_agents), up to 100; a ticket matches 
 
 # view="summary" keeps these fields of a ticket row (all are in TicketListItemModel), in this order.
 TICKET_SUMMARY_FIELDS: tuple[str, ...] = (
-    "Id", "Number", "DisplayNumber", "Title", "ClientId", "Status", "Priority", "Type", "LeadAssigneeId", "ContactId",
+    "Id", "Number", "DisplayNumber", "Title", "ClientId", "Status", "Priority", "Type", "LeadAssigneeId", "ContactId", "CcContactIds",
     "CreatedOn", "UpdatedOn", "ClosedOn", "IsWaitingOnThem", "IsUnread",
 )
-VIEW_HELP = f"summary: only {', '.join(TICKET_SUMMARY_FIELDS)}. full: every field"
+# at most 220 characters (the cap of tests/test_integration.py); a full row is about 1,400 characters, a summary row far less
+VIEW_HELP = f"summary (best for long lists): {', '.join(TICKET_SUMMARY_FIELDS)}. full: ~1.4K chars/row"
 
-# StatusListItemModel.BaseStatus {Id, Name}: the base status whose tickets exclude_closed leaves out (1 New, 2 Open, 3 Solved,
-# 4 Closed, 6 On Hold, measured 2026-11-09).
+# StatusListItemModel.BaseStatus {Id, Name}: the base status whose tickets exclude_closed leaves out, by status (1 New, 2 Open,
+# 3 Solved, 4 Closed, 6 On Hold, measured 2026-11-09).
 BASE_STATUS_CLOSED = 4
 BASE_STATUS_NEW = 1  # a ticket that has left New cannot be moved back to it (400 on StatusId, measured 2026-12-15)
 
-# The four search_tickets filters the API cannot do: parameter -> the ticket field it reads.
+# The four search_tickets checks the API cannot do: parameter -> the ticket field it reads. The ClosedOn check of exclude_closed
+# runs only when the search is not settled by status (see search_tickets): a reopened ticket keeps its ClosedOn.
 CLIENT_SIDE_FILTERS: tuple[tuple[str, str], ...] = (
     ("awaiting_client", "IsWaitingOnThem"),
     ("unassigned_only", "LeadAssigneeId"),
@@ -614,6 +621,17 @@ def _status_is_closed(rows: list[Any], status_id: int) -> bool:
     return False
 
 
+def _status_is_not_closed(rows: list[Any], status_id: int) -> bool:
+    """True only when the status row with this Id has a readable BaseStatus Id that is not Closed (4); False when it is Closed
+    or cannot be read (no row, no BaseStatus): then the base status is not known and the ClosedOn check runs."""
+    for row in rows:
+        if isinstance(row, dict) and row.get("Id") == status_id:
+            base = row.get("BaseStatus")
+            base_id = base.get("Id") if isinstance(base, dict) else None
+            return isinstance(base_id, int) and not isinstance(base_id, bool) and base_id != BASE_STATUS_CLOSED
+    return False
+
+
 def _resolve_priority(param: str, value: str | int) -> tuple[int, str]:
     """A priority by name (None, Urgent, High, Normal, Low; any case) or by id 0 to 4, from the constant table."""
     entries = list(PRIORITIES)
@@ -681,7 +699,7 @@ def _row_passes(
         return False
     if unread_only and not _flag(row, "unread_only", "IsUnread"):
         return False
-    return not (exclude_closed and row.get("ClosedOn") is not None)
+    return not (exclude_closed and row.get("ClosedOn") is not None)  # here exclude_closed means "the ClosedOn check is on"
 
 
 def _client_side_filter(
@@ -731,8 +749,9 @@ def _count_matches(
 def _open_status_ids(rows: list[Any]) -> tuple[list[int] | None, str | None]:
     """(the ids of every status whose BaseStatus is not Closed, None) or (None, why the search is not narrowed).
 
-    exclude_closed without a status sends these ids as StatusIds, so Gorelo leaves the tickets of a Closed status out. Not
-    narrowing is the old behaviour (every status is read, the ClosedOn check alone applies); it happens when a status row
+    exclude_closed without a status sends these ids as StatusIds, so Gorelo leaves the tickets of a Closed status out and no
+    ClosedOn check runs (a reopened ticket keeps its ClosedOn). Not narrowing means every status is read and the ClosedOn
+    check alone applies; it happens when a status row
     has no BaseStatus {Id} that is a whole number or a kept row has no usable Id, when no status would remain, and when more
     ids would remain than one id filter takes (FILTER_IDS_MAX)."""
     open_ids: list[int] = []
@@ -899,8 +918,8 @@ async def search_tickets(
     exclude_closed: Annotated[
         bool,
         Field(
-            description="True: with no status, ask only for non-Closed statuses; always drop tickets with a ClosedOn time "
-            "(with a status, that is the only check)"
+            description="True: leave out Closed tickets, by status; a reopened ticket is kept. With a status id or a Closed "
+            "status it drops tickets with a ClosedOn time instead"
         ),
     ] = False,
     limit: Annotated[int, Field(description="Most tickets returned, 1-500")] = SEARCH_LIMIT_DEFAULT,
@@ -909,9 +928,9 @@ async def search_tickets(
     """Find tickets by client, status, priority, type, source, text, dates, lead, contact, tag, group, device or state.
     Returns items, count, total_count, matched, scanned, truncated, complete_scan, stopped_early, count_mismatch, filters.
 
-    awaiting_client, unassigned_only, unread_only and the ClosedOn check of exclude_closed run on the rows read, the rest
-    on the server. Filters combine with AND. exclude_closed without status asks only for non-Closed statuses; with status it
-    drops only tickets with a ClosedOn time, so a Closed status can still be listed.
+    awaiting_client, unassigned_only and unread_only run on the rows read, the rest on the server. Filters combine with AND.
+    exclude_closed leaves out Closed statuses (a reopened ticket stays); with a status id or a Closed status it drops tickets
+    with a ClosedOn time instead.
     The scan stops once it holds limit + 1 matches: stopped_early is true and matched is a minimum (total_count is
     Gorelo's count for the server-side filters). Otherwise it reads up to 5000 tickets. truncated true: matches are
     missing: raise limit (max 500) or narrow the filters. count_mismatch true: repeat.
@@ -935,8 +954,8 @@ async def search_tickets(
         )
     if exclude_closed and (closed[0][0] is not None or closed[1][0] is not None):
         raise ValueError(
-            "exclude_closed: cannot be combined with closed_since or closed_before (they keep only closed tickets, "
-            "exclude_closed drops them, so nothing could match); drop one of them"
+            "exclude_closed: cannot be combined with closed_since or closed_before (they keep only tickets with a ClosedOn "
+            "time, exclude_closed is for open tickets); use one of them"
         )
     sources = _each("source_ids", source_ids, _source_filter_id)
     if sources is not None:
@@ -970,7 +989,8 @@ async def search_tickets(
     open_status_ids: list[int] | None = None
     notes: list[str] = []
     if exclude_closed and status_match is not None and _status_is_closed(status_rows, status_match[0]):
-        # exclude_closed never changes the status filter that was given: only the ClosedOn check applies, so say so.
+        # exclude_closed never changes the status filter that was given: only the ClosedOn check applies (it also drops a
+        # reopened ticket, which the count note says), so say so.
         notes.append(
             f"status {status_match[1]!r} is a Closed status (BaseStatus 4): exclude_closed did not remove its tickets, it "
             "only dropped those with a ClosedOn time, so closed tickets without one can still be listed"
@@ -983,6 +1003,13 @@ async def search_tickets(
                 "the ClosedOn check applied"
             )
 
+    # The ClosedOn check runs only when the status does not settle it: no narrowing, a Closed status, or a status id (its base
+    # status is unknown and no extra request is made for it). A ticket closed once keeps its ClosedOn after it reopens.
+    closed_on_check = (
+        exclude_closed
+        and open_status_ids is None
+        and not (status_match is not None and status_match[1] is not None and _status_is_not_closed(status_rows, status_match[0]))
+    )
     api_query: dict[str, Any] = {}
     filters: dict[str, Any] = {}
     if client_value is not None:
@@ -1038,7 +1065,7 @@ async def search_tickets(
         "awaiting_client": awaiting_client,
         "unassigned_only": unassigned_only,
         "unread_only": unread_only,
-        "exclude_closed": exclude_closed,
+        "exclude_closed": closed_on_check,  # the name of the ClosedOn check in the client-side filters
     }
     rows_counted = 0
     matches_counted = 0
@@ -1088,8 +1115,17 @@ async def search_tickets(
             f"Gorelo reported {scan.total_count} matches but {len(scan.items)} rows were read (tickets changed "
             "during the scan): repeat the search"
         )
+    if closed_on_check:
+        by_other_filters = _client_side_filter(scan.items, **{**client_side, "exclude_closed": False})
+        left_out = len(by_other_filters) - len(matches)  # rows only the ClosedOn check removed
+        if left_out > 0:
+            notes.append(
+                f"exclude_closed left out {left_out} of the tickets read because they have a ClosedOn time; a ticket that "
+                "was closed and reopened keeps that time, so repeat without exclude_closed if one is missing"
+            )
     if notes:
         result["note"] = "; ".join(notes)
+    result["items"] = result.pop("items")  # items stay the LAST key: the flags and the note come first in a long answer
     return result
 
 
@@ -1151,8 +1187,9 @@ async def get_ticket(
         ) from err
     return {
         **result,
-        "Comments": page.items[:comments_limit],
+        # the flag comes before the comments: a client that cuts a long answer keeps it
         "comments_has_more": bool(page.has_more) or len(page.items) > comments_limit,
+        "Comments": page.items[:comments_limit],
     }
 
 
@@ -1730,19 +1767,23 @@ async def update_ticket(
     given = [param for param in BILLING_PARTS if values[param] is not None]
 
     async def apply(guid_: str) -> Any:
-        if given and len(given) < len(BILLING_PARTS) and client_id is None:
-            # A partial BillingOverride may reset the parts it leaves out: read the current ones and send them all.
-            # (With client_id the override is reset by the move anyway, so the old client's values are not carried over.)
-            override = body["BillingOverride"]
-            for param, existing in (await _current_billing(client, guid_)).items():
-                override.setdefault(UPDATE_FIELDS[param].split(".", 1)[1], existing)
-        return await client.patch(OP_UPDATE, path_params={"ticketId": guid_}, json_body=body, tool="update_ticket")
+        async with record_lock("ticket", guid_):
+            if given and len(given) < len(BILLING_PARTS) and client_id is None:
+                # A partial BillingOverride may reset the parts it leaves out: read the current ones and send them all.
+                # (With client_id the override is reset by the move anyway, so the old client's values are not carried over.)
+                override = body["BillingOverride"]
+                for param, existing in (await _current_billing(client, guid_)).items():
+                    override.setdefault(UPDATE_FIELDS[param].split(".", 1)[1], existing)
+            written = await client.patch(OP_UPDATE, path_params={"ticketId": guid_}, json_body=body, tool="update_ticket")
+            # the check of the answer and the read-back stay inside the lock; neither can answer 404, so the retry of
+            # call_with_ticket (which runs after this block has left) never nests two locks
+            expect_object(written, OP_UPDATE, tool="update_ticket")
+            return await reread_after_write(
+                ctx, OP_GET, path_params={"ticketId": guid_}, tool="update_ticket", written_id=guid_
+            )
 
-    ticket, written = await call_with_ticket(client, ticket_id, apply, tool="update_ticket")
-    expect_object(written, OP_UPDATE, tool="update_ticket")
-    return await reread_after_write(
-        ctx, OP_GET, path_params={"ticketId": ticket}, tool="update_ticket", written_id=ticket
-    )
+    _, record = await call_with_ticket(client, ticket_id, apply, tool="update_ticket")
+    return record
 
 
 # --------------------------------------------------------------------------

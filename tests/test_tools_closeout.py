@@ -177,6 +177,16 @@ async def test_the_schema_has_no_way_to_post_a_public_comment(server_factory):
         assert EM_DASH not in schema["description"] and EN_DASH not in schema["description"]
 
 
+async def test_the_role_and_work_type_texts_say_what_a_missing_one_means(server_factory):
+    """A chat that is told nothing about the default asks the user about both: the text says what create_time_entry says."""
+    tool = {t.name: t for t in await list_tools(server_factory())}["close_out_ticket"]
+    create = {t.name: t for t in await list_tools(server_factory())}["create_time_entry"]
+    for param in ("billing_role_id", "work_type_id"):
+        text = tool.inputSchema["properties"][param]["description"]
+        assert "Default: ticket's, else user's, else the provider's first." in text, param
+        assert text == create.inputSchema["properties"][param]["description"], param
+
+
 async def test_the_description_says_what_the_chat_must_know(server_factory):
     tool = {t.name: t for t in await list_tools(server_factory())}["close_out_ticket"]
     text = " ".join(tool.description.split())
@@ -196,6 +206,13 @@ async def test_the_description_says_what_the_chat_must_know(server_factory):
     ):
         assert fragment in text, fragment
     assert tool.annotations.readOnlyHint is False and tool.annotations.destructiveHint is False
+
+
+async def test_a_missing_billable_status_is_named_in_the_parameter_text_and_in_the_refused_up_front_list(server_factory):
+    tool = {t.name: t for t in await list_tools(server_factory())}["close_out_ticket"]
+    assert tool.inputSchema["properties"]["billable_status_id"]["description"].startswith("Required. ")
+    text = " ".join(tool.description.split())
+    assert "Refused up front: no billable_status_id, a Closed ticket," in text
 
 
 # --------------------------------------------------------------------------
@@ -348,6 +365,11 @@ async def test_an_ambiguous_auto_service_line_refuses_before_any_write(server, m
         ({"started_on": "2026-12-18T14:00:00"}, "started_on: '2026-12-18T14:00:00' has no UTC offset"),
         ({"ended_on": "2026-12-18T13:00:00Z"}, "ended_on: must be later than started_on"),
         ({"ended_on": None}, "give at least two of them"),
+        (
+            {"billable_status_id": None},
+            "billable_status_id: required here, 1 Billable, 2 No charge or 3 Non-billable; ask the user which (a default set "
+            "on the ticket, if any, is in get_ticket, BillingOverride). Nothing was written",
+        ),
         ({"billable_status_id": 7}, "billable_status_id: must be one of 1 (Billable), 2 (No charge), 3 (Non-billable), got 7"),
         ({"time_comment": "  "}, "time_comment: "),
         ({"note": "  "}, "note: "),
@@ -372,10 +394,38 @@ async def test_a_status_id_that_is_not_a_whole_number_is_refused_by_the_schema(s
 async def test_a_closed_ticket_is_refused_and_nothing_is_written(server, mock_gorelo):
     on_all(mock_gorelo, status_id=STATUS_CLOSED)
     text = await call_tool_error(server, "close_out_ticket", BASE)
-    assert "already Closed" in text and "reopen it first" in text.lower() and "refuses time on a closed ticket" in text
+    assert "already Closed" in text and "refuses time on a closed ticket" in text
     assert "TCK-1234" in text and "Nothing was written" in text
+    # the first thing it says: if this close-out was just done there is nothing left to do (a second call of one turn
+    # meets this refusal); the way for a ticket that only needs time keeps the closing date and emails nobody
+    assert text.index("nothing is left to do: check list_time_entries") < text.index("If the ticket only needs time")
     assert writes(mock_gorelo) == []
     assert ("GET", "/v1/time-entries") not in log(mock_gorelo)  # refused before the repeat check
+
+
+async def test_the_closed_ticket_refusal_gives_the_path_that_keeps_the_closing_date_with_the_tickets_closed_on(server, mock_gorelo):
+    on_all(mock_gorelo, status_id=STATUS_CLOSED, ticket=envelope(ticket_detail(STATUS_CLOSED, ClosedOn="2026-12-10T14:00:00Z")))
+    text = await call_tool_error(server, "close_out_ticket", BASE)
+    path = [
+        "do not call close_out_ticket: ask the user",
+        "update_ticket to an open status other than New with send_email=false",
+        "create_time_entry",
+        f"update_ticket back to status_id={STATUS_CLOSED} with closed_on=2026-12-10T14:00:00Z",
+        "keeps the closing date and emails nobody",
+        "Reopen it and call close_out_ticket only when it should count as closed today",
+    ]
+    positions = [text.index(step) for step in path]
+    assert positions == sorted(positions)
+    assert "then call close_out_ticket again" not in text and "OTHER work" not in text
+    assert text.endswith("Nothing was written")
+    assert len(text) < 800 and EM_DASH not in text and EN_DASH not in text
+    assert writes(mock_gorelo) == []
+
+
+async def test_the_closed_ticket_refusal_says_where_to_read_closed_on_when_the_ticket_has_none(server, mock_gorelo):
+    on_all(mock_gorelo, status_id=STATUS_CLOSED)  # ticket_detail carries no ClosedOn
+    text = await call_tool_error(server, "close_out_ticket", BASE)
+    assert "closed_on set to the ticket's ClosedOn (get_ticket)" in text and "closed_on=None" not in text
 
 
 async def test_any_status_with_the_closed_base_status_counts_as_closed(server, mock_gorelo):
@@ -421,6 +471,9 @@ async def test_a_repeat_with_the_same_user_and_start_is_refused(server, mock_gor
     on_all(mock_gorelo, existing=[time_entry(500, StartedOn="2026-12-18T14:00:00+00:00")])
     text = await call_tool_error(server, "close_out_ticket", BASE)
     assert "user 9201 already has time entry 500" in text and "would log the time twice" in text and "Nothing was written" in text
+    # a second call of one turn lands here: the same work is checked first and only what is missing is done
+    assert "If it is the same work, check list_ticket_comments and get_ticket first and do only what is missing" in text
+    assert "if it is other work, give a different start (started_on)" in text
     assert writes(mock_gorelo) == []
 
 
@@ -730,7 +783,7 @@ async def test_a_firewall_block_of_the_note_post_after_the_time_entry_says_what_
     assert "Gorelo's web firewall blocked the private note (HTTP 403" in text and "the private note was not saved" in text
     assert "which part of note the firewall may object to." in text and "cause is not known" in text
     assert f"Done: time entry {ENTRY_ID}, 1.0 h." in text and "Not done: private note, status change." in text
-    assert "Next: do not call close_out_ticket again; post the note, reworded if the user agrees, with create_ticket_comment, then set the status with update_ticket." in text
+    assert "Next: do not call close_out_ticket again; post the note, reworded if the user agrees, with create_ticket_comment, then set the status with update_ticket (status_id=4)." in text
     assert "Reword it (onboot" not in text and "repeat the call" not in text
     assert_no_invitation(text)
     assert writes(mock_gorelo) == [("POST", "/v1/time-entries"), ("POST", f"{TICKET_PATH}/comments")]
@@ -743,7 +796,7 @@ async def test_a_firewall_block_of_the_status_patch_names_update_ticket(server, 
     assert "Gorelo's web firewall blocked the status change (HTTP 403" in text and "the status change was not saved" in text
     assert "there is no text of this step to reword" in text and "which part of" not in text
     assert f"Done: time entry {ENTRY_ID}, 1.0 h, private note {COMMENT_ID}." in text
-    assert "Next: do not call close_out_ticket again; set the status with update_ticket." in text
+    assert "Next: do not call close_out_ticket again; set the status with update_ticket (status_id=4)." in text
     assert_no_invitation(text)
     assert writes(mock_gorelo) == [("POST", "/v1/time-entries"), ("POST", f"{TICKET_PATH}/comments"), ("PATCH", TICKET_PATH)]
 
@@ -879,3 +932,119 @@ async def test_another_users_row_with_a_readable_owner_is_still_skipped(server, 
     on_all(mock_gorelo, existing=[time_entry(500, User={"Id": 9999, "Name": "Sam"}, StartedOn=None)])
     result = await call_tool(server, "close_out_ticket", BASE)
     assert result["completed"] == ["time_entry", "note", "status"]
+
+
+# --------------------------------------------------------------------------
+# After a stop, the by-hand status change carries the status_id and the send_email value of the stopped call
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "send, shown",
+    [(False, "(status_id=4, send_email=false)"), (True, "(status_id=4, send_email=true)"), (None, "(status_id=4)")],
+    ids=["false", "true", "not-given"],
+)
+@pytest.mark.parametrize("step", ["time_entry", "note", "status"])
+async def test_next_carries_the_status_id_and_the_send_email_of_the_stopped_call(server, mock_gorelo, step, send, shown):
+    on_all(mock_gorelo, **{ROUTE_OF[step]: error_envelope(409, [("070901", "No.")])})
+    args = {**BASE, "send_email": send} if send is not None else BASE
+    text = await call_tool_error(server, "close_out_ticket", args)
+    assert f"set the status with update_ticket {shown}" in next_of(text)
+    if send is None:
+        assert "send_email" not in next_of(text)  # nothing is said about it when it was not given
+
+
+async def test_next_carries_the_other_status_id_too(server, mock_gorelo):
+    on_all(mock_gorelo, post_comment=error_envelope(409, [("070901", "No.")]))
+    text = await call_tool_error(server, "close_out_ticket", {**BASE, "status_id": STATUS_SOLVED, "send_email": False})
+    assert "then set the status with update_ticket (status_id=3, send_email=false)." in next_of(text)
+
+
+# --------------------------------------------------------------------------
+# A stop after the time entry was logged keeps the warning and the note of that entry, and the repeat and Closed refusals
+# --------------------------------------------------------------------------
+
+LOST_LINE_WARNING = "service line 12 was sent but the entry reads back with no service line"
+NO_LINE_NOTE = "The entry has no service line and bills at the billing role's default rate."
+READ_BACK_FAILED = "the write succeeded; re-reading it failed"
+STOP_AFTER_THE_ENTRY = {"note": "post_comment", "status": "patch"}
+
+
+@pytest.mark.parametrize("step", ["note", "status"])
+@pytest.mark.parametrize(
+    "extra, entry_routes, key, fragment",
+    [
+        ({"service_line_id": 12}, {"get_entry": envelope(time_entry(ServiceLine=None))}, "warning", LOST_LINE_WARNING),
+        ({}, {"get_entry": envelope(time_entry(ServiceLine=None))}, "note", NO_LINE_NOTE),
+        ({}, {"get_entry": error_envelope(500, [("070500", "Internal error")])}, "warning", READ_BACK_FAILED),
+    ],
+    ids=["line-lost", "no-service-line", "read-back-failed"],
+)
+async def test_a_stop_after_the_time_entry_carries_its_warning_or_note_after_done(
+    server, mock_gorelo, step, extra, entry_routes, key, fragment
+):
+    on_all(mock_gorelo, **entry_routes, **{STOP_AFTER_THE_ENTRY[step]: error_envelope(409, [("070901", "No.")])})
+    text = await call_tool_error(server, "close_out_ticket", {**BASE, **extra})
+    assert f"stopped at step {2 if step == 'note' else 3} of 3" in text
+    assert f"Done: time entry {ENTRY_ID}" in text
+    sentence = f"Time entry {key}: "
+    assert sentence in text and fragment in text[text.index(sentence):]
+    assert text.index("Done: time entry") < text.index(sentence) < text.index("Not done:")
+    assert_no_invitation(text)
+
+
+@pytest.mark.parametrize("step", ["note", "status"])
+async def test_a_stop_after_a_clean_time_entry_adds_no_warning_or_note(server, mock_gorelo, step):
+    on_all(mock_gorelo, **{STOP_AFTER_THE_ENTRY[step]: error_envelope(409, [("070901", "No.")])})
+    text = await call_tool_error(server, "close_out_ticket", BASE)
+    assert "Time entry warning" not in text and "Time entry note" not in text
+    assert f"Done: time entry {ENTRY_ID}, 1.0 h" in text
+
+
+@pytest.mark.parametrize(
+    "send, shown",
+    [(False, "(status_id=4, send_email=false)"), (None, "(status_id=4)")],
+    ids=["send-email-false", "not-given"],
+)
+async def test_the_refusal_of_a_repeat_carries_the_status_id_and_the_send_email_of_the_call(server, mock_gorelo, send, shown):
+    on_all(mock_gorelo, existing=[time_entry(500, StartedOn="2026-12-18T14:00:00+00:00")])
+    args = {**BASE, "send_email": send} if send is not None else BASE
+    text = await call_tool_error(server, "close_out_ticket", args)
+    assert f"update_ticket for the status {shown})" in text
+    assert ("send_email" in text.split("update_ticket for the status")[1]) == (send is not None)
+    assert writes(mock_gorelo) == []
+
+
+async def test_a_closed_ticket_without_a_client_says_gorelo_refuses_time_on_it_and_gives_no_reopen_path(server, mock_gorelo):
+    on_all(mock_gorelo, status_id=STATUS_CLOSED, ticket=envelope(ticket_detail(STATUS_CLOSED, ClientId=None)))
+    text = await call_tool_error(server, "close_out_ticket", BASE)
+    assert "already Closed" in text and "TCK-1234" in text
+    assert "Gorelo refuses time on a ticket without a client" in text
+    assert "update_ticket" not in text and "create_time_entry" not in text and "Reopen" not in text
+    assert text.endswith("Nothing was written") and EM_DASH not in text and EN_DASH not in text
+    assert writes(mock_gorelo) == []
+
+
+async def test_a_closed_ticket_with_a_client_still_gets_the_reopen_path(server, mock_gorelo):
+    on_all(mock_gorelo, status_id=STATUS_CLOSED)
+    text = await call_tool_error(server, "close_out_ticket", BASE)
+    assert "update_ticket to an open status other than New" in text and "without a client" not in text
+
+
+async def test_the_next_line_asks_to_fix_what_is_named_above_when_gorelo_refused_an_input(server, mock_gorelo):
+    on_all(mock_gorelo, post_entry=error_envelope(400, [("070101", "Body is not valid.", "Body")]))
+    text = await call_tool_error(server, "close_out_ticket", BASE)
+    assert "log the time with create_time_entry (fix what is named above)" in next_of(text)
+
+
+def test_the_next_line_does_not_ask_to_fix_anything_after_a_rate_limit_or_a_connection_never_made():
+    from gorelo_client import GoreloAPIError
+    from tools.closeout import _stopped
+
+    steps = ["time_entry", "note", "status"]
+    for err in (
+        GoreloAPIError("slow down", status=429, op_key="POST /v1/time-entries", kind="rate_limit"),
+        GoreloAPIError("no route", op_key="POST /v1/time-entries", kind="transport"),
+    ):
+        text = str(_stopped(err, position=1, total=3, step="time_entry", steps=steps, done=[], advice=None))
+        assert "fix what is named above" not in text and "log the time with create_time_entry, then" in text

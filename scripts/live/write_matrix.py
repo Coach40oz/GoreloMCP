@@ -453,6 +453,7 @@ Live requests per area (method and spec path, in the order they are sent; the te
         GET /v1/invoices/{invoiceId}/pdf  # export_invoice_pdf: an export event on the test invoice
         GET /v1/invoices/{invoiceId}  # get_invoice again: still a Draft, else the area stops and leaves it
         GET /v1/invoices  # delete_invoice finds the invoice by its Number
+        GET /v1/invoices/{invoiceId}  # delete_invoice reads it again by its id before the DELETE
         DELETE /v1/invoices/{invoiceId}  # Draft: deleted (no longer listed); the answer says StatusId 6
         GET /v1/invoices  # list_invoices: no longer listed
         POST /v1/invoices  # create_invoice: a second Draft with display_number <run id>-A
@@ -546,6 +547,7 @@ Live requests per area (method and spec path, in the order they are sent; the te
         GET /v1/invoices/{invoiceId}  # create_approved_invoice reads the invoice back
         GET /v1/invoices/{invoiceId}  # get_invoice: ExternalId set (the push to accounting); repeated every 5 s until it is
         GET /v1/invoices  # delete_invoice finds the invoice by its Number
+        GET /v1/invoices/{invoiceId}  # delete_invoice reads it again by its id before the DELETE
         DELETE /v1/invoices/{invoiceId}  # Approved: voided (stays listed); the answer says StatusId 4
         GET /v1/invoices/{invoiceId}  # get_invoice: Status.Id 4
         GET /v1/invoices  # list_invoices: still listed, as Void
@@ -626,6 +628,7 @@ Live requests per area (method and spec path, in the order they are sent; the te
         GET /v1/invoices/{invoiceId}
         GET /v1/invoices/{invoiceId}  # get_invoice: still a Draft
         GET /v1/invoices  # delete_invoice finds the invoice by its Number
+        GET /v1/invoices/{invoiceId}  # delete_invoice reads it again by its id before the DELETE
         DELETE /v1/invoices/{invoiceId}  # Draft: deleted
         GET /v1/taxes  # the tax probe: list_taxes
         POST /v1/items  # create_item: a product taxed at the first rate above 0
@@ -635,6 +638,7 @@ Live requests per area (method and spec path, in the order they are sent; the te
         GET /v1/invoices/{invoiceId}
         GET /v1/invoices/{invoiceId}  # a fresh get_invoice: which TaxId and tax amount Gorelo applied
         GET /v1/invoices  # delete_invoice finds the invoice by its Number
+        GET /v1/invoices/{invoiceId}  # delete_invoice reads it again by its id before the DELETE
         DELETE /v1/invoices/{invoiceId}
         DELETE /v1/items/{itemId}  # delete_item
     contracts (--with-contracts):

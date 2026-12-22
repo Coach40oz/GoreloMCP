@@ -220,6 +220,7 @@ from tools._common import (
     require_confirm,
     utc_iso,
 )
+from tools._locks import record_lock
 
 LIST_OP = "GET /v1/clients"
 GET_OP = "GET /v1/clients/{clientId}"
@@ -1406,43 +1407,47 @@ async def update_client(
     )
     saved_ids = [identifier for identifier, _ in saved]
     before: dict[int, _CustomField] = {}
-    if entries:  # a plain update sends no GET; a custom field is only written after the client was read
-        before = await _read_custom_fields_before(ctx, cid)
-        _refuse_unknown_custom_fields(before, saved, cleared, cid)
-    answer_problem = None
-    try:
-        data = await client_of(ctx).patch(
-            UPDATE_OP, path_params={"clientId": cid}, json_body=body, tool="update_client"
-        )
-    except GoreloAPIError as err:
-        # A 2xx answer with no Gorelo envelope in it is no refusal: the custom fields are still read and checked below
-        answer_problem = _unreadable_patch_answer(err) if entries else None
-        if answer_problem is None:
-            relabelled = _relabel_custom_property_errors(err, saved_ids, cleared)
-            if entries and relabelled.write_unconfirmed:
-                # a timeout, a connection error, a 5xx or a 3xx: the update may have been applied and the failure says nothing
-                # about the custom fields, so the error lists what they held before (a 4xx or a failure envelope is
-                # Gorelo saying that nothing was applied, and stays as it is)
-                raise _unconfirmed_patch_error(before, relabelled, [*saved_ids, *cleared], cid) from err
-            if relabelled is err:
-                raise
-            raise relabelled from err
-        data = None
-    if not entries:
-        return _with_clear_warning(expect_object(data, UPDATE_OP, tool="update_client"), clearing)
-    # After any 2xx PATCH the custom fields are checked on a second read of the client, which has the rendering of the
-    # first one, whatever the PATCH answer looks like: that answer is another rendering, and one that cannot be used
-    # is one more problem in the error, not a stop (the read before holds values that would otherwise be lost). The
-    # record that is returned is the second read.
-    answer_problem = answer_problem or _unusable_patch_answer(data)
-    try:
-        after_record, after = await _read_custom_fields_after(ctx, cid)
-    except _AfterReadFailed as failed:
-        raise _unchecked_error(before, failed.why, [*saved_ids, *cleared], answer_problem, cid) from failed.__cause__
-    unread = _confirm_custom_properties(after, before, saved, cleared, cid, answer_problem)
-    if unread:
-        after_record["warning"] = _unread_warning(unread)
-    return _with_clear_warning(after_record, clearing)
+    async with record_lock("client", cid):
+        if entries:  # a plain update sends no GET; a custom field is only written after the client was read
+            before = await _read_custom_fields_before(ctx, cid)
+            _refuse_unknown_custom_fields(before, saved, cleared, cid)
+        answer_problem = None
+        try:
+            data = await client_of(ctx).patch(
+                UPDATE_OP, path_params={"clientId": cid}, json_body=body, tool="update_client"
+            )
+        except GoreloAPIError as err:
+            # A 2xx answer with no Gorelo envelope in it is no refusal: the custom fields are still read and
+            # checked below
+            answer_problem = _unreadable_patch_answer(err) if entries else None
+            if answer_problem is None:
+                relabelled = _relabel_custom_property_errors(err, saved_ids, cleared)
+                if entries and relabelled.write_unconfirmed:
+                    # a timeout, a connection error, a 5xx or a 3xx: the update may have been applied and the failure says nothing
+                    # about the custom fields, so the error lists what they held before (a 4xx or a failure envelope is
+                    # Gorelo saying that nothing was applied, and stays as it is)
+                    raise _unconfirmed_patch_error(before, relabelled, [*saved_ids, *cleared], cid) from err
+                if relabelled is err:
+                    raise
+                raise relabelled from err
+            data = None
+        if not entries:
+            return _with_clear_warning(expect_object(data, UPDATE_OP, tool="update_client"), clearing)
+        # After any 2xx PATCH the custom fields are checked on a second read of the client, which has the rendering
+        # of the first one, whatever the PATCH answer looks like: that answer is another rendering, and one that
+        # cannot be used is one more problem in the error, not a stop (the read before holds values that would
+        # otherwise be lost). The record that is returned is the second read.
+        answer_problem = answer_problem or _unusable_patch_answer(data)
+        try:
+            after_record, after = await _read_custom_fields_after(ctx, cid)
+        except _AfterReadFailed as failed:
+            raise _unchecked_error(
+                before, failed.why, [*saved_ids, *cleared], answer_problem, cid
+            ) from failed.__cause__
+        unread = _confirm_custom_properties(after, before, saved, cleared, cid, answer_problem)
+        if unread:
+            after_record["warning"] = _unread_warning(unread)
+        return _with_clear_warning(after_record, clearing)
 
 
 @gorelo_tool(toolset="core", kind="read", ops=[LOCATIONS_OP], field_map=LOCATIONS_FIELD_MAP)
@@ -1879,29 +1884,30 @@ async def update_client_location(
     client = client_of(ctx)
     current: list[int] = []
     dropped: list[int] = []
-    if values["billing_contact_ids"] is not None:
-        # the read before the write: the list is replaced whole, and a contact left off also leaves the client's contracts
-        before = await client.get_one(
-            LOCATION_GET_OP, path_params={"clientId": cid, "locationId": lid}, tool="update_client_location"
+    async with record_lock("location", lid):
+        if values["billing_contact_ids"] is not None:
+            # the read before the write: the list is replaced whole, and a contact left off also leaves the client's contracts
+            before = await client.get_one(
+                LOCATION_GET_OP, path_params={"clientId": cid, "locationId": lid}, tool="update_client_location"
+            )
+            current = _billing_ids_of(
+                expect_object(before, LOCATION_GET_OP, tool="update_client_location"), LOCATION_GET_OP, "update_client_location"
+            )
+            dropped = _billing_plan(current, values["billing_contact_ids"], removes)
+        data = await client.patch(
+            LOCATION_UPDATE_OP,
+            path_params={"clientId": cid, "locationId": lid},
+            json_body=body,
+            tool="update_client_location",
         )
-        current = _billing_ids_of(
-            expect_object(before, LOCATION_GET_OP, tool="update_client_location"), LOCATION_GET_OP, "update_client_location"
+        written = _location_answer(data, LOCATION_UPDATE_OP, "update_client_location")
+        result = await reread_after_write(
+            ctx, LOCATION_GET_OP, path_params={"clientId": cid, "locationId": lid},
+            tool="update_client_location", written_id=written,
         )
-        dropped = _billing_plan(current, values["billing_contact_ids"], removes)
-    data = await client.patch(
-        LOCATION_UPDATE_OP,
-        path_params={"clientId": cid, "locationId": lid},
-        json_body=body,
-        tool="update_client_location",
-    )
-    written = _location_answer(data, LOCATION_UPDATE_OP, "update_client_location")
-    result = await reread_after_write(
-        ctx, LOCATION_GET_OP, path_params={"clientId": cid, "locationId": lid},
-        tool="update_client_location", written_id=written,
-    )
-    if values["billing_contact_ids"] is None:
-        return result
-    return _billing_note(result, current, values["billing_contact_ids"], dropped)
+        if values["billing_contact_ids"] is None:
+            return result
+        return _billing_note(result, current, values["billing_contact_ids"], dropped)
 
 
 def _location_clear_list(clear_fields: list[str] | None) -> list[str]:

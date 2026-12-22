@@ -2,7 +2,7 @@
 
 Conversation types are 1 Public, 2 Private, 3 Side Conversation, 4 Approval. A comment defaults
 to Private and emails nobody. A Public comment emails the ticket contact and its secondary contacts, a comment
-posted into a side conversation emails its recipients and a comment posted into an approval emails the approver.
+posted into a side conversation emails its recipients and a comment posted into an approval emails its approvers.
 Creating a side conversation or an approval sends nothing by itself.
 
 send_email (contract 732a9fee8c84): Gorelo defaults it to true. Published text of CreateCommentCommand.SendEmail: send
@@ -112,6 +112,7 @@ from tools._common import (
     require_confirm,
     utc_iso,
 )
+from tools._locks import record_lock
 from tools._ticket_ref import TICKET_LIST_OP, call_with_ticket
 
 TOOLSET = "tickets"
@@ -549,7 +550,7 @@ async def create_ticket_comment(
     ] = None,
 ) -> dict:
     """Add a comment to a ticket and return it.
-    Who is emailed: private (default) nobody; public the ticket contact and secondary contacts; side_conversation that conversation's recipients; approval the approver. Tell the user who before posting anything not private. send_email=false posts a non-private comment without that comment's own email; technicians are still notified and automation rules may still email. A backdated comment (created_on) emails nobody. Only a private note can be edited (update_ticket_comment) or deleted (delete_ticket_comment, when deletes are enabled). If the read-back fails the result is {Id, warning}: it WAS posted, do not post it again (a repeat re-sends any email).
+    Who is emailed: private (default) nobody; public the ticket contact and secondary contacts; side_conversation that conversation's recipients; approval its approvers. Tell the user who before posting anything not private. send_email=false posts a non-private comment without that comment's own email; technicians are still notified and automation rules may still email. A backdated comment (created_on) emails nobody. Only a private note can be edited (update_ticket_comment) or deleted (delete_ticket_comment, when deletes are enabled). If the read-back fails the result is {Id, warning}: it WAS posted, do not post it again (a repeat re-sends any email).
     """
     text = _required_text("body", body)
     type_id = _post_type_id(conversation_type)
@@ -931,19 +932,20 @@ async def update_ticket_comment(
                 raise _edit_refusal(err) from err
             raise
 
-    ticket, (written, expected) = await call_with_ticket(client, ticket_id, edit, tool="update_ticket_comment")
-    ids = {"ticketId": ticket, "commentId": comment}
-    answered = expect_object(written, UPDATE_COMMENT, tool="update_ticket_comment")
-    answered_id = answered.get("Id")
-    if not isinstance(answered_id, str) or answered_id.strip().lower() != comment:
-        raise _unconfirmed(f"the answer does not carry the Id of the edited comment (got {describe_value(answered_id)})")
-    record = await reread_after_write(
-        ctx, GET_COMMENT, path_params=ids, tool="update_ticket_comment", written_id=comment
-    )
-    if expected is not None and "warning" not in record:
-        if not _shows_files(record.get("Attachments"), expected):
-            raise _unconfirmed("the comment read after the edit does not show the files that were asked for")
-    return record
+    async with record_lock("comment", comment):
+        ticket, (written, expected) = await call_with_ticket(client, ticket_id, edit, tool="update_ticket_comment")
+        ids = {"ticketId": ticket, "commentId": comment}
+        answered = expect_object(written, UPDATE_COMMENT, tool="update_ticket_comment")
+        answered_id = answered.get("Id")
+        if not isinstance(answered_id, str) or answered_id.strip().lower() != comment:
+            raise _unconfirmed(f"the answer does not carry the Id of the edited comment (got {describe_value(answered_id)})")
+        record = await reread_after_write(
+            ctx, GET_COMMENT, path_params=ids, tool="update_ticket_comment", written_id=comment
+        )
+        if expected is not None and "warning" not in record:
+            if not _shows_files(record.get("Attachments"), expected):
+                raise _unconfirmed("the comment read after the edit does not show the files that were asked for")
+        return record
 
 
 @gorelo_tool(toolset=TOOLSET, kind="destructive", ops=[DELETE_COMMENT, TICKET_LIST_OP], field_map=TICKET_FIELD)
@@ -987,7 +989,7 @@ async def list_ticket_conversations(
     ctx: Context,
     ticket_id: Annotated[str | StrictId, Field(description=TICKET_ID_DOC)],
 ) -> dict:
-    """List a ticket's conversations in one call: the Public and Private main thread (null Id) plus each side conversation and approval, whose Id is the conversation_id for comments or the approval_id for get_ticket_approval. Approval status is not listed."""
+    """List a ticket's conversations in one call: the Public and Private main thread (null Id) plus each side conversation and approval, whose Id is the conversation_id for comments or the approval_id for get_ticket_approval. Approval status is not listed. An approval's Email is only its first approver."""
     client = client_of(ctx)
     _, items = await call_with_ticket(
         client,

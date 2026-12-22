@@ -10,8 +10,7 @@ Tools:
     update_invoice           write        GET, PATCH /v1/invoices/{invoiceId}, GET /v1/taxes (no_tax only); never sends StatusId
     approve_invoice          destructive  GET, PATCH /v1/invoices/{invoiceId}; sends StatusId 5 and nothing else
     export_invoice_pdf       write        GET /v1/invoices/{invoiceId}/pdf
-    delete_invoice           destructive  GET /v1/invoices (by invoice_number) or GET /v1/invoices/{invoiceId} (by invoice_id),
-                                          DELETE /v1/invoices/{invoiceId}
+    delete_invoice           destructive  GET /v1/invoices (invoice_number only), GET, DELETE /v1/invoices/{invoiceId}
     list_payments            read         GET /v1/payments
     get_payment              read         GET /v1/payments/{paymentId}
 
@@ -90,7 +89,8 @@ Before 2026-10-02 Gorelo had no create endpoint and no GET by id. The PDF export
 export event on the invoice, so export_invoice_pdf is kind "write", never "read". The PDF is a raw file download read
 with GoreloClient.get_binary under a 5 MB cap and handed to the model as a FastMCP ToolResult: a short text summary
 plus the PDF as an embedded file. delete_invoice is the "invoice void" gate: it looks the invoice up by its number,
-requires exactly one match whose status is the expected one, and only then sends the DELETE (a Draft invoice is
+requires exactly one match whose status is the expected one, reads the invoice by its id and checks the status again
+inside the invoice lock, and only then sends the DELETE (a Draft invoice is
 deleted and no longer listed, an Approved invoice is voided and stays listed; the published text says no more than
 that, so the tool promises no more). What it reports comes from the StatusId of Gorelo's answer (DeleteInvoiceResult:
 6 Deleted for a Draft, 4 Void for an Approved invoice) and never from the status the caller expected: that holds for
@@ -136,6 +136,7 @@ from tools._common import (
     summary_rows,
     utc_iso,
 )
+from tools._locks import record_lock
 
 LIST_OP = "GET /v1/invoices"
 # view="summary" of list_invoices: the identifying, date and money fields of InvoiceModel, in this order (no template ids, payment
@@ -874,7 +875,7 @@ async def create_invoice(
     display_number: Annotated[str | None, Field(description=DISPLAY_NUMBER_TEXT)] = None,
 ) -> dict:
     """Create a DRAFT invoice for a client from catalog items and return it with its lines and totals.
-    A Draft is not pushed to accounting or sent to anyone (approve: create_approved_invoice, when enabled).
+    A Draft is not pushed to accounting or sent to anyone (approve it: approve_invoice, when enabled).
     Unset price, cost and COA code use the item's; unset tax is Gorelo's default (item's, else tenant's; client's first with advanced tax).
     display_number: omitted, the next automatic number is used; blank, outer spaces or over 100 characters are refused before any request. An invoice with one has no Number: find it with list_invoices(query=), not number=.
     Fix a Draft with update_invoice; deleting one (delete_invoice, when deletes are enabled, by invoice_id) leaves a custom display_number taken for good. If the result is {Id, warning} the draft exists: do not create it again (get_invoice). After a "did not confirm" error check list_invoices for the client (newest first) before creating it again.
@@ -1212,18 +1213,21 @@ async def delete_invoice(
     )
     client = client_of(ctx)
     if number is not None:
+        # the number is resolved to the invoice's GUID first, so that the lock is the one approve_invoice and update_invoice take
         page = await client.get_page(
             LIST_OP, query={"Number": str(number)}, page_size=LOOKUP_PAGE_SIZE, tool="delete_invoice"
         )
-        target = _the_invoice_to_remove(page, number, expected_status)
-    else:
+        invoice_guid = _the_invoice_to_remove(page, number, expected_status)
+    # the status is read and checked again inside the lock, so a call that approves the invoice at the same moment is not overtaken
+    async with record_lock("invoice", invoice_guid):
         data = await client.get_one(GET_OP, path_params={"invoiceId": invoice_guid}, tool="delete_invoice")
         target = _the_invoice_read_to_remove(data, invoice_guid, expected_status)
-    data = await client.delete(DELETE_OP, path_params={"invoiceId": target}, tool="delete_invoice")
-    record = expect_object(data, DELETE_OP, tool="delete_invoice")
-    # previous_status comes from the answer (via _delete_report), never from expected_status
-    asked = {"invoice_number": number} if number is not None else {"invoice_id": target}
-    return {**record, **asked, **_delete_report(record, number, expected_status, target)}
+        data = await client.delete(DELETE_OP, path_params={"invoiceId": target}, tool="delete_invoice")
+        record = expect_object(data, DELETE_OP, tool="delete_invoice")
+        # the answer is checked inside the lock too: a call waiting on this invoice is stopped when the answer is unusable
+        # previous_status comes from the answer (via _delete_report), never from expected_status
+        asked = {"invoice_number": number} if number is not None else {"invoice_id": target}
+        return {**record, **asked, **_delete_report(record, number, expected_status, target)}
 
 
 # --------------------------------------------------------------------------
@@ -1780,57 +1784,60 @@ async def update_invoice(
             "invoice_email_template_id, branding_theme_id, display_number, update_lines, add_lines, remove_line_ids or "
             "clear_fields"
         )
-    record = await _invoice_open_for_change(ctx, "update_invoice", invoice_guid, verb="changes")
-    if "DisplayNumber" in body and _invoice_status_id(record) != DRAFT_STATUS_ID:
-        # Published text of UpdateInvoiceCommand.DisplayNumber: "Can be changed only while the invoice is a Draft (sending its
-        # current number on any status changes nothing)." What Gorelo does with a DIFFERENT number on another status is not
-        # published and was not measured. The tool refuses any display_number on a non-Draft invoice (the current number too,
-        # which the published text says changes nothing) before any write, instead of guessing
-        read = INVOICE_STATUSES.get(_invoice_status_id(record), "an unknown status")
-        raise ValueError(
-            f"display_number: invoice {_invoice_name(record)} has status {read} (id {_invoice_status_id(record)}); Gorelo "
-            "changes the invoice number only while the invoice is a Draft. Omit display_number to change the other "
-            "fields. Nothing was changed."
+    async with record_lock("invoice", invoice_guid):
+        record = await _invoice_open_for_change(ctx, "update_invoice", invoice_guid, verb="changes")
+        if "DisplayNumber" in body and _invoice_status_id(record) != DRAFT_STATUS_ID:
+            # Published text of UpdateInvoiceCommand.DisplayNumber: "Can be changed only while the invoice is a Draft (sending its
+            # current number on any status changes nothing)." What Gorelo does with a DIFFERENT number on another status is not
+            # published and was not measured. The tool refuses any display_number on a non-Draft invoice (the current number too,
+            # which the published text says changes nothing) before any write, instead of guessing
+            read = INVOICE_STATUSES.get(_invoice_status_id(record), "an unknown status")
+            raise ValueError(
+                f"display_number: invoice {_invoice_name(record)} has status {read} (id {_invoice_status_id(record)}); Gorelo "
+                "changes the invoice number only while the invoice is a Draft. Omit display_number to change the other "
+                "fields. Nothing was changed."
+            )
+        if start is not None or due is not None:
+            _header_dates(record, invoice_date, due_date)
+        # the lines are read only when a line parameter is given: a header-only update must not depend on them
+        no_tax_id = None
+        no_tax_where = [
+            *(f"update_lines[{n}]" for n in _no_tax_positions(update_lines)),
+            *(f"add_lines[{n}]" for n in _no_tax_positions(add_lines)),
+        ]
+        if no_tax_where:  # resolved once, after the status check and before the write
+            no_tax_id = await _resolve_no_tax(ctx, "update_invoice", no_tax_where[0])
+            line_request = _line_request(update_lines, add_lines, remove_line_ids, no_tax_id)
+        lines = _plan_lines(_current_lines(record), line_request) if line_request is not None else None
+        if lines is not None:
+            body["LineItems"] = lines
+        if "StatusId" in body:  # unreachable by construction (UPDATE_FIELDS has no StatusId); a guard, not a feature
+            raise ValueError("update_invoice cannot change the status; use approve_invoice (when enabled) to approve")
+        client = client_of(ctx)
+        answer = await client.patch(UPDATE_OP, path_params={"invoiceId": invoice_guid}, json_body=body, tool="update_invoice")
+        changed = expect_object(answer, UPDATE_OP, tool="update_invoice")
+        read_back = await reread_after_write(
+            ctx, GET_OP, path_params={"invoiceId": invoice_guid}, tool="update_invoice", written_id=invoice_guid
         )
-    if start is not None or due is not None:
-        _header_dates(record, invoice_date, due_date)
-    # the lines are read only when a line parameter is given: a header-only update must not depend on them
-    no_tax_id = None
-    no_tax_where = [
-        *(f"update_lines[{n}]" for n in _no_tax_positions(update_lines)),
-        *(f"add_lines[{n}]" for n in _no_tax_positions(add_lines)),
-    ]
-    if no_tax_where:  # resolved once, after the status check and before the write
-        no_tax_id = await _resolve_no_tax(ctx, "update_invoice", no_tax_where[0])
-        line_request = _line_request(update_lines, add_lines, remove_line_ids, no_tax_id)
-    lines = _plan_lines(_current_lines(record), line_request) if line_request is not None else None
-    if lines is not None:
-        body["LineItems"] = lines
-    if "StatusId" in body:  # unreachable by construction (UPDATE_FIELDS has no StatusId); a guard, not a feature
-        raise ValueError("update_invoice cannot change the status; use approve_invoice (when enabled) to approve")
-    client = client_of(ctx)
-    answer = await client.patch(UPDATE_OP, path_params={"invoiceId": invoice_guid}, json_body=body, tool="update_invoice")
-    changed = expect_object(answer, UPDATE_OP, tool="update_invoice")
-    read_back = await reread_after_write(
-        ctx, GET_OP, path_params={"invoiceId": invoice_guid}, tool="update_invoice", written_id=invoice_guid
-    )
-    result = _final_record(changed, read_back)
-    problems = _update_problems(result, body, record if lines is not None else None)
-    if problems:
-        raise _unconfirmed_write(UPDATE_OP, f"the invoice does not show the change ({'; '.join(problems)})", "get_invoice")
-    if lines is not None:
-        result = _with_warning(result, _update_no_tax_warning(result, record, update_lines, add_lines, lines, no_tax_id))
-        result = _with_note(result, _no_tax_note(no_tax_id))
-    status_id = _invoice_status_id(result)
-    if status_id not in CHANGEABLE_STATUS_IDS:
-        shown = INVOICE_STATUSES.get(status_id, "an unknown status") if status_id is not None else "no readable status"
-        result = _with_note(
-            result,
-            f"The invoice shows {shown} after the change, not Draft or Submitted: it was Approved when the change "
-            "reached Gorelo, so the copy already pushed to the accounting system may not show this change. Check it "
-            "in the accounting system.",
-        )
-    return result
+        result = _final_record(changed, read_back)
+        problems = _update_problems(result, body, record if lines is not None else None)
+        if problems:
+            raise _unconfirmed_write(UPDATE_OP, f"the invoice does not show the change ({'; '.join(problems)})", "get_invoice")
+        if lines is not None:
+            result = _with_warning(result, _update_no_tax_warning(result, record, update_lines, add_lines, lines, no_tax_id))
+            result = _with_note(result, _no_tax_note(no_tax_id))
+        status_id = _invoice_status_id(result)
+        if status_id not in CHANGEABLE_STATUS_IDS:
+            shown = (
+                INVOICE_STATUSES.get(status_id, "an unknown status") if status_id is not None else "no readable status"
+            )
+            result = _with_note(
+                result,
+                f"The invoice shows {shown} after the change, not Draft or Submitted: it was Approved when the "
+                "change reached Gorelo, so the copy already pushed to the accounting system may not show this "
+                "change. Check it in the accounting system.",
+            )
+        return result
 
 
 def _update_no_tax_warning(
@@ -1913,30 +1920,31 @@ async def approve_invoice(
             "the client's contacts on its own (not verified for a manual approval). Nothing has been sent to Gorelo."
         ),
     )
-    await _invoice_open_for_change(ctx, "approve_invoice", invoice_guid, verb="approves")
-    answer = await client_of(ctx).patch(
-        UPDATE_OP, path_params={"invoiceId": invoice_guid}, json_body={"StatusId": APPROVED_STATUS_ID}, tool="approve_invoice"
-    )
-    changed = expect_object(answer, UPDATE_OP, tool="approve_invoice")
-    read_back = await reread_after_write(
-        ctx, GET_OP, path_params={"invoiceId": invoice_guid}, tool="approve_invoice", written_id=invoice_guid
-    )
-    result = _final_record(changed, read_back)
-    status_id = _invoice_status_id(result)
-    if status_id not in (APPROVED_STATUS_ID, PAID_STATUS_ID):
-        shown = INVOICE_STATUSES.get(status_id, "no usable status") if status_id is not None else "no usable status"
-        raise _unconfirmed_write(
-            UPDATE_OP, f"the invoice shows {shown}, expected Approved or Paid after approving", "get_invoice"
+    async with record_lock("invoice", invoice_guid):
+        await _invoice_open_for_change(ctx, "approve_invoice", invoice_guid, verb="approves")
+        answer = await client_of(ctx).patch(
+            UPDATE_OP, path_params={"invoiceId": invoice_guid}, json_body={"StatusId": APPROVED_STATUS_ID}, tool="approve_invoice"
         )
-    if status_id == PAID_STATUS_ID:
-        result = {
-            **result,
-            "note": (
-                "Status is Paid, not Approved: Gorelo records an approved invoice whose total is 0 as Paid. "
-                "Check Total and AmountDue."
-            ),
-        }
-    return result
+        changed = expect_object(answer, UPDATE_OP, tool="approve_invoice")
+        read_back = await reread_after_write(
+            ctx, GET_OP, path_params={"invoiceId": invoice_guid}, tool="approve_invoice", written_id=invoice_guid
+        )
+        result = _final_record(changed, read_back)
+        status_id = _invoice_status_id(result)
+        if status_id not in (APPROVED_STATUS_ID, PAID_STATUS_ID):
+            shown = INVOICE_STATUSES.get(status_id, "no usable status") if status_id is not None else "no usable status"
+            raise _unconfirmed_write(
+                UPDATE_OP, f"the invoice shows {shown}, expected Approved or Paid after approving", "get_invoice"
+            )
+        if status_id == PAID_STATUS_ID:
+            result = {
+                **result,
+                "note": (
+                    "Status is Paid, not Approved: Gorelo records an approved invoice whose total is 0 as Paid. "
+                    "Check Total and AmountDue."
+                ),
+            }
+        return result
 
 
 # --------------------------------------------------------------------------

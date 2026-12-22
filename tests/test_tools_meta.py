@@ -390,8 +390,9 @@ async def test_every_core_tool_and_parameter_description_stays_within_the_size_l
 # text of set_alert_status and the `version` of health_check. The limit is that plus about 1 percent, rounded up to the next 100.
 # For 1.7.3 the group measures 63_673 bytes: the two contact tag writes, the paging parameters of list_agent_apps and list_agent_patches
 # and the list_contact_tags text. The limit is that plus about 1 percent, rounded up to the next 100.
-# For 2.0.0 (2026-12-21) the group measures 64_462 bytes: client_device_report (core, read) joined it and the derived titles left
-# it. The limit is that rounded up to the next 100 (64_500) plus about 1 percent.
+# For 2.0.0 the group measures 64_463 bytes: the derived titles left it. client_device_report, create_custom_asset and
+# update_custom_asset are in the core toolset but not among the 46 names in CORE_TOOLS, so this budget does not count them.
+# The limit is that rounded up to the next 100 (64_500) plus about 1 percent.
 CORE_BUDGET_BYTES = 65_200
 
 

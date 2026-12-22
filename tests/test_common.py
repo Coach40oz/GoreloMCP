@@ -2756,15 +2756,16 @@ def test_paged_result():
     page = Page(items=[{"Id": 1}, {"Id": 2}], next_cursor="c2", has_more=True, total_count=40, page_size=2)
     result = paged_result(page, {"query": "acme", "status_ids": None, "client_ids": [1, 2], "flag": False, "empty": ""})
     assert result == {
-        "items": [{"Id": 1}, {"Id": 2}],
         "count": 2,
         "total_count": 40,
         "has_more": True,
         "next_cursor": "c2",
         "page_size": 2,
         "filters": {"query": "acme", "client_ids": [1, 2], "flag": False, "empty": ""},
+        "items": [{"Id": 1}, {"Id": 2}],
     }
-    assert list(result) == ["items", "count", "total_count", "has_more", "next_cursor", "page_size", "filters"]
+    # items is the last key on purpose: a client that keeps only the first part of a long answer still sees the counts and has_more
+    assert list(result) == ["count", "total_count", "has_more", "next_cursor", "page_size", "filters", "items"]
 
 
 def test_paged_result_of_a_last_page():
@@ -2782,13 +2783,13 @@ def test_list_result():
 def test_all_result():
     done = AllResult(items=[{"Id": 1}, {"Id": 2}], total_count=2, complete=True, pages=1, count_mismatch=False)
     assert all_result(done, {"client_id": 7, "query": None}) == {
-        "items": [{"Id": 1}, {"Id": 2}],
         "count": 2,
         "total_count": 2,
         "truncated": False,
         "complete_scan": True,
         "count_mismatch": False,
         "filters": {"client_id": 7},
+        "items": [{"Id": 1}, {"Id": 2}],
     }
     cut = AllResult(items=[{"Id": 1}], total_count=9, complete=False, pages=1, count_mismatch=False)
     result = all_result(cut, None)
@@ -2816,15 +2817,16 @@ def test_an_explicit_truncated_overrides_the_computed_value_either_way():
 def test_an_explicit_truncated_changes_nothing_else_and_complete_scan_keeps_describing_the_scan():
     shown = all_result(DONE_SCAN, {"q": "x", "none": None}, truncated=True)
     assert shown == {
-        "items": [{"Id": 1}],
         "count": 1,
         "total_count": 1,
         "truncated": True,
         "complete_scan": True,  # everything was read, but not everything is shown
         "count_mismatch": False,
         "filters": {"q": "x"},
+        "items": [{"Id": 1}],
     }
-    assert list(shown) == ["items", "count", "total_count", "truncated", "complete_scan", "count_mismatch", "filters"]
+    # items is the last key on purpose: a client that keeps only the first part of a long answer still sees truncated
+    assert list(shown) == ["count", "total_count", "truncated", "complete_scan", "count_mismatch", "filters", "items"]
     assert all_result(CUT_SCAN, {}, truncated=False)["complete_scan"] is False
 
 

@@ -343,6 +343,12 @@ def _instant(text: str) -> datetime:
     return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
+CLIENT_FILTER_NOTE = (
+    "Uptime and External alerts carry no ClientId, so client_ids may leave them out here: before saying that a client has no other "
+    "alerts, call list_alerts with type_ids [1, 4] and no client_ids, and match UptimeId with list_uptime_checks."
+)
+
+
 @gorelo_tool(toolset="core", kind="read", ops=[LIST_OP], field_map=LIST_FIELD_MAP)
 async def list_alerts(
     ctx: Context,
@@ -421,7 +427,11 @@ async def list_alerts(
         cursor=non_empty("cursor", cursor),
         tool="list_alerts",
     )
-    return paged_result(page, filters)
+    result = paged_result(page, filters)
+    subject_given = filters["device_ids"] or filters["agent_asset_ids"] or filters["custom_asset_ids"]
+    if filters["client_ids"] and not subject_given and (types is None or 1 in types or 4 in types):
+        return {"note": CLIENT_FILTER_NOTE, **result}
+    return result
 
 
 # --------------------------------------------------------------------------

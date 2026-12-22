@@ -55,6 +55,7 @@ def _quiet_fastmcp_tracebacks():
 # 1.7.5 (display_number on three tools, delete_invoice by invoice_id, the display_number sentences of the five invoice tools):
 # measured 41185 bytes; the limit is that plus about 1 percent, rounded up to the next 100. After the second fix round of
 # 1.7.5 (the create_invoice description grew from 876 to 900 characters) it measures 41208 bytes: below the limit, so it stays.
+# 2.0.0: the three modules measure 41482 bytes; the limit still fits and stays.
 INVOICES_MODULE_BUDGET_BYTES = 41600
 
 INVOICES = "/v1/invoices"
@@ -922,6 +923,9 @@ async def test_the_guid_is_accepted_in_any_case_and_without_hyphens(server, mock
 
 def lookup(mock, rows, number=1042, **page):
     mock.on("GET", INVOICES, paged_envelope(rows, **page), query={"Number": str(number)})
+    # delete_invoice reads the invoice again by its id inside the lock (the number path too), and the read agrees with the row
+    if len(rows) == 1 and isinstance(rows[0], dict) and rows[0].get("Id"):
+        mock.on("GET", f"{INVOICES}/{rows[0]['Id']}", envelope(rows[0]))
 
 
 # What a refusal without confirm says would happen, by the status the caller expects. An Approved invoice has been pushed
@@ -979,10 +983,11 @@ async def test_a_draft_invoice_is_found_by_number_and_deleted_by_its_id(server, 
     result = await call_tool(
         server, "delete_invoice", {"invoice_number": 1042, "expected_status": "Draft", "confirm": True}
     )
-    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", INVOICES), ("DELETE", DELETE_PATH)]
-    first, second = mock_gorelo.requests
+    # the number is looked up, then the invoice is read again by its id inside the lock, then deleted
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", INVOICES), ("GET", DELETE_PATH), ("DELETE", DELETE_PATH)]
+    first, read, last = mock_gorelo.requests
     assert first.query == {"Number": "1042", "PageSize": "10"}  # nothing but the number: no status or client filter
-    assert second.query == {} and second.json is None
+    assert read.query == {} and last.query == {} and last.json is None
     assert result == {
         "Id": INVOICE_ID,
         "StatusId": 6,
@@ -1124,6 +1129,7 @@ async def test_no_text_of_delete_invoice_promises_that_a_delete_is_permanent(ser
         ),
         query={"Number": "1042"},
     )
+    mock_gorelo.on("GET", DELETE_PATH, envelope(invoice(1042, (1, "Draft"))))  # the read inside the lock, after the third lookup
     mock_gorelo.on("DELETE", DELETE_PATH, envelope({"Id": INVOICE_ID, "StatusId": 6}))
     texts["confirm refusal"] = await call_tool_error(server, "delete_invoice", args)  # no request at all
     texts["status refusal"] = await call_tool_error(server, "delete_invoice", {**args, "confirm": True})
@@ -1135,6 +1141,7 @@ async def test_no_text_of_delete_invoice_promises_that_a_delete_is_permanent(ser
 
 async def test_the_delete_goes_to_the_id_of_the_matching_row_in_canonical_form(server, mock_gorelo):
     lookup(mock_gorelo, [invoice(1042, (1, "Draft"), invoice_id=INVOICE_ID.upper().replace("-", ""))])
+    mock_gorelo.on("GET", DELETE_PATH, envelope(invoice(1042, (1, "Draft"))))  # the read inside the lock goes to the canonical id
     mock_gorelo.on("DELETE", DELETE_PATH, envelope({"Id": INVOICE_ID, "StatusId": 6}))
     await call_tool(server, "delete_invoice", {"invoice_number": 1042, "expected_status": "Draft", "confirm": True})
     assert mock_gorelo.calls("DELETE")[0].path == DELETE_PATH
@@ -1622,7 +1629,7 @@ def test_the_create_invoice_docstring_states_the_facts_the_model_must_know():
     assert doc.startswith("Create a DRAFT invoice for a client from catalog items and return it with its lines and totals.")
     assert "A Draft is not pushed to accounting or sent to anyone" in doc
     # the pointer to the approving tool was shortened in the second fix round of 1.7.5 to make room for the update_invoice advice
-    assert "(approve: create_approved_invoice, when enabled)" in doc
+    assert "(approve it: approve_invoice, when enabled)" in doc
     # the ids line ("client_id -> list_clients, ...") left the description in the 1.7.5 fix round: the parameter texts carry
     # the source of each id (see the parameter test below) and the 900 character cap leaves no room for both
     assert "client_id -> list_clients" not in doc
@@ -4265,11 +4272,11 @@ async def test_a_delete_that_times_out_by_invoice_id_is_not_retried(server, mock
     assert text.startswith("Gorelo did not confirm delete_invoice") and len(mock_gorelo.calls("DELETE")) == 1
 
 
-async def test_the_number_path_of_delete_invoice_does_not_read_the_invoice_by_id(server, mock_gorelo):
+async def test_the_number_path_of_delete_invoice_reads_the_invoice_by_id_inside_the_lock_before_the_delete(server, mock_gorelo):
     lookup(mock_gorelo, [invoice(1042, (1, "Draft"))])
     mock_gorelo.on("DELETE", DELETE_PATH, envelope({"Id": INVOICE_ID, "StatusId": 6}))
     result = await call_tool(server, "delete_invoice", {"invoice_number": 1042, "expected_status": "Draft", "confirm": True})
-    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", INVOICES), ("DELETE", DELETE_PATH)]
+    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", INVOICES), ("GET", DELETE_PATH), ("DELETE", DELETE_PATH)]
     assert result["invoice_number"] == 1042 and "invoice_id" not in result
 
 

@@ -138,6 +138,7 @@ from tools._common import (
     require_confirm,
     utc_iso,
 )
+from tools._locks import record_lock
 
 TOOLSET = "documents"
 
@@ -1589,47 +1590,50 @@ async def update_document(
     if "attachments" in clear:
         wire["Attachments"] = []
         expected = []
-    if changes is not None or ("attachments" not in clear and (touches_files or "Title" in wire or "Body" in wire)):
-        # the read before the write (one read serves the edits and the attachment checks): the attachment list is
-        # replaced whole, a new version must keep the files, and the edits apply to the stored body
-        before = expect_object(
-            await client.get_one(GET_OP, path_params={"documentId": doc}, tool="update_document"), GET_OP, tool="update_document"
-        )
-        if changes is not None:
-            stored = _stored_body(before, GET_OP)
-            edited = _edited_body(stored, changes)
-            if len(edited) > BODY_MAX:
-                raise ValueError(
-                    f"edits: the body they would build is {len(edited)} characters and Gorelo accepts at most {BODY_MAX} "
-                    f"(the stored body has {len(stored)}). Shorten the replacements. Nothing was changed."
-                )
-            try:
-                wire["Body"] = _body(edited)  # the checks of a body the caller gives
-            except ValueError as err:
-                reason = str(err).removeprefix("body: ")
-                raise ValueError(f"edits: the body they would build is refused ({reason}). Nothing was changed.") from None
-            # the whole body goes out, so a trigger stored before the firewall changed blocks this edit too
-            _refuse_firewall_triggers(wire["Body"], tool="update_document", param="edits", stored=stored)
-        if "attachments" not in clear:
-            current = _current_attachments(before, GET_OP, "update_document")
-            expected = [row["Name"] for row in current]
-            if touches_files:
-                final = _final_attachments(doc, current, files, drops)
-                if any("Id" in row for row in final) or _keys(final) != _keys(current):
-                    wire["Attachments"] = final
-                    expected, expected_total, kept_keys, dropped_keys, new_files = _expected_files(current, final)
-                    expected_keys = (kept_keys, dropped_keys, new_files)
-                elif not wire:
-                    raise ValueError("nothing to change: the attachments are already the list the document has")
-    answer = await client.patch(UPDATE_OP, path_params={"documentId": doc}, json_body=wire, tool="update_document")
-    record = _document_answer(answer, UPDATE_OP, doc, "update_document")
-    # Probed 2026-12-10 on a document: the PATCH answer lists the attachments (also for a new file named by its Id), so the
-    # answer is checked and no extra read is made (one key-wide rate limit).
-    problems = _update_problems(record, wire, clear, expected, expected_total, expected_keys)
-    if problems:
-        raise _unconfirmed(UPDATE_OP, f"the answer does not show the change ({'; '.join(problems)})", "get_document")
-    result = _with_exposure_note(record)
-    return result if return_body is not False else _without_body(result)
+    async with record_lock("document", doc):
+        if changes is not None or ("attachments" not in clear and (touches_files or "Title" in wire or "Body" in wire)):
+            # the read before the write (one read serves the edits and the attachment checks): the attachment list is
+            # replaced whole, a new version must keep the files, and the edits apply to the stored body
+            before = expect_object(
+                await client.get_one(GET_OP, path_params={"documentId": doc}, tool="update_document"), GET_OP, tool="update_document"
+            )
+            if changes is not None:
+                stored = _stored_body(before, GET_OP)
+                edited = _edited_body(stored, changes)
+                if len(edited) > BODY_MAX:
+                    raise ValueError(
+                        f"edits: the body they would build is {len(edited)} characters and Gorelo accepts at most {BODY_MAX} "
+                        f"(the stored body has {len(stored)}). Shorten the replacements. Nothing was changed."
+                    )
+                try:
+                    wire["Body"] = _body(edited)  # the checks of a body the caller gives
+                except ValueError as err:
+                    reason = str(err).removeprefix("body: ")
+                    raise ValueError(f"edits: the body they would build is refused ({reason}). Nothing was changed.") from None
+                # the whole body goes out, so a trigger stored before the firewall changed blocks this edit too
+                _refuse_firewall_triggers(wire["Body"], tool="update_document", param="edits", stored=stored)
+            if "attachments" not in clear:
+                current = _current_attachments(before, GET_OP, "update_document")
+                expected = [row["Name"] for row in current]
+                if touches_files:
+                    final = _final_attachments(doc, current, files, drops)
+                    if any("Id" in row for row in final) or _keys(final) != _keys(current):
+                        wire["Attachments"] = final
+                        expected, expected_total, kept_keys, dropped_keys, new_files = _expected_files(current, final)
+                        expected_keys = (kept_keys, dropped_keys, new_files)
+                    elif not wire:
+                        raise ValueError("nothing to change: the attachments are already the list the document has")
+        answer = await client.patch(UPDATE_OP, path_params={"documentId": doc}, json_body=wire, tool="update_document")
+        record = _document_answer(answer, UPDATE_OP, doc, "update_document")
+        # Probed 2026-12-10 on a document: the PATCH answer lists the attachments (also for a new file named by its Id), so the
+        # answer is checked and no extra read is made (one key-wide rate limit).
+        problems = _update_problems(record, wire, clear, expected, expected_total, expected_keys)
+        if problems:
+            raise _unconfirmed(
+                UPDATE_OP, f"the answer does not show the change ({'; '.join(problems)})", "get_document"
+            )
+        result = _with_exposure_note(record)
+        return result if return_body is not False else _without_body(result)
 
 
 # --------------------------------------------------------------------------
@@ -2050,33 +2054,37 @@ async def restore_document_version(
     doc = guid("document_id", document_id)
     version = guid("version_id", version_id)
     client = client_of(ctx)
-    answer = await client.post(RESTORE_OP, path_params={"documentId": doc, "versionId": version}, tool="restore_document_version")
-    record = _document_answer(answer, RESTORE_OP, doc, "restore_document_version")
-    try:
-        page = await client.get_page(
-            VERSIONS_OP, path_params={"documentId": doc}, page_size=VERIFY_PAGE_SIZE, tool="restore_document_version"
-        )
-    except GoreloAPIError as err:
-        raise _unconfirmed(
-            RESTORE_OP,
-            "Gorelo answered the restore with success, but the version list that confirms it could not be read "
-            f"({_why_read_failed(err)})",
-            "list_document_versions; repeating the restore is safe, restoring the current version changes nothing",
-        ) from err
-    row = next((r for r in page.items if isinstance(r, Mapping) and _same_id(r.get("VersionId"), version)), None)
-    if row is None or row.get("IsCurrent") is not True:
-        raise _unconfirmed(
-            RESTORE_OP,
-            "the version list does not show that version as current after the restore",
-            "list_document_versions; repeating the restore is safe, restoring the current version changes nothing",
-        )
-    if record.get("Title") != row.get("Title"):
-        raise _unconfirmed(
-            RESTORE_OP,
-            "the title in the answer is not the title of the restored version",
-            "get_document and get_document_version",
-        )
-    return _with_exposure_note(record)
+    async with record_lock("document", doc):
+        answer = await client.post(RESTORE_OP, path_params={"documentId": doc, "versionId": version}, tool="restore_document_version")
+        record = _document_answer(answer, RESTORE_OP, doc, "restore_document_version")
+        try:
+            page = await client.get_page(
+                VERSIONS_OP,
+                path_params={"documentId": doc},
+                page_size=VERIFY_PAGE_SIZE,
+                tool="restore_document_version",
+            )
+        except GoreloAPIError as err:
+            raise _unconfirmed(
+                RESTORE_OP,
+                "Gorelo answered the restore with success, but the version list that confirms it could not be read "
+                f"({_why_read_failed(err)})",
+                "list_document_versions; repeating the restore is safe, restoring the current version changes nothing",
+            ) from err
+        row = next((r for r in page.items if isinstance(r, Mapping) and _same_id(r.get("VersionId"), version)), None)
+        if row is None or row.get("IsCurrent") is not True:
+            raise _unconfirmed(
+                RESTORE_OP,
+                "the version list does not show that version as current after the restore",
+                "list_document_versions; repeating the restore is safe, restoring the current version changes nothing",
+            )
+        if record.get("Title") != row.get("Title"):
+            raise _unconfirmed(
+                RESTORE_OP,
+                "the title in the answer is not the title of the restored version",
+                "get_document and get_document_version",
+            )
+        return _with_exposure_note(record)
 
 
 # --------------------------------------------------------------------------

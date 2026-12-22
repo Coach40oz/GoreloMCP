@@ -1591,6 +1591,7 @@ GOLDEN = {
         "GET /v1/invoices/{invoiceId}/pdf",
         "GET /v1/invoices/{invoiceId}",
         "GET /v1/invoices",
+        "GET /v1/invoices/{invoiceId}",  # delete_invoice by number reads the invoice by its id before the DELETE
         "DELETE /v1/invoices/{invoiceId}",
         "GET /v1/invoices",
         "POST /v1/invoices",  # the second Draft: display_number <run id>-A
@@ -1749,6 +1750,7 @@ GOLDEN_APPROVED = [
     "GET /v1/invoices/{invoiceId}",
     "GET /v1/invoices/{invoiceId}",
     "GET /v1/invoices",
+    "GET /v1/invoices/{invoiceId}",  # delete_invoice by number reads the invoice by its id before the DELETE
     "DELETE /v1/invoices/{invoiceId}",
     "GET /v1/invoices/{invoiceId}",
     "GET /v1/invoices",
@@ -3203,10 +3205,10 @@ async def test_invoices_with_the_flag_a_draft_is_created_read_listed_exported_an
     fake = FakeGorelo()
     report = await run(fake, areas=["invoices"], with_invoices=True, clock=lambda: CLOCK)
     assert report.ok, results(report)["invoices"].detail
-    assert area_ops(fake, report)["invoices"] == GOLDEN["invoices"] and results(report)["invoices"].requests == 18
+    assert area_ops(fake, report)["invoices"] == GOLDEN["invoices"] and results(report)["invoices"].requests == 19
     invoice = the_invoice(fake)
     (
-        items, post, readback, got, listing, pdf, again, lookup, delete, after,
+        items, post, readback, got, listing, pdf, again, lookup, delete_read, delete, after,
         post2, readback2, listing2, open2, patch2, reread2, open3, delete2,
     ) = fake.mock.requests
     # the item: the first active product of nobody or of the test client (the one before it belongs to Second)
@@ -3217,7 +3219,7 @@ async def test_invoices_with_the_flag_a_draft_is_created_read_listed_exported_an
     assert listing.query["ClientIds"] == "9501" and listing.query["Query"] == LABEL
     assert after.query["ClientIds"] == "9501" and after.query["Query"] == LABEL
     assert pdf.path == f"/v1/invoices/{invoice['Id']}/pdf" and fake.exports == [invoice["Id"]]  # one export event
-    assert lookup.query["Number"] == "1042" and delete.path == f"/v1/invoices/{invoice['Id']}"
+    assert lookup.query["Number"] == "1042" and delete_read.path == delete.path == f"/v1/invoices/{invoice['Id']}"
     assert ("invoice", invoice["Id"]) in fake.deleted and fake.leftovers() == [] and fake.emailed == []
     # recorded when the create answered: a Draft, with the number it used up
     record = invoice_record_of(report)
@@ -3420,7 +3422,7 @@ async def test_invoices_a_failing_check_after_the_create_still_cleans_the_invoic
     assert not report.ok and report.exit_code == 1  # the area failed ...
     assert report.cleanup.ok and fake.leftovers() == [] and report.summary["unresolved_intents"] == 0  # ... but nothing is left
     # the cleanup found the invoice in the manifest (recorded before any check) and deleted it: read first, then delete_invoice
-    assert area_ops(fake, report)["cleanup"] == ["GET /v1/invoices/{invoiceId}", "GET /v1/invoices", "DELETE /v1/invoices/{invoiceId}"]
+    assert area_ops(fake, report)["cleanup"] == ["GET /v1/invoices/{invoiceId}", "GET /v1/invoices", "GET /v1/invoices/{invoiceId}", "DELETE /v1/invoices/{invoiceId}"]
     record = invoice_record_of(report)
     assert record.details == {"status_id": 1, "number": 1042, "display_number": "INV-1042"}
     assert record.cleaned and record.outcome == "Deleted (Draft, delete_invoice)"
@@ -3619,7 +3621,7 @@ async def test_invoices_a_list_that_still_shows_the_deleted_invoice_for_a_moment
     found = results(report)["invoices"]
     assert found.status == "pass" and report.ok, found.detail
     # the stale list is the last of the first Draft: one more list right after it, then the second Draft as usual
-    assert area_ops(fake, report)["invoices"] == [*GOLDEN["invoices"][:10], "GET /v1/invoices", *GOLDEN["invoices"][10:]]
+    assert area_ops(fake, report)["invoices"] == [*GOLDEN["invoices"][:11], "GET /v1/invoices", *GOLDEN["invoices"][11:]]
     assert "list_invoices no longer listed the invoice on attempt 2" in found.notes
     assert invoice_record_of(report).outcome == "deleted by the write matrix (delete_invoice, Draft)"
 
@@ -3662,7 +3664,7 @@ async def test_invoices_a_lookup_that_lags_for_exactly_the_areas_three_tries_is_
     report = await run(fake, areas=["invoices"], with_invoices=True)
     found = results(report)["invoices"]
     assert found.status == "FAIL" and "no invoice has the number 1042" in found.detail
-    assert area_ops(fake, report)["cleanup"] == ["GET /v1/invoices/{invoiceId}", "GET /v1/invoices", "DELETE /v1/invoices/{invoiceId}"]
+    assert area_ops(fake, report)["cleanup"] == ["GET /v1/invoices/{invoiceId}", "GET /v1/invoices", "GET /v1/invoices/{invoiceId}", "DELETE /v1/invoices/{invoiceId}"]
     assert invoice_record_of(report).outcome == "Deleted (Draft, delete_invoice)"  # the tool did it: no fallback needed
     assert report.cleanup.ok and fake.leftovers() == []
 
@@ -3707,6 +3709,7 @@ async def test_invoices_a_create_whose_answer_was_lost_is_found_by_the_run_label
         "GET /v1/invoices",  # the search by the run label (client 9501)
         "GET /v1/invoices/{invoiceId}",  # the invoice found is read first, like any other
         "GET /v1/invoices",  # delete_invoice's lookup by Number
+        "GET /v1/invoices/{invoiceId}",  # delete_invoice reads the invoice by its id inside the lock
         "DELETE /v1/invoices/{invoiceId}",
     ]
     search = fake.mock.requests[2]
@@ -3952,8 +3955,8 @@ async def test_approved_invoice_the_happy_path_creates_waits_voids_and_leaves_on
     assert report.ok and report.exit_code == 0 and found.status == "pass", "\n".join(lines)
     assert [r.area for r in report.results] == ["approved_invoice"]
     # exactly the documented requests, and the cleanup that follows sends nothing: a voided invoice is a known residue
-    assert area_ops(fake, report) == {"approved_invoice": GOLDEN_APPROVED, "cleanup": []} and found.requests == 11
-    contacts, locations, items, taxes, post, readback, poll, lookup, delete, after, listing = fake.mock.requests
+    assert area_ops(fake, report) == {"approved_invoice": GOLDEN_APPROVED, "cleanup": []} and found.requests == 12
+    contacts, locations, items, taxes, post, readback, poll, lookup, delete_read, delete, after, listing = fake.mock.requests
     invoice = the_invoice(fake)
     assert contacts.query["ClientIds"] == "9501" and contacts.query["PageSize"] == "200"
     assert locations.path == "/v1/clients/9501/locations"
@@ -3964,7 +3967,7 @@ async def test_approved_invoice_the_happy_path_creates_waits_voids_and_leaves_on
     assert post.json == APPROVED_CREATE_BODY and post.json["LineItems"][0]["TaxId"] == TAX_EXEMPT_ID
     assert not {"RecipientEmails", "InvoiceDate", "DueDate"} & set(post.json) and fake.emailed == []
     assert readback.path == poll.path == after.path == f"/v1/invoices/{invoice['Id']}"
-    assert lookup.query["Number"] == "1042" and delete.path == f"/v1/invoices/{invoice['Id']}" and delete.json is None
+    assert lookup.query["Number"] == "1042" and delete_read.path == delete.path == f"/v1/invoices/{invoice['Id']}" and delete.json is None
     assert listing.query["ClientIds"] == "9501" and listing.query["Query"] == APPROVED_LABEL
     assert fake.exports == [] and not any(r.path.endswith("/pdf") for r in fake.mock.requests)  # never exported
     # voided: Gorelo keeps it, listed as Void, and nobody can remove it
@@ -3990,7 +3993,7 @@ async def test_approved_invoice_the_happy_path_creates_waits_voids_and_leaves_on
     assert f"approved invoice INV-1042: pushed to the accounting system, ExternalId {external}, PaymentLink set" in notes
     assert "no-tax check passed: TotalTax is 0 and Total is 1.0 on the read after the void" in notes
     assert not any("WARNING" in note for note in notes) and not any(external in line and "PaymentLink" in line and "https" in line for line in lines)
-    assert "area approved_invoice: pass, 11 requests" in lines
+    assert "area approved_invoice: pass, 12 requests" in lines
     assert f"known undeletable: invoice {invoice['Id']}: {VOIDED_OUTCOME}" in lines
     assert "records: 1 created, 0 cleaned, 0 left over, 1 known undeletable, 0 announced without an id" in lines
     assert "result: nothing left over" not in lines  # an invoice stays in Gorelo, as Void: never claimed to be gone
@@ -4055,7 +4058,7 @@ def test_approved_invoice_the_command_line_runs_the_area_alone_with_its_flag(tmp
     )
     assert write_matrix.main(["--with-approved-invoice", "--only", "approved_invoice"]) == 0
     out = capsys.readouterr().out
-    assert "areas: approved_invoice" in out and "area approved_invoice: pass, 11 requests" in out
+    assert "areas: approved_invoice" in out and "area approved_invoice: pass, 12 requests" in out
     assert out.rstrip().endswith("result: PASSED") and fake.residue() == [f"invoice {the_invoice(fake)['Id']}"]
 
 
@@ -4695,7 +4698,7 @@ async def test_approved_invoice_created_as_a_draft_is_deleted_by_the_cleanup_and
     found = results(report)["approved_invoice"]
     assert found.status == "FAIL" and "create_approved_invoice Status.Id (Approved): expected 5, got 1" in found.detail
     assert invoice_record_of(report).details["status_id"] == 1  # what Gorelo stored: a Draft is deleted like any Draft
-    assert area_ops(fake, report)["cleanup"] == [READ, "GET /v1/invoices", "DELETE /v1/invoices/{invoiceId}"]
+    assert area_ops(fake, report)["cleanup"] == [READ, "GET /v1/invoices", READ, "DELETE /v1/invoices/{invoiceId}"]
     assert fake.leftovers() == [] and report.cleanup.ok and not report.ok
 
 
@@ -4803,7 +4806,7 @@ async def test_approved_invoice_a_void_answer_that_is_not_status_4_fails_the_are
     found = results(report)["approved_invoice"]
     assert found.status == "FAIL" and "delete_invoice StatusId (Void): expected 4, got 6" in found.detail
     ops = area_ops(fake, report)
-    assert ops["approved_invoice"] == GOLDEN_APPROVED[:9]  # no get_invoice and no listing after a wrong answer
+    assert ops["approved_invoice"] == GOLDEN_APPROVED[:10]  # no get_invoice and no listing after a wrong answer
     # the matrix recorded no outcome; the cleanup read the invoice, found it void and noted the residue
     assert ops["cleanup"] == [READ]
     record = invoice_record_of(report)
@@ -4841,7 +4844,7 @@ async def test_approved_invoice_that_still_reads_as_approved_after_the_void_is_n
     report = await approved(fake)  # the answer says Void, the invoice stays Approved
     found = results(report)["approved_invoice"]
     assert found.status == "FAIL" and "get_invoice Status.Id after the void: expected 4, got 5" in found.detail
-    assert area_ops(fake, report)["approved_invoice"] == GOLDEN_APPROVED[:10]
+    assert area_ops(fake, report)["approved_invoice"] == GOLDEN_APPROVED[:11]
     record = invoice_record_of(report)
     assert record.details["status_id"] == 5 and record.outcome.startswith("left for the user: invoice INV-1042 has status Approved")
     assert report.summary["leftovers"] == 1 and report.summary["undeletable"] == 0
@@ -5030,7 +5033,7 @@ async def test_approved_invoice_the_429_retries_are_off_for_the_create_call_alon
     normal = CLIENT_RETRIES
     assert [(method, retries) for method, path, retries in seen] == [
         ("GET", normal), ("GET", normal), ("GET", normal), ("GET", normal), ("POST", 0), ("GET", 0),
-        ("GET", normal), ("GET", normal), ("DELETE", normal), ("GET", normal), ("GET", normal),
+        ("GET", normal), ("GET", normal), ("GET", normal), ("DELETE", normal), ("GET", normal), ("GET", normal),
     ]
     assert [client.max_429_retries for client in clients] == [normal, normal]  # the matrix's client and the cleanup's own: both normal
 
@@ -5201,7 +5204,7 @@ async def test_approved_invoice_one_429_on_the_lookup_or_the_delete_is_retried_b
         at, extra = 7, INVOICE_LIST
     else:
         fake.fail(INVOICE_DELETE, TOO_MANY)
-        at, extra = 8, INVOICE_DELETE
+        at, extra = 9, INVOICE_DELETE
     report = await approved(fake)
     found = results(report)["approved_invoice"]
     assert found.status == "pass" and report.ok, found.detail
@@ -5232,8 +5235,8 @@ async def test_approved_invoice_a_429_on_the_delete_that_outlasts_the_clients_re
     found = results(report)["approved_invoice"]
     assert found.status == "pass" and report.ok, found.detail
     ops = area_ops(fake, report)["approved_invoice"]
-    # the first attempt: the lookup, then the DELETE GIVES_UP times (Gorelo processed none of them); the second: lookup, DELETE
-    assert ops == [*GOLDEN_APPROVED[:8], *[INVOICE_DELETE] * GIVES_UP, INVOICE_LIST, *GOLDEN_APPROVED[8:]]
+    # the first attempt: the lookup, the read by id, then the DELETE GIVES_UP times (Gorelo processed none of them); the second: lookup, read, DELETE
+    assert ops == [*GOLDEN_APPROVED[:9], *[INVOICE_DELETE] * GIVES_UP, INVOICE_LIST, READ, *GOLDEN_APPROVED[9:]]
     assert "delete_invoice was rate limited by Gorelo (HTTP 429) 1 time and went through on attempt 2" in found.notes
     invoice = the_invoice(fake)
     assert invoice["Status"] == {"Id": 4, "Name": "Void"} and fake.residue()
@@ -5299,7 +5302,7 @@ async def test_approved_invoice_a_429_that_never_stops_on_the_delete_is_given_up
     found = results(report)["approved_invoice"]
     assert found.status == "FAIL" and found.detail == RATE_LIMITED_TEXT
     ops = area_ops(fake, report)
-    assert ops["approved_invoice"] == [*GOLDEN_APPROVED[:7], *([INVOICE_LIST, *[INVOICE_DELETE] * GIVES_UP] * 3)]
+    assert ops["approved_invoice"] == [*GOLDEN_APPROVED[:7], *([INVOICE_LIST, READ, *[INVOICE_DELETE] * GIVES_UP] * 3)]
     assert ops["cleanup"] == [READ]
     assert the_invoice(fake)["Status"]["Id"] == 5 and report.summary["leftovers"] == 1 and not report.ok
     assert write_matrix.VOID_REMINDER not in found.notes and report.voided == []
@@ -5313,8 +5316,8 @@ async def test_a_429_on_the_delete_of_a_draft_is_asked_again_by_the_invoices_are
     report = await run(fake, areas=["invoices"], with_invoices=True)
     found = results(report)["invoices"]
     assert found.status == "pass" and report.ok, found.detail
-    expected = GOLDEN["invoices"]  # the lookup is index 7, the DELETE 8
-    assert area_ops(fake, report)["invoices"] == [*expected[:8], *[INVOICE_DELETE] * GIVES_UP, INVOICE_LIST, *expected[8:]]
+    expected = GOLDEN["invoices"]  # the lookup is index 7, the read by id 8, the DELETE 9
+    assert area_ops(fake, report)["invoices"] == [*expected[:9], *[INVOICE_DELETE] * GIVES_UP, INVOICE_LIST, READ, *expected[9:]]
     assert "delete_invoice was rate limited by Gorelo (HTTP 429) 1 time and went through on attempt 2" in found.notes
     assert fake.leftovers() == [] and report.refused == 0
 
@@ -5631,7 +5634,7 @@ async def test_approved_invoice_a_void_is_said_to_be_in_gorelo_only_by_the_area_
 
 async def test_approved_invoice_the_void_note_is_there_even_when_the_read_after_the_void_fails(approved, lines):
     fake = FakeGorelo()
-    flaky_reads(fake, {3: error_envelope(500, [("070500", "boom")])})  # reads: 1 the read-back, 2 the poll, 3 after the void
+    flaky_reads(fake, {4: error_envelope(500, [("070500", "boom")])})  # reads: 1 the read-back, 2 the poll, 3 delete_invoice by id, 4 after the void
     report = await approved(fake)
     found = results(report)["approved_invoice"]
     assert found.status == "FAIL" and "get_invoice" in found.detail

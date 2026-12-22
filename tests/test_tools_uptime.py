@@ -318,6 +318,13 @@ async def test_list_uptime_checks_without_filters_sends_only_the_page_size(serve
     }
 
 
+async def test_the_client_ids_text_says_checks_without_a_client_may_be_left_out(server):
+    tools = await list_tools(server)
+    text = tool_def("list_uptime_checks", tools).inputSchema["properties"]["client_ids"]["description"]
+    assert text.startswith("From list_clients. May leave out checks without a ClientId")
+    assert "also list without it" in text
+
+
 async def test_every_filter_goes_out_under_its_spec_name(server, mock_gorelo):
     mock_gorelo.on("GET", UPTIME, paged_envelope([check()]))
     args = {

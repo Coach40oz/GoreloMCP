@@ -68,6 +68,7 @@ from tools._common import (
     require_confirm,
     utc_iso,
 )
+from tools._locks import record_lock
 
 LIST_OP = "GET /v1/uptime"
 GET_OP = "GET /v1/uptime/{uptimeId}"
@@ -340,7 +341,10 @@ def _to_query(filters: dict[str, Any]) -> dict[str, Any]:
 @gorelo_tool(toolset="uptime", kind="read", ops=[LIST_OP], field_map=LIST_FIELD_MAP)
 async def list_uptime_checks(
     ctx: Context,
-    client_ids: Annotated[list[StrictId] | None, Field(description="From list_clients.")] = None,
+    client_ids: Annotated[
+        list[StrictId] | None,
+        Field(description="From list_clients. May leave out checks without a ClientId: to cover all checks of a client, also list without it."),
+    ] = None,
     check_types: Annotated[list[Literal["icmp", "http", "tcp"]] | None, Field(description="Types to include.")] = None,
     tag_ids: Annotated[list[StrictId] | None, Field(description="Any of these; see TagIds of checks.")] = None,
     query: Annotated[str | None, Field(description="Description keyword.")] = None,
@@ -519,33 +523,34 @@ async def update_uptime_check(
         "adopt_client_assets": adopt_client_assets,
     }
     client = client_of(ctx)
-    if kind is None and any(values[name] is not None for name in ("ip", "url", "port")):
-        # Gorelo takes the Target as a whole, so a partial change (the port of a TCP check) needs the rest of
-        # it. Read the check first: its type says which fields may be given, the stored target fills the rest.
-        record = expect_object(
-            await client.get_one(GET_OP, path_params={"uptimeId": check_guid}, tool="update_uptime_check"),
-            GET_OP,
-            tool="update_uptime_check",
+    async with record_lock("uptime", check_guid):
+        if kind is None and any(values[name] is not None for name in ("ip", "url", "port")):
+            # Gorelo takes the Target as a whole, so a partial change (the port of a TCP check) needs the rest of
+            # it. Read the check first: its type says which fields may be given, the stored target fills the rest.
+            record = expect_object(
+                await client.get_one(GET_OP, path_params={"uptimeId": check_guid}, tool="update_uptime_check"),
+                GET_OP,
+                tool="update_uptime_check",
+            )
+            stored_kind = _stored_type(record)
+            _ip_address(values["ip"], kind=stored_kind)  # the tcp rule (a literal address) now that the type is known
+            target = _complete_target(
+                stored_kind, record.get("Target"), ip=values["ip"], url=values["url"], port=values["port"]
+            )
+            values.update({"ip": None, "url": None, "port": None, **target})
+        body = build_body(
+            values,
+            CHECK_BODY,
+            clear=["tag_ids"] if clear_tags is True else None,
+            clear_values={"tag_ids": []},
         )
-        stored_kind = _stored_type(record)
-        _ip_address(values["ip"], kind=stored_kind)  # the tcp rule (a literal address) now that the type is known
-        target = _complete_target(
-            stored_kind, record.get("Target"), ip=values["ip"], url=values["url"], port=values["port"]
+        if not body:
+            raise ValueError("no change requested: give at least one field to change, or clear_tags=true")
+        written = await client.patch(UPDATE_OP, path_params={"uptimeId": check_guid}, json_body=body, tool="update_uptime_check")
+        expect_object(written, UPDATE_OP, tool="update_uptime_check")
+        return await reread_after_write(
+            ctx, GET_OP, path_params={"uptimeId": check_guid}, tool="update_uptime_check", written_id=check_guid
         )
-        values.update({"ip": None, "url": None, "port": None, **target})
-    body = build_body(
-        values,
-        CHECK_BODY,
-        clear=["tag_ids"] if clear_tags is True else None,
-        clear_values={"tag_ids": []},
-    )
-    if not body:
-        raise ValueError("no change requested: give at least one field to change, or clear_tags=true")
-    written = await client.patch(UPDATE_OP, path_params={"uptimeId": check_guid}, json_body=body, tool="update_uptime_check")
-    expect_object(written, UPDATE_OP, tool="update_uptime_check")
-    return await reread_after_write(
-        ctx, GET_OP, path_params={"uptimeId": check_guid}, tool="update_uptime_check", written_id=check_guid
-    )
 
 
 # --------------------------------------------------------------------------

@@ -1104,15 +1104,19 @@ def _present(filters: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 def paged_result(page: Page, filters: Mapping[str, Any] | None) -> dict[str, Any]:
-    """One page of a paged list; pass next_cursor back as cursor with the SAME filters."""
+    """One page of a paged list; pass next_cursor back as cursor with the SAME filters.
+
+    `items` is the LAST key: a client that keeps only the first part of a long answer (Claude Code shows the first 2 KB of an
+    answer above about 50 KB) must still see the count, has_more and next_cursor.
+    """
     return {
-        "items": page.items,
         "count": len(page.items),
         "total_count": page.total_count,
         "has_more": page.has_more,
         "next_cursor": page.next_cursor,
         "page_size": page.page_size,
         "filters": _present(filters),
+        "items": page.items,
     }
 
 
@@ -1131,17 +1135,18 @@ def all_result(
     applied after a client-side filter, say) passes truncated=True so the model knows rows are missing.
     complete_scan always reports the scan itself (res.complete): it can be true while truncated is true,
     which means "everything was read, but not everything is shown".
+    `items` is the LAST key, so the counts and flags come first in a long answer that a client cuts short.
     """
     if truncated is not None and not isinstance(truncated, bool):
         raise ValueError(f"all_result: truncated must be True, False or None, got {describe_value(truncated)}")
     return {
-        "items": res.items,
         "count": len(res.items),
         "total_count": res.total_count,
         "truncated": (not res.complete) if truncated is None else truncated,
         "complete_scan": res.complete,
         "count_mismatch": res.count_mismatch,
         "filters": _present(filters),
+        "items": res.items,
     }
 
 

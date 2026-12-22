@@ -100,6 +100,7 @@ from tools._common import (
     require_confirm,
     utc_iso,
 )
+from tools._locks import record_lock
 
 LIST_OP = "GET /v1/contracts"
 GET_OP = "GET /v1/contracts/{contractId}"
@@ -2006,33 +2007,34 @@ async def update_contract(
     client = client_of(ctx)
     needs_read = touches_lines or (location_ids is not None and is_for_all_locations is None)
     expect: _Expect | None = None
-    if needs_read:
-        before = await client.get_one(GET_OP, path_params={"contractId": number}, tool="update_contract")
-        record = expect_object(before, GET_OP, tool="update_contract")
-        if location_ids is not None and is_for_all_locations is None and record.get("IsForAllLocations") is True:
-            raise ValueError(
-                "location_ids: the contract covers all locations, so Gorelo would ignore the list; pass "
-                "is_for_all_locations=false with it to scope the contract. Nothing was changed."
-            )
-        if touches_lines:
-            lines, expect = _build_lines(plans, removes, record)
-            wire["ServiceLines"] = lines
-    try:
-        answer = await client.patch(UPDATE_OP, path_params={"contractId": number}, json_body=wire, tool="update_contract")
-    except GoreloAPIError as err:
-        _retarget(err, expect)  # an error index counts the list the tool built, not the caller's service_lines
-        raise
-    expect_object(answer, UPDATE_OP, tool="update_contract")
-    shown = await reread_after_write(ctx, GET_OP, path_params={"contractId": number}, tool="update_contract", written_id=number)
-    if set(shown) == {"Id", "warning"}:  # the read-back failed: the update was applied, say so and do not repeat it
+    async with record_lock("contract", number):
+        if needs_read:
+            before = await client.get_one(GET_OP, path_params={"contractId": number}, tool="update_contract")
+            record = expect_object(before, GET_OP, tool="update_contract")
+            if location_ids is not None and is_for_all_locations is None and record.get("IsForAllLocations") is True:
+                raise ValueError(
+                    "location_ids: the contract covers all locations, so Gorelo would ignore the list; pass "
+                    "is_for_all_locations=false with it to scope the contract. Nothing was changed."
+                )
+            if touches_lines:
+                lines, expect = _build_lines(plans, removes, record)
+                wire["ServiceLines"] = lines
+        try:
+            answer = await client.patch(UPDATE_OP, path_params={"contractId": number}, json_body=wire, tool="update_contract")
+        except GoreloAPIError as err:
+            _retarget(err, expect)  # an error index counts the list the tool built, not the caller's service_lines
+            raise
+        expect_object(answer, UPDATE_OP, tool="update_contract")
+        shown = await reread_after_write(ctx, GET_OP, path_params={"contractId": number}, tool="update_contract", written_id=number)
+        if set(shown) == {"Id", "warning"}:  # the read-back failed: the update was applied, say so and do not repeat it
+            return shown
+        try:
+            problems = _update_problems(shown, wire, expect, clear)
+        except Exception as err:  # the PATCH was applied: whatever the read-back looks like, never a raw error (and never a retry)
+            problems = [f"the read-back could not be checked ({type(err).__name__})"]
+        if problems:
+            raise _unconfirmed(UPDATE_OP, f"the read-back does not show the change ({'; '.join(problems)})", f"get_contract, contract {number}")
         return shown
-    try:
-        problems = _update_problems(shown, wire, expect, clear)
-    except Exception as err:  # the PATCH was applied: whatever the read-back looks like, never a raw error (and never a retry)
-        problems = [f"the read-back could not be checked ({type(err).__name__})"]
-    if problems:
-        raise _unconfirmed(UPDATE_OP, f"the read-back does not show the change ({'; '.join(problems)})", f"get_contract, contract {number}")
-    return shown
 
 
 def _clear_names(clear_fields: Any) -> list[str]:

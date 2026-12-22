@@ -78,6 +78,7 @@ from tools._common import (
     require_confirm,
     utc_iso,
 )
+from tools._locks import record_lock
 
 LIST_OP = "GET /v1/items"
 GET_OP = "GET /v1/items/{itemId}"
@@ -709,20 +710,21 @@ async def update_item(
         raise ValueError(
             "no change requested: give at least one field to change, or name fields to remove in clear_fields"
         )
-    if values["sub_items"] is not None:
-        # Gorelo replaces the whole list ("a partial patch of the list is not offered"), so read the bundle first and
-        # refuse a list that drops a current sub-item unless the caller named it in remove_sub_item_ids.
-        record = expect_object(
-            await client_of(ctx).get_one(GET_OP, path_params={"itemId": item_guid}, tool="update_item"),
-            GET_OP,
-            tool="update_item",
+    async with record_lock("item", item_guid):
+        if values["sub_items"] is not None:
+            # Gorelo replaces the whole list ("a partial patch of the list is not offered"), so read the bundle
+            # first and refuse a list that drops a current sub-item unless the caller named it in remove_sub_item_ids.
+            record = expect_object(
+                await client_of(ctx).get_one(GET_OP, path_params={"itemId": item_guid}, tool="update_item"),
+                GET_OP,
+                tool="update_item",
+            )
+            _check_sub_item_drops(_current_sub_items(record), values["sub_items"], removing)
+        written = await client_of(ctx).patch(UPDATE_OP, path_params={"itemId": item_guid}, json_body=body, tool="update_item")
+        expect_object(written, UPDATE_OP, tool="update_item")
+        return await reread_after_write(
+            ctx, GET_OP, path_params={"itemId": item_guid}, tool="update_item", written_id=item_guid
         )
-        _check_sub_item_drops(_current_sub_items(record), values["sub_items"], removing)
-    written = await client_of(ctx).patch(UPDATE_OP, path_params={"itemId": item_guid}, json_body=body, tool="update_item")
-    expect_object(written, UPDATE_OP, tool="update_item")
-    return await reread_after_write(
-        ctx, GET_OP, path_params={"itemId": item_guid}, tool="update_item", written_id=item_guid
-    )
 
 
 # --------------------------------------------------------------------------

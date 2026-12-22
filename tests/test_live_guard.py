@@ -2831,6 +2831,11 @@ async def test_delete_invoice_goes_through_the_guard_for_a_run_created_draft_onl
     mock_gorelo.on("GET", "/v1/invoices", paged_envelope([row(INVOICE, 1042)]), query={"Number": "1042"})
     mock_gorelo.on("GET", "/v1/invoices", paged_envelope([row(FOREIGN, 1500)]), query={"Number": "1500"})
     mock_gorelo.on("GET", "/v1/invoices", paged_envelope([row(INVOICE_APPROVED, 1043, 5)]), query={"Number": "1043"})
+    # delete_invoice reads the invoice by its id inside the lock before it deletes: the stranger and the Approved invoice read as
+    # removable, so it is the guard (and nothing else) that stops their DELETE
+    mock_gorelo.on("GET", f"/v1/invoices/{INVOICE}", envelope(row(INVOICE, 1042)))
+    mock_gorelo.on("GET", f"/v1/invoices/{FOREIGN}", envelope(row(FOREIGN, 1500)))
+    mock_gorelo.on("GET", f"/v1/invoices/{INVOICE_APPROVED}", envelope(row(INVOICE_APPROVED, 1043, 5)))
     mock_gorelo.on("DELETE", f"/v1/invoices/{INVOICE}", envelope({"Id": INVOICE, "StatusId": 6}))
     mock_gorelo.on("DELETE", f"/v1/invoices/{FOREIGN}", envelope({"Id": FOREIGN, "StatusId": 6}))
     mock_gorelo.on("DELETE", f"/v1/invoices/{INVOICE_APPROVED}", envelope({"Id": INVOICE_APPROVED, "StatusId": 4}))
@@ -2843,6 +2848,9 @@ async def test_delete_invoice_goes_through_the_guard_for_a_run_created_draft_onl
     assert "is not recorded as a Draft (the manifest details status_id is 5, not 1)" in voided
     assert [(r.method, r.path) for r in mock_gorelo.requests if r.method == "DELETE"] == [("DELETE", f"/v1/invoices/{INVOICE}")]
     assert len(guard.violations) == 2
+    # the stranger and the Approved invoice were each read by their id (the tool's check passed) and each DELETE was stopped by the guard
+    reads = [r.path for r in mock_gorelo.requests if r.method == "GET" and r.path.startswith("/v1/invoices/")]
+    assert reads == [f"/v1/invoices/{INVOICE}", f"/v1/invoices/{FOREIGN}", f"/v1/invoices/{INVOICE_APPROVED}"]
 
 
 async def test_export_invoice_pdf_goes_through_the_guard_for_a_run_created_invoice_only(server_factory, mock_gorelo, guard, read_guard):
@@ -2972,12 +2980,13 @@ async def test_delete_invoice_voids_an_invoice_recorded_as_approved_only_with_th
         return {"Id": ident, "Number": number, "DisplayNumber": f"INV-{number}", "Status": {"Id": status, "Name": "x"}}
 
     mock_gorelo.on("GET", "/v1/invoices", paged_envelope([row(INVOICE_APPROVED, 1043, 5)]), query={"Number": "1043"})
+    mock_gorelo.on("GET", f"/v1/invoices/{INVOICE_APPROVED}", envelope(row(INVOICE_APPROVED, 1043, 5)))  # the read by id inside the lock
     mock_gorelo.on("DELETE", f"/v1/invoices/{INVOICE_APPROVED}", envelope({"Id": INVOICE_APPROVED, "StatusId": 4}))
     arguments = {"invoice_number": 1043, "expected_status": "Approved", "confirm": True}
     plain = server_factory(event_hooks={"request": [LiveGuard("write", manifest)]}, destructive=True)
     text = await call_tool_error(plain, "delete_invoice", arguments)
     assert "is not recorded as a Draft (the manifest details status_id is 5, not 1)" in text
-    assert [r.method for r in mock_gorelo.requests] == ["GET"]  # the lookup went out, the DELETE never did
+    assert [r.method for r in mock_gorelo.requests] == ["GET", "GET"]  # the lookup and the read by id went out, the DELETE never did
     guard = LiveGuard("write", manifest, allow_approved_invoice=True)
     voided = await call_tool(server_factory(event_hooks={"request": [guard]}, destructive=True), "delete_invoice", arguments)
     assert voided["StatusId"] == 4 and voided["previous_status"] == "Approved" and not guard.tripped

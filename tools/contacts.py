@@ -140,6 +140,7 @@ from tools._common import (
     require_confirm,
     utc_iso,
 )
+from tools._locks import record_lock
 
 LIST_OP = "GET /v1/contacts"
 TAGS_OP = "GET /v1/contacts/tags"
@@ -916,20 +917,21 @@ async def update_contact(
             "department, time_zone, description, secondary_email, tag_ids or clear_fields"
         )
     client = client_of(ctx)
-    record = _check_read(cid, await client.get_one(GET_OP, path_params={"contactId": cid}, tool="update_contact"))
-    cleared = _settle_phones(cid, record, body)
-    try:
-        data = await client.patch(UPDATE_OP, path_params={"contactId": cid}, json_body=body, tool="update_contact")
-    except GoreloAPIError as err:
-        if _full_contract_back(err, body):
-            if "ClientId" in record and record["ClientId"] is None:
-                raise _no_client_error(err, cid) from err
-            raise _full_contract_error(err) from err
-        raise
-    result = expect_object(data, UPDATE_OP, tool="update_contact")  # raises first when the answer is not a record
-    _check_answer_id(cid, result)
-    _check_answer(cid, record, body, result)
-    return {**result, "note": _cleared_note(cleared)} if cleared else result
+    async with record_lock("contact", cid):
+        record = _check_read(cid, await client.get_one(GET_OP, path_params={"contactId": cid}, tool="update_contact"))
+        cleared = _settle_phones(cid, record, body)
+        try:
+            data = await client.patch(UPDATE_OP, path_params={"contactId": cid}, json_body=body, tool="update_contact")
+        except GoreloAPIError as err:
+            if _full_contract_back(err, body):
+                if "ClientId" in record and record["ClientId"] is None:
+                    raise _no_client_error(err, cid) from err
+                raise _full_contract_error(err) from err
+            raise
+        result = expect_object(data, UPDATE_OP, tool="update_contact")  # raises first when the answer is not a record
+        _check_answer_id(cid, result)
+        _check_answer(cid, record, body, result)
+        return {**result, "note": _cleared_note(cleared)} if cleared else result
 
 
 # The contact fields delete_contact reports back: what the read showed, because the DELETE answers only the Id.
@@ -1283,28 +1285,30 @@ async def update_contact_tag(
             "nothing to update: pass at least one of name, description, raise_ticket_priority_id or clear_fields"
         )
     client = client_of(ctx)
-    before = _tag_row(await _tag_list(ctx, "update_contact_tag"), tid)  # nothing is written yet, so a failure is plain
-    data = await client.patch(UPDATE_TAG_OP, path_params={"tagId": tid}, json_body=body, tool="update_contact_tag")
-    _tag_answer_id(data, UPDATE_TAG_OP, "update_contact_tag", expected=tid)
-    try:
-        rows = await _tag_list(ctx, "update_contact_tag")
-    except (GoreloAPIError, SpecViolation) as err:
-        return _tag_warning(tid, f"re-reading it failed: {_tag_read_failure(err)}")
-    row = _tag_row(rows, tid)
-    if row is None:
-        return _tag_warning(tid, f"the list of contact tags does not show tag {tid}")
-    expected = {key: body[key] for key in TAG_FIELDS if key in body}
-    if before is not None:  # what the caller did not change must be as it was
-        expected.update({key: before[key] for key in TAG_FIELDS if key not in expected and key in before})
-    problems = _tag_mismatch(row, expected)
-    if problems:
-        previous = ""
-        if before is not None:
-            previous = (
-                f"; before the write the tag was Name {before.get('Name')!r}, Description {before.get('Description')!r}, "
-                f"RaiseTicketPriorityId {before.get('RaiseTicketPriorityId')!r}"
+    async with record_lock("contact_tag", tid):
+        # nothing is written yet, so a failure is plain
+        before = _tag_row(await _tag_list(ctx, "update_contact_tag"), tid)
+        data = await client.patch(UPDATE_TAG_OP, path_params={"tagId": tid}, json_body=body, tool="update_contact_tag")
+        _tag_answer_id(data, UPDATE_TAG_OP, "update_contact_tag", expected=tid)
+        try:
+            rows = await _tag_list(ctx, "update_contact_tag")
+        except (GoreloAPIError, SpecViolation) as err:
+            return _tag_warning(tid, f"re-reading it failed: {_tag_read_failure(err)}")
+        row = _tag_row(rows, tid)
+        if row is None:
+            return _tag_warning(tid, f"the list of contact tags does not show tag {tid}")
+        expected = {key: body[key] for key in TAG_FIELDS if key in body}
+        if before is not None:  # what the caller did not change must be as it was
+            expected.update({key: before[key] for key in TAG_FIELDS if key not in expected and key in before})
+        problems = _tag_mismatch(row, expected)
+        if problems:
+            previous = ""
+            if before is not None:
+                previous = (
+                    f"; before the write the tag was Name {before.get('Name')!r}, Description {before.get('Description')!r}, "
+                    f"RaiseTicketPriorityId {before.get('RaiseTicketPriorityId')!r}"
+                )
+            raise _tag_unconfirmed(
+                UPDATE_TAG_OP, f"tag {tid} was updated but the tag list shows it differently ({'; '.join(problems)}){previous}"
             )
-        raise _tag_unconfirmed(
-            UPDATE_TAG_OP, f"tag {tid} was updated but the tag list shows it differently ({'; '.join(problems)}){previous}"
-        )
-    return row
+        return row

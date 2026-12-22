@@ -1153,16 +1153,17 @@ async def list_tickets_without_time(
             "raise limit or narrow the window."
         )
     kept = [tickets[ticket_id] for ticket_id in without[:limit]]
-    result: dict[str, Any] = {
-        "items": summary_rows(kept, NO_TIME_FIELDS, op_key=TICKET_LIST_OP, tool="list_tickets_without_time"),
+    rows = summary_rows(kept, NO_TIME_FIELDS, op_key=TICKET_LIST_OP, tool="list_tickets_without_time")
+    # items is the LAST key: a client that keeps only the first part of a long answer still sees the counts, truncated and the note
+    return {
         "count": len(kept),
         "tickets_checked": checked,
         "tickets_with_time": with_time,
         "truncated": bool(notes),
         "filters": filters,
+        "note": " ".join([*notes, NO_TIME_COUNTED_NOTE]),
+        "items": rows,
     }
-    result["note"] = " ".join([*notes, NO_TIME_COUNTED_NOTE])
-    return result
 
 
 @gorelo_tool(toolset="time", kind="read", ops=[GET_OP], field_map={"time_entry_id": "timeEntryId"})
@@ -1263,7 +1264,7 @@ async def create_time_entry(
             "no_service_line."
         ),
     ] = False,
-    comment: Annotated[str | None, Field(description="Free-text note.")] = None,
+    comment: Annotated[str | None, Field(description="Free-text note; it can show on the invoice, so write it for the client and tell the user.")] = None,
     distance: Annotated[float | None, Strict(), Field(ge=0, description="Distance travelled, 0 or more.")] = None,
     attachments: Annotated[
         list[dict[str, str]] | None,
@@ -1342,7 +1343,8 @@ async def update_time_entry(
         ),
     ] = None,
     comment: Annotated[
-        str | None, Field(description="New note; to erase the note use clear_comment.")
+        str | None,
+        Field(description="New note; it can show on the invoice, so write it for the client and tell the user. To erase it use clear_comment."),
     ] = None,
     distance: Annotated[float | None, Strict(), Field(ge=0, description="Distance travelled, 0 or more.")] = None,
     remove_from_contract: Annotated[
@@ -1356,7 +1358,7 @@ async def update_time_entry(
 ) -> dict:
     """Change an existing OPEN time entry and return the updated entry.
 
-    Only fields you send change; send at least one. Time fields merge with the entry's current values: started_on or ended_on alone keeps the other instant, actual_hours alone moves ended_on. The ticket, task and attachments cannot change: to move time, delete the entry and log it again (delete_time_entry, when deletes are enabled). Approved, completed, invoiced and void entries are refused (409).
+    Only fields you send change; send at least one. Time fields merge with the entry's current values: started_on or ended_on alone keeps the other instant, actual_hours alone moves ended_on. The ticket, task and attachments cannot change: to move time, delete the entry and log it again (delete_time_entry, when deletes are enabled). Approved, completed, invoiced and void entries are refused (409). An open entry on a closed ticket can still be changed, nothing to reopen.
     Side effects: overwrites what you send. Changing the duration, work type, role, billable status or service line re-prices the entry and moves its contract hours from the old contract to the new; changing the user re-stamps its cost rate.
     """
     entry_id = positive_id("time_entry_id", time_entry_id)

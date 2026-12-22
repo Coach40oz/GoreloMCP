@@ -136,6 +136,7 @@ from tools._common import (
     require_confirm,
     utc_iso,
 )
+from tools._locks import record_lock
 
 TOOLSET = "projects"
 
@@ -1474,23 +1475,24 @@ async def update_project_comment(
     path_params = {"projectId": pid, "commentId": cid}
     client = client_of(ctx)
     expected: tuple[list[str], int, frozenset[str], frozenset[str], int] | None = None  # (known names, file count) the read-back must show (None: untouched)
-    if files is not None or drops is not None:
-        before = await client.get_one(GET_PROJECT_COMMENT, path_params=path_params, tool="update_project_comment")
-        current = _current_attachments(
-            expect_object(before, GET_PROJECT_COMMENT, tool="update_project_comment"), GET_PROJECT_COMMENT
+    async with record_lock("comment", cid):
+        if files is not None or drops is not None:
+            before = await client.get_one(GET_PROJECT_COMMENT, path_params=path_params, tool="update_project_comment")
+            current = _current_attachments(
+                expect_object(before, GET_PROJECT_COMMENT, tool="update_project_comment"), GET_PROJECT_COMMENT
+            )
+            final = _final_attachments(cid, current, files, drops)
+            if any("Id" in row for row in final) or _keys(final) != _keys(current):
+                wire["Attachments"] = final
+                expected = _expected_files(current, final)
+            elif body is None:
+                raise ValueError("nothing to change: the comment already has exactly that attachment list")
+        written = await client.patch(UPDATE_PROJECT_COMMENT, path_params=path_params, json_body=wire, tool="update_project_comment")
+        expect_object(written, UPDATE_PROJECT_COMMENT, tool="update_project_comment")
+        record = await reread_after_write(
+            ctx, GET_PROJECT_COMMENT, path_params=path_params, tool="update_project_comment", written_id=cid
         )
-        final = _final_attachments(cid, current, files, drops)
-        if any("Id" in row for row in final) or _keys(final) != _keys(current):
-            wire["Attachments"] = final
-            expected = _expected_files(current, final)
-        elif body is None:
-            raise ValueError("nothing to change: the comment already has exactly that attachment list")
-    written = await client.patch(UPDATE_PROJECT_COMMENT, path_params=path_params, json_body=wire, tool="update_project_comment")
-    expect_object(written, UPDATE_PROJECT_COMMENT, tool="update_project_comment")
-    record = await reread_after_write(
-        ctx, GET_PROJECT_COMMENT, path_params=path_params, tool="update_project_comment", written_id=cid
-    )
-    if expected is not None and "warning" not in record:
-        if not _shows_files(record.get("Attachments"), expected):
-            raise _unconfirmed(UPDATE_PROJECT_COMMENT, "the comment read after the edit does not show the files that were asked for")
-    return record
+        if expected is not None and "warning" not in record:
+            if not _shows_files(record.get("Attachments"), expected):
+                raise _unconfirmed(UPDATE_PROJECT_COMMENT, "the comment read after the edit does not show the files that were asked for")
+        return record

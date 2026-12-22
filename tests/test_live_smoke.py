@@ -563,7 +563,7 @@ async def test_the_2_0_0_cases_ask_for_the_right_requests_and_print_counts_and_f
     agents = [r for r in fake.mock.requests if r.path == "/v1/assets/agents" and r.query.get("ClientIds") == str(TEST_CLIENT_ID)]
     assert [r.query["PageSize"] for r in agents] == ["200", "200"]  # the report and the client-only search
     assert not any("patches/available" in r.path for r in fake.mock.requests if r.path.startswith(f"/v1/assets/agents/{uid(31)}"))
-    assert found["client_device_report"].note == "keys=10; devices_total=2 offline=0 healthy_count=0 scan_truncated=False"
+    assert found["client_device_report"].note == "keys=11; devices_total=2 offline=0 healthy_count=0 scan_truncated=False"
     assert found["search_agents (client only)"].note == "count=2 total_count=2 matched=2 scanned=2"
     # get_ticket with the comments: Comments and comments_has_more ride along, limit 5, newest first
     assert found["get_ticket (comments)"].note == "Id matches; 1 comments, comments_has_more=False"

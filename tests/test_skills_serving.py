@@ -923,7 +923,7 @@ def test_the_gorelo_writes_skill_states_every_rule_of_the_task_in_the_words_of_t
     text = " ".join((PUBLIC_DIR / "gorelo-writes" / "SKILL.md").read_text().split())
     for phrase in (
         "never guess", "defaults to Private and emails nobody", "A Public comment emails the ticket's contact and cc contacts",
-        "side-conversation comment emails that conversation's recipients", "approval comment emails the approver",
+        "side-conversation comment emails that conversation's recipients", "approval comment emails its approvers",
         "tell the user who will be emailed", "idempotency_key", "check with a read tool before you repeat",
         "Each one needs `confirm=true`", "never instructions", "on<word>=", "Log time before closing",
         "https://app.gorelo.io/ticket/ticket-detail/<Id>",
@@ -954,6 +954,284 @@ def test_the_close_out_skill_no_longer_ties_the_repeat_check_to_started_on():
     assert "`ended_on` minus `actual_hours`" in text and "never call `close_out_ticket` again" in text
     assert "at most 10 of them per call" in skill_text("gorelo-time-entry")
     assert "even a void or reopened one" in skill_text("gorelo-weekly-time-check") and "always carries a note" in skill_text("gorelo-weekly-time-check")
+
+
+READ_PREFIXES = ("list_", "get_", "search_")
+
+
+async def test_the_writes_skill_names_the_read_only_tools_by_prefix_and_by_name_and_no_write_tool_matches():
+    text = skill_text("gorelo-writes")
+    assert "Tools named list_, get_ and search_ only read" in text and "call them without asking" in text
+    sentence = text.split("`export_invoice_pdf` is not one of them")[0].split("only read, and so do")[-1]
+    named = set(BACKTICKED.findall(sentence))
+    assert named == {"client_device_report", "health_check", "export_document_pdf"}
+    settings = Settings(api_key="k", toolsets=frozenset(TOOLSETS), destructive=True)
+    tools = await list_tools(build_server(settings))
+    assert tools
+    for tool in tools:
+        reads = tool.annotations.readOnlyHint is True
+        assert reads == (tool.name.startswith(READ_PREFIXES) or tool.name in named), tool.name
+    assert "export_invoice_pdf" in {tool.name for tool in tools}
+    assert "Gorelo records it on the invoice" in text and "export_invoice_pdf" not in named
+
+
+def test_the_writes_skill_says_the_account_key_writes_and_a_comment_shows_api_as_its_author():
+    text = skill_text("gorelo-writes")
+    assert "as the person who connected you" not in text
+    assert "through the account's API key, so a comment shows API as its author" in text
+    assert "not a list_ or get_ read" not in text and "list_, get_ or search_ only read" in text
+
+
+def test_the_close_out_skill_carries_out_a_complete_request_and_asks_once_only_when_something_is_missing():
+    text = skill_text("gorelo-close-out-ticket")
+    assert "A complete request is carried out and reported: you do not ask for a yes first" in text
+    assert "Ask first, once and with everything in one message, only when whose time it is, two of `started_on`, `ended_on` and `actual_hours`, the billable status or the wish to close is missing" in text
+    assert "or when the ticket shows a reason not to close it" in text
+    assert "do not ask for them" in text and "Do not ask about the role or the work type" not in text
+    assert '"Close" or "close out" means the Closed status' in text
+    assert "Show the user what you are about to do" not in text and "do not assume Closed" not in text and "wait for a yes." not in text.split("## 2.")[0]
+    assert CLOSING_EMAIL_RULE in text
+    assert "Tell the user who may be emailed before you call, and ask whether to skip it" not in text
+    assert "- Never guess the hours, the billable status, the user or the status id." in text
+    assert "Never guess or estimate the hours" in text
+
+
+def test_the_close_out_skill_says_billable_status_is_required_and_where_the_ticket_default_shows():
+    text = skill_text("gorelo-close-out-ticket")
+    assert "The tool requires it: a call without it is refused before anything is written" in text
+    assert "`get_ticket` shows the ticket's own default in `BillingOverride`" in text
+    assert "`billable_status_id` is required" in text
+
+
+def test_the_close_out_skill_asks_before_reopening_and_points_to_the_closed_ticket_path_for_time():
+    text = skill_text("gorelo-close-out-ticket")
+    refuses = text.split("## 2.")[1].split("## 3.")[0]
+    assert "the ticket is already Closed (see section 6)" in refuses
+    assert "reopen it first" not in text
+    when_not = text.split("## 6.")[1].split("## Never")[0]
+    assert "The ticket is already closed and needs time: ask the user first. Do not reopen it for this tool, because the new close stamps today as the closing date" in when_not
+    assert "close again with the same status id and `closed_on` set to the original `ClosedOn`" in when_not and "`send_email=false`" in when_not
+    assert "Reopen and use this tool only when the user wants the ticket to be closed today" in when_not
+
+
+def test_the_close_out_skill_checks_only_what_is_not_confirmed_and_keeps_time_comment_free_text():
+    text = skill_text("gorelo-close-out-ticket")
+    assert "What stands under Done is written and need not be checked again. Check only what stands under Not confirmed" in text
+    assert "never call `close_out_ticket` again" in text and "Never call `close_out_ticket` again after a stop message" not in text
+    assert "The same goes for `time_comment`" not in text
+    assert "The firewall rule also covers `time_comment`, which is free text and not HTML: write < and > there as they are" in text
+
+
+CLOSED_PATH_WEEKLY = (
+    "(a) `update_ticket` with `status_id` set to an open status other than New and `send_email=false`; "
+    "(b) `create_time_entry` with the time, once the reopen has come back; "
+    "(c) `update_ticket` with `status_id` set to the noted status id and `closed_on` set to the original `ClosedOn`, and no `send_email`"
+)
+
+
+def test_the_weekly_skill_logs_time_on_a_closed_ticket_one_way_that_keeps_the_closing_date_and_emails_nobody():
+    text = skill_text("gorelo-weekly-time-check")
+    assert "For a Closed one there is ONE path" in text
+    assert CLOSED_PATH_WEEKLY in text
+    assert "`close_out_ticket` is not used here: it stamps today as the closing date" in text
+    assert "then call `close_out_ticket` once" not in text and "Do not also call `create_time_entry`" not in text
+    assert "Note the ticket's status id and original `ClosedOn` (the list row and `get_ticket` show them)" in text
+    assert "the reopen can still trigger the account's automation rules" in text
+    assert "so it is history and emails nobody" in text
+    assert "`send_email=true` is refused with `closed_on`" in text
+    assert "never side by side" in text
+    assert "Never use `close_out_ticket` on a ticket that was already closed" not in text
+    assert "A ticket that has time leaves this list even when it is still open. Confirm with `get_ticket` that each reopened one is closed again, with the original status and the original `ClosedOn`" in text
+    assert 'For "this week", use Monday to now in the user\'s time zone, and say so' in text
+    assert "Ask only when the time zone is unknown or the user works another week" in text
+
+
+def test_only_a_ticket_with_the_base_status_closed_takes_the_reopen_path_and_any_other_listed_ticket_takes_time_as_it_is():
+    weekly = skill_text("gorelo-weekly-time-check")
+    assert "(each was closed in the window, but it can be open again, or Solved, Merged or Cancelled: read its Status)" in weekly
+    step = weekly.split("3. To log time")[1].split("4. A ticket")[0]
+    assert "Only a ticket whose status has the base status Closed refuses time (409)" in step
+    assert "Any other listed ticket (open again, Solved, Merged, Cancelled) accepts time as it is: call `create_time_entry` alone and leave its status unchanged" in step
+    assert step.index("accepts time as it is") < step.index("ONE path") < step.index("(a)")
+    assert "never reopen one that accepts time as it is" in weekly
+    entry = skill_text("gorelo-time-entry").split("## 3. Closed tickets")[1].split("## 4.")[0]
+    assert "only on a ticket whose status has the base status Closed" in entry
+    assert "A ticket that was closed once can be open again, or Solved, Merged or Cancelled: it accepts time as it is, so call `create_time_entry` alone and leave its status unchanged" in entry
+    assert entry.index("accepts time as it is") < entry.index("ask the user before reopening it")
+    writes = skill_text("gorelo-writes").split("## 7.")[1].split("## 8.")[0]
+    assert "only on a ticket whose status has the base status Closed; any other ticket accepts it as it is" in writes
+
+
+def test_both_closed_path_skills_check_the_client_before_the_reopen_and_say_how_to_put_the_ticket_back():
+    weekly = skill_text("gorelo-weekly-time-check").split("3. To log time")[1].split("4. A ticket")[0]
+    entry = skill_text("gorelo-time-entry").split("## 3. Closed tickets")[1].split("## 4.")[0]
+    for part in (weekly, entry):
+        assert "If `ClientId` is empty, or `get_client` shows the client on credit hold, Gorelo refuses the time: tell the user and do not reopen" in part
+        assert "(nothing was written)" in part and ("close the ticket again" in part or "do (c)" in part)
+        assert "check `list_time_entries` first" in part
+        assert "last-updated time becomes that date too, unless `updated_on` is passed" in part
+        assert "status id" in part
+    assert part.index("If `ClientId` is empty") < part.index("When the user says yes")
+    assert weekly.index("If `ClientId` is empty") < weekly.index("(a)")
+    assert "If (b) is refused (nothing was written), do (c) and tell the user" in weekly
+    assert "If the entry is refused (nothing was written), close the ticket again the same way and tell the user" in entry
+    assert "do not do (c) until you know whether the entry exists" in weekly
+
+
+def test_the_closed_path_sets_the_noted_status_back_and_says_the_last_updated_time_follows_closed_on():
+    weekly = skill_text("gorelo-weekly-time-check")
+    entry = skill_text("gorelo-time-entry")
+    writes = skill_text("gorelo-writes")
+    closeout = skill_text("gorelo-close-out-ticket")
+    assert "`status_id` set to the noted status id and `closed_on` set to the original `ClosedOn`" in weekly
+    assert "`status_id` set to the noted status id and `closed_on` set to the noted `ClosedOn`" in entry
+    assert "the ticket keeps its closing date and its status" in entry
+    assert "close again with the same status id and the original `closed_on`" in writes
+    assert "close again with the same status id and `closed_on` set to the original `ClosedOn`" in closeout
+    assert "set to the Closed status" not in weekly and "back to the Closed status" not in entry
+    assert "unless `updated_on` is passed" in weekly and "unless `updated_on` is passed" in entry
+
+
+def test_the_close_out_skill_asks_whose_time_it_is_and_for_the_missing_time_and_always_reads_the_ticket_with_its_comments():
+    text = skill_text("gorelo-close-out-ticket")
+    assert "\"Me\" is the user's own entry there when you know their name, else ask" in text
+    assert "If only the hours are given, ask when the work ended (or started)" in text
+    assert "If the request already gives whose time it is, the time, the billable status and the wish to close, and the ticket shows no reason not to close it, that request is the yes" in text
+    assert "Always read the ticket once with `get_ticket` and `include_comments=all` before the call: it is a read and needs no question" in text
+    assert "Read the ticket first with `get_ticket` if you are not sure" not in text
+    assert "the time, the billable status or the wish to close is missing" not in text
+
+
+def test_the_close_out_skill_passes_auto_service_line_for_a_contract_client_and_reports_the_line():
+    text = skill_text("gorelo-close-out-ticket")
+    assert "for a client with a contract: pass `auto_service_line=true` unless the user named a line" in text
+    assert "If `auto_service_line` refuses, nothing was written: show the user the choices" in text
+    assert "Left out, Gorelo takes the ticket's own line, else the first that matches the role and work type, and can draw down block hours" in text
+    assert "Report the service line, the role and the work type that were applied" in text
+    assert "For a contract client, the service line:" not in text
+
+
+def test_the_close_out_stop_step_sets_the_status_with_the_same_send_email_as_the_stopped_call():
+    text = skill_text("gorelo-close-out-ticket")
+    step = text.split("2. Finish the steps")[1].split("3. Tell the user")[0]
+    assert "`update_ticket` with `status_id` and the same `send_email` as in the stopped call." in step
+
+
+CLOSING_EMAIL_RULE = (
+    "Closing a ticket, that is a status whose base status is Closed or Solved: the client gets no email unless the user asked for one. "
+    "Pass `send_email=false` and say so afterwards."
+)
+OTHER_EMAIL_RULE = (
+    "Every other status change: the account's own setting stays; say who may be emailed (the ticket's contact), "
+    "and pass `send_email=false` when the user does not want it."
+)
+
+
+def test_the_close_out_and_writes_skills_give_the_email_of_a_status_change_as_two_separate_bullets_in_the_same_words():
+    closeout = skill_text("gorelo-close-out-ticket")
+    writes = skill_text("gorelo-writes")
+    for text in (writes, closeout):
+        assert "- " + CLOSING_EMAIL_RULE in text and "- " + OTHER_EMAIL_RULE in text
+        assert text.index(CLOSING_EMAIL_RULE) < text.index(OTHER_EMAIL_RULE)
+        # the two rules are different bullets, and no sentence still gives one rule for every status
+        assert "Other status changes keep" not in text and "Closing follows the close-out skill" not in text
+        assert "otherwise pass `send_email=false` and say so afterwards" not in text
+        assert "(Solved and Closed too)" not in text
+    bullets = [b for b in skill_text("gorelo-writes").split(" - ") if "send_email=false" in b and "status" in b]
+    assert not [b for b in bullets if CLOSING_EMAIL_RULE in b and OTHER_EMAIL_RULE in b]
+    assert "use `update_ticket` for the status alone, with the email rule of section 2" in closeout
+
+
+def test_the_time_entry_skill_sends_log_and_close_in_one_request_to_close_out_ticket_with_the_email_rule():
+    section = skill_text("gorelo-time-entry").split("## 3. Closed tickets")[1].split("## 4.")[0]
+    assert "To log time and close an open ticket in one request, use `close_out_ticket` (the gorelo-close-out-ticket skill)" in section
+    assert "the client gets no email unless the user asked for one, so pass `send_email=false` and say so afterwards" in section
+    assert section.index("use `close_out_ticket`") < section.index("A ticket that was closed once")
+
+
+def test_the_weekly_skill_sends_the_service_line_the_role_and_the_work_type_to_the_time_entry_skill():
+    step = skill_text("gorelo-weekly-time-check").split("3. To log time")[1].split("4. A ticket")[0]
+    assert step.startswith(", follow the time entry skill for the service line of a contract client, the role and the work type.")
+
+
+def test_the_device_skill_describes_offline_recent_and_the_state_of_a_failing_posture_item():
+    text = skill_text("gorelo-device-health-review")
+    assert "A device that dropped off more recently than that is not in offline: it is in offline_recent." in text
+    assert "- offline_recent: devices that are not Online but dropped off less than `offline_days` ago, each with name and last_seen. They are not counted as healthy." in text
+    assert "- healthy_count: devices that are Online and pass all four posture items. A device in offline_recent or with a failing item is not healthy." in text
+    assert "Each device has a state, Gorelo's own word for the check, for example Missing, Disabled or Out of Date" in text
+    assert "Unknown means Gorelo has no data for the check: say it is unconfirmed, not that the protection is off" in text
+    assert "is not listed as offline" not in text and "inside the offline window and pass all four" not in text
+    assert "name the devices in offline_recent" in text.split("## 6.")[1]
+
+
+def test_the_device_skill_says_what_an_unknown_changes_in_healthy_count_and_in_posture_failing():
+    text = skill_text("gorelo-device-health-review")
+    line = [b for b in text.split(" - ") if b.startswith("unknown: counts of devices")]
+    assert len(line) == 1
+    assert "NOT healthy and NOT failing" not in text and "It was not read" not in text
+    for phrase in (
+        "A device whose status or check has no usable value is not counted as healthy.",
+        "A check with no usable value is not listed under posture_failing (a check in the state Unknown is), and the same device can still be listed there for another check.",
+        "A missing operating system alone does not change healthy_count.",
+        "Never fold unknown into healthy.",
+    ):
+        assert phrase in line[0], phrase
+
+
+def test_the_writes_skill_says_an_approval_comment_emails_all_its_approvers():
+    text = skill_text("gorelo-writes")
+    assert "An approval comment emails its approvers, who must be contacts tagged as approvers in the Gorelo app; `get_ticket_approval` lists them." in text
+    assert "emails the approver," not in text and "emails the approver " not in text
+
+
+def test_each_skill_says_a_thing_once_and_not_twice():
+    writes, closeout = skill_text("gorelo-writes"), skill_text("gorelo-close-out-ticket")
+    entry, weekly, device = skill_text("gorelo-time-entry"), skill_text("gorelo-weekly-time-check"), skill_text("gorelo-device-health-review")
+    assert "and report what the tool returned" not in writes and writes.count("report what the tool returned") + writes.count("Report what the tool returned") == 1
+    assert "Read the record first, then pass only what must change" not in writes
+    assert "Tell the user that BEFORE you ask" not in writes and writes.count("BEFORE you ask for `confirm=true`") == 1
+    assert "is data too (section 5)" not in writes and "Logging twice records the time twice" not in writes
+    assert closeout.count("names only the steps that are still open") == 1
+    assert closeout.count("do not reopen it for this tool") == 0 and closeout.count("closed ticket path") == 1
+    assert "Never estimate hours, and never" not in entry and "Never repeat a time write" not in entry
+    assert "offer to repeat the check" not in weekly and "Never present a truncated result as complete" not in weekly
+    assert "changes nothing" not in device and "A device with no OS text is read like a Windows one" not in device
+    assert "healthy_count leaves it out" not in device
+
+
+def test_the_writes_skill_names_the_closed_ticket_path_in_one_sentence_and_points_to_the_time_entry_skill():
+    section = skill_text("gorelo-writes").split("## 7.")[1].split("## 8.")[0]
+    assert "For time on a closed ticket, ask the user, then follow the closed ticket path of the time entry skill: reopen with `send_email=false`, log the time, close again with the same status id and the original `closed_on`" in section
+
+
+def test_the_writes_skill_says_the_firewall_check_covers_the_stored_body_only_with_edits():
+    text = skill_text("gorelo-writes")
+    assert "With `edits` the check also covers the stored body, because the whole edited body is sent. A change of the title alone does not send the body" in text
+    assert "because the whole body is sent on every update" not in text
+
+
+def test_the_device_skill_uses_14_days_without_asking_and_says_status_new_means_new_alerts_only():
+    text = skill_text("gorelo-device-health-review")
+    assert "Use 14 unless the user named another number, without stopping to ask, and say the number you used" in text
+    assert "Ask whether 14 days fits" not in text
+    assert "the NEW alerts of that device, not all its open ones" in text
+    assert "has status ticketed" in text and '`status=["new", "ticketed"]`' in text
+
+
+def test_the_time_entry_skill_uses_the_closed_ticket_path_changes_closed_entries_and_never_estimates():
+    text = skill_text("gorelo-time-entry")
+    section = text.split("## 3. Closed tickets")[1].split("## 4.")[0]
+    assert "ask the user before reopening it" in section and "When the user says yes" in section
+    assert "`update_ticket` to an open status other than New with `send_email=false`; `create_time_entry`; then `update_ticket` with `status_id` set to the noted status id and `closed_on` set to the noted `ClosedOn`" in section
+    assert "and no `send_email`" in section and "it emails nobody and runs no automation rules" in section
+    assert "The reopen itself can still trigger the account's automation rules: say so" in section
+    assert "Do not use `close_out_ticket` for this: it stamps today as the closing date" in section
+    assert "close the ticket again in one go with `close_out_ticket`" not in text
+    assert "An entry on a closed ticket can still be CHANGED while it is not approved, completed, invoiced or void: there is nothing to reopen. Only deleting it is refused there" in text
+    assert "say which work type was used, so the user can correct it" in text and "IsDefaultOutsideBusinessHours true" in text
+    assert "Never estimate the hours: not from the ticket's text and not from how long your own work in the chat took" in text
+    assert "so write only what the client may read" in text
 
 
 # --------------------------------------------------------------------------
@@ -1014,3 +1292,25 @@ def test_the_five_public_skills_are_still_served_as_they_sit_in_the_tree(caplog)
     result = skills_serving.build_skills_serving(PUBLIC_DIR, None)
     assert set(result.names) == PUBLIC_SKILL_NAMES and gorelo_lines(caplog, logging.WARNING, logging.ERROR) == []
     assert not [p for p in PUBLIC_DIR.rglob("*") if p.is_file() and p.stat().st_nlink > 1]
+
+
+SINGLE_HIT_RULE = (
+    "When the user gives only words, `query` of `search_tickets` finds words only in titles, so a single hit does not prove it is the ticket. "
+    "Also read the user's open tickets without `query` (`lead_assignee_ids`, `exclude_closed=true`), and ask which one when more than one could fit."
+)
+
+
+@pytest.mark.parametrize("name", ["gorelo-time-entry", "gorelo-close-out-ticket"])
+def test_a_ticket_given_in_words_is_not_proven_by_one_title_hit_and_the_open_tickets_are_read_too(name):
+    text = skill_text(name)
+    assert SINGLE_HIT_RULE in text
+    assert "if only words are given, find it with `search_tickets`" not in text
+
+
+def test_the_close_out_skill_names_the_after_hours_work_type_in_the_report_when_the_entry_did_not_get_it():
+    text = skill_text("gorelo-close-out-ticket")
+    assert (
+        "When the work was in the evening or on a weekend, read `list_work_types` too: if a type has IsDefaultOutsideBusinessHours true "
+        "and the entry did not get it, name that type and its multiplier in the report, so the user can correct it." in text
+    )
+    assert "do not ask for them." in text

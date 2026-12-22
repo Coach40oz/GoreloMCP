@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from conftest import list_tools
+from conftest import call_tool_raw, envelope, list_tools, pagination, paged_envelope
 
 import tools  # noqa: F401  (registers every tool module)
 from gorelo_client import FORBIDDEN_OPS, is_forbidden_op, is_side_effect_get
@@ -538,13 +538,14 @@ async def test_default_tools_list_stays_within_budget(server_factory):
     assert size < TOOLS_LIST_BUDGET_BYTES, size
 
 
-# For 2.0.0 (measured 2026-12-21) the default tools/list measures 173_781 bytes (106 tools): the derived tool titles are gone
+# For 2.0.0 the default tools/list measures 174_801 bytes (106 tools). With every toolset and the gated tools on (169 tools) it
+# measures 289_543 bytes. The budget below (175_300) leaves 499 bytes. The derived tool titles are gone
 # (server.omit_default_title, about 3_800 bytes less), and client_device_report, close_out_ticket, list_tickets_without_time and the
-# larger get_ticket text are in. The budget is the measured size rounded up to the next 100 (173_800) plus 1_500 bytes of headroom.
-# On fastmcp 4.2.10 (upgrade spike r18) the same 103 tools measure 170_041 bytes, 3_800 more with no tool change: FastMCP 4 puts a
+# larger get_ticket text are in.
+# On fastmcp 4.2.10 (an upgrade test) the same 103 tools measure 170_041 bytes, 3_800 more with no tool change: FastMCP 4 puts a
 # `title` on every tool (derived from the name, for example "Post Alert") and the list measures about 2_000 bytes of those titles
-# plus their keys. The budget was moved by the same 1 percent margin (171_800) for the spike; whether to drop the titles instead
-# (a transform in server.py) is a decision for the real upgrade.
+# plus their keys. The budget was moved by the same 1 percent margin (171_800) for that test; whether to drop the titles instead
+# (a transform in server.py) is a decision for the real upgrade (the titles were dropped in 2.0.0).
 # For 1.7.5 the default tools/list measures 166_219 bytes (103 tools): update_ticket_comment, send_email on create_ticket_comment and
 # update_ticket, idempotency_key on create_ticket, display_number on create_invoice and update_invoice and the sentences that go with
 # them (delete_invoice and create_approved_invoice are gated and not in the default list; 165_966 on the merged tree, 166_124 after
@@ -586,6 +587,55 @@ async def test_default_tools_list_stays_within_budget(server_factory):
 TOOLS_LIST_BUDGET_BYTES = 175_300
 MAX_TOOL_DESCRIPTION_CHARS = 900
 MAX_PARAM_DESCRIPTION_CHARS = 220
+
+
+@pytest.mark.anyio
+async def test_a_list_answer_names_has_more_and_truncated_before_its_rows(server_factory, mock_gorelo):
+    # Claude Code keeps only the first 2 KB of an answer above about 50 KB (the rest goes to a file), so the counts and flags of a
+    # paged list (has_more) and of an auto-paged scan (truncated) stand before "items" in the text a client receives, and the
+    # rows are the last key. list_agent_apps names its rows "Items" and puts has_more and next_cursor of a page before them too.
+    ticket_rows = [{"Id": f"00000000-0000-4000-8000-{n:012d}", "Number": n, "Title": "x" * 300} for n in range(1, 41)]
+    app_rows = [{"Name": f"App {n}", "Version": "1.0", "Publisher": "z" * 300} for n in range(1, 41)]
+    agent = "00000000-0000-4000-8000-0000000000a7"
+    mock_gorelo.on("GET", "/v1/clients", paged_envelope([{"Id": n, "Name": f"Client {n}", "Notes": "y" * 300} for n in range(1, 41)], next_cursor="40", total_count=90))
+    mock_gorelo.on("GET", "/v1/tickets", paged_envelope(ticket_rows))
+    mock_gorelo.on(
+        "GET", f"/v1/assets/agents/{agent}/apps",
+        envelope({"LastScannedOn": "2026-12-08T08:00:00Z", "Items": app_rows}, pagination("40", 90)),
+    )
+    server = server_factory()
+    for tool, args, flags, last in (
+        ("list_clients", {}, ("count", "total_count", "has_more", "next_cursor", "filters"), "items"),
+        ("search_tickets", {}, ("count", "total_count", "truncated", "complete_scan", "filters"), "items"),
+        ("list_agent_apps", {"agent_id": agent, "page_size": 40}, ("LastScannedOn", "total_count", "has_more", "next_cursor"), "Items"),
+    ):
+        raw = await call_tool_raw(server, tool, args)
+        assert not raw.is_error, tool
+        text = raw.content[0].text
+        assert list(json.loads(text))[-1] == last, tool  # nothing follows the rows
+        for key in flags:
+            assert text.index(f'"{key}"') < text.index(f'"{last}"'), (tool, key)
+        assert len(text) > 10_000  # a long answer
+        assert text.index(f'"{flags[2]}"') < 2000, tool  # inside the first 2 KB that a client keeps when it cuts the rest off
+
+
+@pytest.mark.anyio
+async def test_search_tickets_and_search_agents_keep_items_last_with_a_note_through_a_real_client(server_factory, mock_gorelo):
+    # The scan flags (truncated, matched, scanned, stopped_early) and the note are added after the shared result is built: items must
+    # still be the last key, so a client that keeps only the first 2 KB of a long answer sees them.
+    tickets = [{"Id": f"00000000-0000-4000-8000-{n:012d}", "Number": n, "Title": "x" * 300} for n in range(1, 41)]
+    agents = [{"Id": f"00000000-0000-4000-8000-{n:012d}", "Name": f"PC{n}", "Notes": "y" * 300, "Os": "Windows 11"} for n in range(1, 41)]
+    mock_gorelo.on("GET", "/v1/tickets", paged_envelope(tickets))
+    mock_gorelo.on("GET", "/v1/assets/agents", paged_envelope(agents))
+    server = server_factory()
+    for tool, args in (("search_tickets", {"limit": 5}), ("search_agents", {"os": "windows", "limit": 5})):
+        raw = await call_tool_raw(server, tool, args)
+        assert not raw.is_error, tool
+        text = raw.content[0].text
+        body = json.loads(text)
+        assert "note" in body and list(body)[-1] == "items", tool
+        for key in ("truncated", "matched", "scanned", "note"):
+            assert text.index(f'"{key}"') < text.index('"items"'), (tool, key)
 
 
 @pytest.mark.anyio

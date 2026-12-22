@@ -211,7 +211,7 @@ def test_the_instructions_state_every_house_rule():
         "email nobody",
         # rule 5 uses the words of Gorelo's published text of POST /v1/tickets/{ticketId}/comments
         "A Public comment emails the ticket's contact and cc contacts.",
-        "A side-conversation comment emails that conversation's recipients, and an approval comment emails the approver.",
+        "A side-conversation comment emails that conversation's recipients, and an approval comment emails its approvers.",
         "create_ticket_comment with send_email=false posts a Public, side conversation or approval comment without that email",
         "(technicians are still notified, automation may still email)",
         "Delete, void, approved-invoice and contract-write tools exist only when the operator has enabled them",
@@ -280,10 +280,12 @@ def test_rule_five_says_who_is_emailed_in_the_words_of_the_published_text():
     published = " ".join(swagger["paths"]["/v1/tickets/{ticketId}/comments"]["post"]["description"].split())
     sentences = (
         "emails the ticket's contact and cc contacts. A side-conversation comment emails that conversation's recipients, "
-        "and an approval comment emails the approver."
+        "and an approval comment emails the approver"
     )
-    assert f"A public comment {sentences}" in published
-    assert f"A Public comment {sentences}" in rule
+    assert f"A public comment {sentences}." in published
+    # an approval can have several approvers; Gorelo's text says "the approver", the rule names them all, so that nobody is left out when the user is told who will be emailed
+    assert f"A Public comment {sentences.replace('the approver', 'its approvers')}." in rule
+    assert "emails the approver." not in rule
     for old in ("the ticket contact and the CCs", "emails its recipients"):
         assert old not in rule, old
     assert "create_ticket_comment with send_email=false" in rule and "Tell the user who will be emailed" in rule

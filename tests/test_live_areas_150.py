@@ -1513,7 +1513,7 @@ async def test_approve_via_update_makes_a_draft_of_one_dollar_and_approves_it_wi
         "POST /v1/invoices", "GET /v1/invoices/{invoiceId}",  # the Draft and its read-back
         "GET /v1/invoices/{invoiceId}", "PATCH /v1/invoices/{invoiceId}", "GET /v1/invoices/{invoiceId}",  # approve_invoice
         "GET /v1/invoices/{invoiceId}",  # the poll for ExternalId
-        "GET /v1/invoices", "DELETE /v1/invoices/{invoiceId}", "GET /v1/invoices/{invoiceId}", "GET /v1/invoices",  # the void and its checks
+        "GET /v1/invoices", "GET /v1/invoices/{invoiceId}", "DELETE /v1/invoices/{invoiceId}", "GET /v1/invoices/{invoiceId}", "GET /v1/invoices",  # the void and its checks
     ]
     post = next(r for r in fake.mock.requests if r.method == "POST")
     assert post.json["StatusId"] == 1 and "RecipientEmails" not in post.json  # a Draft of $1

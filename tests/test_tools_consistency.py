@@ -128,7 +128,7 @@ EMAIL_WHO = {
         "private (default) nobody",
         "public the ticket contact and secondary contacts",  # the words of SendEmail's published text (1.7.5)
         "side_conversation that conversation's recipients",
-        "approval the approver.",  # with the full stop: the sentence ends there and the next one starts "Tell the user who"
+        "approval its approvers.",  # with the full stop: the sentence ends there and the next one starts "Tell the user who"
         "Tell the user who before posting anything not private",
     ),
     "create_ticket_side_conversation": (
@@ -315,7 +315,7 @@ async def test_no_tool_text_names_a_destructive_tool_without_saying_deletes_must
         ("create_client_domain", "delete_client_domain"),
         ("create_client_location", "delete_client_location"),
         ("create_contact", "delete_contact"),  # 1.5.2: a mistaken contact is removed with delete_contact, when deletes are enabled
-        ("create_invoice", "create_approved_invoice"),
+        ("create_invoice", "approve_invoice"),
         ("create_invoice", "delete_invoice"),
         ("create_item", "delete_item"),
         ("create_ticket_comment", "delete_ticket_comment"),
@@ -381,7 +381,7 @@ async def test_every_destructive_tool_has_a_condition_phrase_a_delete_tool_by_de
 async def test_create_invoice_points_at_the_gated_approval_tool_with_the_gate_phrase_and_nowhere_else(server_factory):
     tools = await all_tools(server_factory)
     text = flat(tools["create_invoice"].description)
-    assert "(approve: create_approved_invoice, when enabled)." in text  # shortened in the second fix round of 1.7.5
+    assert "(approve it: approve_invoice, when enabled)." in text  # shortened in the second fix round of 1.7.5
     assert "delete_invoice, when deletes are enabled" in text
     # the other invoice tools (list, get, export) never advertise a gated tool: a model that cannot see it must not be told to use it
     for name in ("list_invoices", "get_invoice", "export_invoice_pdf"):

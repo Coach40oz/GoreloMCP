@@ -41,7 +41,7 @@ In the default set.
 
 | Tool | Kind | Ops | Required params | What it does |
 |---|---|---|---|---|
-| `client_device_report` | read | `GET /v1/assets/agents`, `GET /v1/assets/agents/{agentAssetId}/patches/available` | `client_id` | Health report of one client's agents (managed devices) in one call: devices_total, by_os, offline (id, name, last_seen, days_offline), posture_failing per item (antivirus, firewall, patches, apps: count and devices), healthy_count (not offline, all four posture items readable and passing), unknown (rows missing a... |
+| `client_device_report` | read | `GET /v1/assets/agents`, `GET /v1/assets/agents/{agentAssetId}/patches/available` | `client_id` | Health report of one client's agents (managed devices) in one call: devices_total, by_os, offline (id, name, last_seen, days_offline), offline_recent (not Online, seen inside the window), posture_failing per item (antivirus, firewall, patches, apps: count and devices with state), healthy_count (Online, all four... |
 | `create_asset_type` | write | `POST /v1/assets/types`, `GET /v1/assets/types` | `name` | Create an asset type; returns its row {Id, Name} (read back from the type list), or {Id, warning} if the read-back fails: then do not repeat the create; check with list_asset_types. |
 | `create_client` | write | `POST /v1/clients` | `name`, `location_name` | Create a client together with its default location; returns the created client record. |
 | `create_client_domain` | write | `POST /v1/clients/{clientId}/domains`, `GET /v1/clients/{clientId}` | `client_id`, `name` | Add a web domain to a client; returns the new domain entry (read back from the client's Domains), or Gorelo's answer with a warning if the read-back fails. |

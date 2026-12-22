@@ -321,6 +321,17 @@ def test_the_asset_docstrings_say_this_server_cannot_delete():
     assert "cannot delete custom assets" in flat(assets_module.list_custom_assets.__doc__)
 
 
+def test_the_custom_asset_writes_say_the_app_does_not_show_make_and_model():
+    create = flat(assets_module.create_custom_asset.__doc__)
+    assert "The Gorelo app does not show manufacturer, model and warranty_start_date: put make and model in name or description too." in create
+
+
+async def test_update_custom_asset_model_text_says_the_app_does_not_show_make_and_model(server):
+    tool = next(t for t in await list_tools(server) if t.name == "update_custom_asset")
+    text = tool.inputSchema["properties"]["model"]["description"]
+    assert "The Gorelo app does not show manufacturer and model: keep them in name or description too." in text
+
+
 def test_the_custom_asset_docstring_says_there_is_no_status_filter():
     assert "No status filter" in flat(assets_module.list_custom_assets.__doc__)
 
@@ -689,6 +700,15 @@ async def test_search_agents_follows_every_page_and_reports_the_scan(server, moc
     assert (result["matched"], result["scanned"], result["count"], result["total_count"]) == (2, 3, 2, 3)
     assert (result["truncated"], result["complete_scan"], result["count_mismatch"]) == (False, True, False)
     assert "note" not in result
+
+
+async def test_search_agents_puts_items_last_after_the_scan_flags_and_the_note(server, mock_gorelo, clock):
+    mock_gorelo.on("GET", AGENTS, paged_envelope([full_row(1), full_row(2), full_row(3)]))
+    result = await call_tool(server, "search_agents", {"os": "windows", "limit": 1})
+    assert "note" in result and result["truncated"] is True
+    keys = list(result)
+    assert keys[-1] == "items" and len(result["items"]) == 1
+    assert {"truncated", "matched", "scanned", "note"} <= set(keys[:-1])
 
 
 @pytest.mark.parametrize("item", ["antivirus", "firewall", "patches", "apps"])
@@ -3616,6 +3636,21 @@ async def test_page_size_is_sent_as_pagesize_and_the_result_carries_the_paging_f
 
 
 @pytest.mark.parametrize("name", PAGED_SUB_TOOLS)
+async def test_items_is_the_last_key_of_a_page(server, mock_gorelo, name):
+    # a client that keeps only the first part of a long answer must see has_more and next_cursor, so the rows come last
+    mock_gorelo.on("GET", sub_path(name), page_answer(name, [{"Name": "a"}, {"Name": "b"}], next_cursor="c2", total=5))
+    page = await call_tool(server, name, {"agent_id": uid(7), "page_size": 2})
+    assert list(page) == ["LastScannedOn", "has_more", "next_cursor", "total_count", "page_size", "Items"]
+
+
+@pytest.mark.parametrize("name", PAGED_SUB_TOOLS)
+async def test_items_is_the_last_key_of_a_whole_list_even_when_gorelo_sends_it_first(server, mock_gorelo, name):
+    mock_gorelo.on("GET", sub_path(name), envelope({"Items": [{"Name": "a"}], "LastScannedOn": "2026-12-08T08:00:00Z"}))
+    whole = await call_tool(server, name, {"agent_id": uid(7)})
+    assert list(whole) == ["LastScannedOn", "Items"] and whole["Items"] == [{"Name": "a"}]
+
+
+@pytest.mark.parametrize("name", PAGED_SUB_TOOLS)
 async def test_a_cursor_alone_is_sent_as_cursor_and_the_last_page_says_so(server, mock_gorelo, name):
     mock_gorelo.on("GET", sub_path(name), page_answer(name, [{"Name": "z"}], total=5))
     result = await call_tool(server, name, {"agent_id": uid(7), "cursor": "c2"})
@@ -3778,6 +3813,7 @@ async def test_the_report_of_an_empty_client_is_all_zeros_and_says_so_without_a_
     assert mock_gorelo.last.query == {"ClientIds": "9101", "PageSize": "200"}
     assert result == {
         "client_id": 9101, "devices_total": 0, "scan_truncated": False, "by_os": {}, "offline_days": 14, "offline": [],
+        "offline_recent": [],
         "posture_failing": {item: {"count": 0, "devices": []} for item in ("antivirus", "firewall", "patches", "apps")},
         "healthy_count": 0, "unknown": REPORT_ZERO_UNKNOWN,
     }
@@ -3806,13 +3842,19 @@ async def test_the_report_of_a_mixed_client(server, mock_gorelo, clock):
         {"id": uid(5), "name": "HOST-05", "last_seen": ago(days=20), "days_offline": 20},
     ]
     posture_out = result["posture_failing"]
-    ref = lambda n, name=None: {"id": uid(n), "name": name or f"HOST-{n:02d}"}  # noqa: E731
+    ref = lambda n, name=None: {"id": uid(n), "name": name or f"HOST-{n:02d}", "state": "Out of Date"}  # noqa: E731
     assert posture_out["antivirus"] == {"count": 1, "devices": [ref(2, "B-HOST")]}
     assert posture_out["firewall"] == {"count": 1, "devices": [ref(3)]}
     assert posture_out["patches"] == {"count": 1, "devices": [ref(3)]}
     assert posture_out["apps"] == {"count": 1, "devices": [ref(4)]}
-    # healthy: 1, 6 and 8 (online or seen inside the window, no failing item, nothing unreadable; 8 only lacks an Os)
-    assert result["healthy_count"] == 3
+    # device 6 is not Online but was seen 3 days ago, inside the window: listed apart, not offline and not healthy
+    assert result["offline_recent"] == [{"id": uid(6), "name": "HOST-06", "last_seen": ago(days=3)}]
+    # healthy: 1 and 8 (Online, no failing item, nothing unreadable; 8 only lacks an Os)
+    assert result["healthy_count"] == 2
+    # every row is in exactly one of offline, offline_recent, unknown.offline or online (here 1, 2, 3, 4, 8, 9)
+    assert 10 == len(result["offline"]) + len(result["offline_recent"]) + result["unknown"]["offline"] + 6
+    assert "1 devices are not Online now but were last seen less than 14 days ago" in result["note"]
+    assert "offline_recent, not in offline, and healthy_count leaves them out" in result["note"]
     assert result["unknown"] == {"os": 1, "offline": 1, "posture": {"antivirus": 0, "firewall": 1, "patches": 1, "apps": 1}}
     assert "unknown counts the devices whose row lacks a usable field" in result["note"]
     assert "pending_updates" not in result
@@ -3824,7 +3866,49 @@ async def test_the_offline_window_follows_offline_days_and_a_row_without_status_
     mock_gorelo.on("GET", AGENTS, paged_envelope(rows))
     result = await call_tool(server, "client_device_report", {"client_id": 9101, "offline_days": 7})
     assert [d["id"] for d in result["offline"]] == [uid(1)] and result["offline_days"] == 7
-    assert result["healthy_count"] == 1 and result["unknown"]["offline"] == 1
+    assert result["healthy_count"] == 0 and result["unknown"]["offline"] == 1
+    assert [d["id"] for d in result["offline_recent"]] == [uid(2)]
+
+
+async def test_a_device_that_is_not_online_but_inside_the_window_is_listed_and_never_healthy(server, mock_gorelo, clock):
+    rows = [report_row(1), offline_row(2, ago(days=1), Name="SRV"), offline_row(3, ago(days=5), status=(1, "Unreachable"), Name="AAA")]
+    mock_gorelo.on("GET", AGENTS, paged_envelope(rows))
+    result = await call_tool(server, "client_device_report", {"client_id": 9101})
+    assert result["offline"] == []
+    assert result["offline_recent"] == [
+        {"id": uid(3), "name": "AAA", "last_seen": ago(days=5)}, {"id": uid(2), "name": "SRV", "last_seen": ago(days=1)},
+    ]
+    assert (result["devices_total"], result["healthy_count"]) == (3, 1)
+    assert result["note"] == "2 devices are not Online now but were last seen less than 14 days ago: they are in offline_recent, not in offline, and healthy_count leaves them out"
+
+
+UNKNOWN_NOTE = (
+    "unknown counts the devices whose row lacks a usable field (Os; Status and LastDisconnectDateTime; a SecurityPosture item); "
+    "they are not guessed. A device with an unknown status or check is not in healthy_count; an unknown Os alone does not keep a device out"
+)
+
+
+async def test_the_unknown_note_says_what_healthy_count_does_with_an_unknown_status_check_or_os(server, mock_gorelo, clock):
+    rows = [report_row(1, Os=""), report_row(2, Status=None)]  # 1 lacks only the Os and is healthy, 2 lacks its status and is not
+    mock_gorelo.on("GET", AGENTS, paged_envelope(rows))
+    result = await call_tool(server, "client_device_report", {"client_id": 9101})
+    assert result["healthy_count"] == 1 and result["unknown"]["os"] == 1 and result["unknown"]["offline"] == 1
+    assert result["note"] == UNKNOWN_NOTE
+    assert "leaves out a device with any unknown" not in result["note"]
+
+
+async def test_a_failing_posture_item_carries_the_state_gorelo_names(server, mock_gorelo, clock):
+    rows = [
+        report_row(1, SecurityPosture=posture(antivirus=posture_item(False, 6, "Missing"))),
+        report_row(2, SecurityPosture=posture(antivirus=posture_item(False, 9, "Unknown"), firewall=posture_item(False, 5, "Disabled"))),
+    ]
+    mock_gorelo.on("GET", AGENTS, paged_envelope(rows))
+    result = await call_tool(server, "client_device_report", {"client_id": 9101})
+    out = result["posture_failing"]
+    assert out["antivirus"]["devices"] == [
+        {"id": uid(1), "name": "HOST-01", "state": "Missing"}, {"id": uid(2), "name": "HOST-02", "state": "Unknown"},
+    ]
+    assert out["firewall"]["devices"] == [{"id": uid(2), "name": "HOST-02", "state": "Disabled"}]
 
 
 async def test_a_cut_scan_is_said_loudly_in_the_flag_and_the_note(server, mock_gorelo, clock):
@@ -3890,7 +3974,7 @@ async def test_pending_updates_are_read_one_get_per_device_online_first_then_by_
         {"id": uid(2), "name": "ALPHA", "last_scanned_on": "2026-11-09T06:00:00Z", "count": 0, "titles": []},
     ]
     assert result["pending_updates_skipped"] == [] and result["pending_updates_unsupported"] == []
-    assert "note" not in result
+    assert result["note"].startswith("1 devices are not Online now but were last seen less than 14 days ago")  # ALPHA
 
 
 async def test_pending_updates_stop_at_40_devices_and_name_the_rest(server, mock_gorelo, clock):

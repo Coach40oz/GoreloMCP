@@ -1416,6 +1416,7 @@ async def test_a_draft_invoice_is_read_first_and_deleted_with_delete_invoice(man
     assert sent(mock_gorelo) == [
         ("GET", f"/v1/invoices/{INVOICE}"),  # the first read: the status it reads decides what is sent next
         ("GET", "/v1/invoices"),  # delete_invoice finds the invoice by its Number
+        ("GET", f"/v1/invoices/{INVOICE}"),  # delete_invoice reads the invoice again inside the invoice lock
         ("DELETE", f"/v1/invoices/{INVOICE}"),
     ]
     assert mock_gorelo.requests[1].query["Number"] == "1042"
@@ -1556,7 +1557,7 @@ async def test_a_second_cleanup_after_the_invoice_was_deleted_sends_nothing(mani
     await run_it()
     first = len(mock_gorelo.requests)
     report = await run_it()
-    assert len(mock_gorelo.requests) == first == 3 and report.ok
+    assert len(mock_gorelo.requests) == first == 4 and report.ok  # read, lookup, read inside the lock, DELETE; nothing more
 
 
 async def test_an_invoice_the_matrix_already_deleted_is_not_touched_again(manifest, mock_gorelo, run_it):
@@ -1860,7 +1861,11 @@ async def test_an_invoice_the_manifest_does_not_know_as_a_draft_is_refused_by_th
     manifest.created("invoice", INVOICE, manifest.label("invoice"), {})  # no status_id: the guard's DELETE rule refuses
     route_draft(mock_gorelo)
     report = await run_it()
-    assert sent(mock_gorelo) == [("GET", f"/v1/invoices/{INVOICE}"), ("GET", "/v1/invoices")]  # the DELETE never left
+    assert sent(mock_gorelo) == [
+        ("GET", f"/v1/invoices/{INVOICE}"),  # the first read
+        ("GET", "/v1/invoices"),  # delete_invoice's lookup by Number
+        ("GET", f"/v1/invoices/{INVOICE}"),  # its read inside the invoice lock; the guard then refuses the DELETE
+    ]  # the DELETE never left
     assert not report.ok
     outcome = manifest.record("invoice", INVOICE).outcome
     assert outcome.startswith("the guard refused it: blocked DELETE /invoices/") and "is not recorded as a Draft" in outcome
@@ -1943,9 +1948,10 @@ async def test_with_the_flag_an_approved_invoice_is_read_looked_up_by_number_and
     assert sent(mock_gorelo) == [
         ("GET", f"/v1/invoices/{INVOICE}"),  # read first: it must still be Approved
         ("GET", "/v1/invoices"),  # delete_invoice finds the invoice by its Number (expected status Approved)
+        ("GET", f"/v1/invoices/{INVOICE}"),  # delete_invoice reads it again inside the invoice lock
         ("DELETE", f"/v1/invoices/{INVOICE}"),
     ]
-    assert mock_gorelo.requests[1].query["Number"] == "1042" and mock_gorelo.requests[2].json is None
+    assert mock_gorelo.requests[1].query["Number"] == "1042" and mock_gorelo.requests[3].json is None
     record = manifest.record("invoice", INVOICE)
     outcome = f"voided by the cleanup with delete_invoice {VOIDED}"
     # a voided invoice cannot be removed: it stays a record that is not cleaned, reported apart as a known residue
@@ -1996,7 +2002,7 @@ async def test_a_second_cleanup_after_a_void_sends_nothing_not_even_a_read(manif
     for flag in (True, False):
         report = await run_it(void_approved=flag)
         assert report.ok and [r.id for r in report.undeletable] == [INVOICE]
-    assert len(mock_gorelo.requests) == first == 3
+    assert len(mock_gorelo.requests) == first == 4  # read, lookup, read inside the lock, DELETE: the two repeats sent nothing
 
 
 @pytest.mark.parametrize("number", [DROP, None, 0, -3, True, "1042", 1042.0])
@@ -2191,7 +2197,12 @@ async def test_a_draft_is_still_deleted_with_the_flag_and_nothing_else_changes(m
     record_invoice(manifest)
     route_draft(mock_gorelo)
     report = await run_it(void_approved=True)
-    assert sent(mock_gorelo) == [("GET", f"/v1/invoices/{INVOICE}"), ("GET", "/v1/invoices"), ("DELETE", f"/v1/invoices/{INVOICE}")]
+    assert sent(mock_gorelo) == [
+        ("GET", f"/v1/invoices/{INVOICE}"),
+        ("GET", "/v1/invoices"),
+        ("GET", f"/v1/invoices/{INVOICE}"),  # the read inside the invoice lock
+        ("DELETE", f"/v1/invoices/{INVOICE}"),
+    ]
     assert report.ok and manifest.record("invoice", INVOICE).outcome == "Deleted (Draft, delete_invoice)"
 
 
@@ -2443,6 +2454,7 @@ async def test_an_announced_invoice_is_searched_by_the_run_label_and_a_draft_wit
         ("GET", "/v1/invoices"),  # the search by label
         ("GET", f"/v1/invoices/{INVOICE}"),  # read first, like any invoice
         ("GET", "/v1/invoices"),  # delete_invoice's lookup by Number
+        ("GET", f"/v1/invoices/{INVOICE}"),  # delete_invoice's read inside the invoice lock
         ("DELETE", f"/v1/invoices/{INVOICE}"),
     ]
     assert manifest.ids("invoice") == {INVOICE}
@@ -2508,6 +2520,7 @@ async def test_an_announced_approved_invoice_is_found_by_its_label_and_voided_on
         ("GET", "/v1/invoices"),  # the search by label
         ("GET", f"/v1/invoices/{INVOICE}"),
         ("GET", "/v1/invoices"),  # delete_invoice's lookup by Number
+        ("GET", f"/v1/invoices/{INVOICE}"),  # delete_invoice's read inside the invoice lock
         ("DELETE", f"/v1/invoices/{INVOICE}"),
     ]
     assert manifest.record("invoice", INVOICE).label == label and manifest.unresolved_intents() == []

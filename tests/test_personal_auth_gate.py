@@ -4061,7 +4061,7 @@ async def test_the_log_outcomes_are_the_stable_tags_and_nothing_in_the_journal_i
     async with serve(provider) as gate:
         http = gate.at()
         registered = (await register_over_http(http, client_name=hostile_name)).json()
-        refused = await register_over_http(http, redirect_uris=["https://evil.example/cb?secret=abc\nINFO forged"])
+        refused = await register_over_http(http, redirect_uris=["https://evil.example/cb?secret=zqxmarker\nINFO forged"])
         assert refused.status_code == 400
         client = OAuthClientInformationFull.model_validate(registered)
         query = {
@@ -4096,7 +4096,7 @@ async def test_the_log_outcomes_are_the_stable_tags_and_nothing_in_the_journal_i
     }
     assert tags["register"] == {"registered", "refused"} and tags["token"] == {"issued"}
     assert tags["body"] == {"too_large", "options_body"}
-    secrets_in_play = [PASSWORD, VERIFIER, code, registered["client_secret"], *wrong_passwords, "abc", "forged state"]
+    secrets_in_play = [PASSWORD, VERIFIER, code, registered["client_secret"], *wrong_passwords, "zqxmarker", "forged state"]
     for text in texts:
         assert text.isascii() and text.isprintable(), text  # no newline, no control code, nothing outside printable ASCII
         for secret in secrets_in_play:

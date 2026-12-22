@@ -1208,7 +1208,7 @@ async def test_the_removed_secondary_email_flag_is_refused_by_the_schema(server,
     tool = next(t for t in await list_tools(server) if t.name == "update_contact")
     assert "clear_secondary_email_ok" not in tool.inputSchema["properties"]
     text = await call_tool_error(server, "update_contact", {"contact_id": 5, "job_title": "CTO", "clear_secondary_email_ok": flag})
-    assert text == await unknown_parameter_text(server, "update_contact", "clear_secondary_email_ok", " Did you mean 'secondary_email'?")
+    assert text == await unknown_parameter_text(server, "update_contact", "clear_secondary_email_ok")
     assert mock_gorelo.requests == []
 
 

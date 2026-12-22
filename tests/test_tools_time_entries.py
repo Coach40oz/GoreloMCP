@@ -13,6 +13,7 @@ from conftest import (
     TEST_TRACE_ID,
     call_tool,
     call_tool_error,
+    call_tool_raw,
     envelope,
     error_envelope,
     in_order,
@@ -52,8 +53,8 @@ LATEST_SPEC = Path(__file__).resolve().parent.parent / "backups" / "swagger-late
 # the limit is the new size plus about 1 percent, rounded up to the next 100.
 # 1.7.0, the own service line, the location and date scope and the read-back notes: 38825 bytes measured; the limit still fits and stays.
 # 1.7.0, the other labor lines, the margin refusal and the read-back checks (the create_time_entry description is 900 characters): 38839 bytes measured; the limit still fits and stays.
-# 2.0.0: list_tickets_without_time (1455 bytes), the wider ticket_ids text and the closeout-free group of 15 tools: 40528 bytes measured;
-# the limit is that plus about 1 percent, rounded up to the next 100 (the PM decides whether this cap moves).
+# 2.0.0: list_tickets_without_time (1513 bytes), the wider ticket_ids text and the closeout-free group of 15 tools: 40975 bytes measured;
+# the limit is that rounded up to the next 100, with 25 bytes to spare, so the next text that grows needs a deliberate bump.
 MODULE_BUDGET_BYTES = 41000
 VERIFY_AFTER_SHAPE = "the write may have been applied, so verify it with a read before repeating it"
 
@@ -394,6 +395,20 @@ async def test_create_time_entry_carries_the_closed_ticket_409_fact_and_the_othe
         assert len(listed[name].description) <= DESCRIPTION_MAX, (name, len(listed[name].description))
         for param_name, schema in listed[name].inputSchema["properties"].items():
             assert len(schema["description"]) <= PARAM_DESCRIPTION_MAX, (name, param_name)
+
+
+async def test_both_comment_texts_say_the_note_can_show_on_the_invoice_and_update_says_a_closed_ticket_is_no_obstacle(server_factory):
+    listed = {t.name: t for t in await list_tools(server_factory())}
+    for name in ("create_time_entry", "update_time_entry"):
+        comment = listed[name].inputSchema["properties"]["comment"]["description"]
+        assert "can show on the invoice" in comment, name
+        assert "tell the user" in comment, name
+        assert len(comment) <= PARAM_DESCRIPTION_MAX, name
+    # the published text of PATCH /v1/time-entries/{timeEntryId}: the ticket's own status does not matter
+    update = " ".join(listed["update_time_entry"].description.split())
+    assert "An open entry on a closed ticket can still be changed, nothing to reopen." in update
+    assert update.count(INVOICED_UPDATE_SENTENCE) == 1
+    assert len(listed["update_time_entry"].description) <= DESCRIPTION_MAX
 
 
 def test_the_closed_ticket_sentence_is_short():
@@ -3498,6 +3513,21 @@ async def test_it_lists_the_closed_tickets_that_have_no_time(server, mock_gorelo
         "SortBy": "createdOn", "SortOrder": "asc",  # a created date never changes while the scan runs
     }
     assert mock_gorelo.last.query["TicketIds"] == ",".join(uid(n) for n in (1, 2, 3, 4))
+
+
+async def test_the_answer_puts_every_count_flag_and_note_before_the_rows(server, mock_gorelo):
+    # a client that keeps only the first part of a long answer (Claude Code saves the rest of an answer above about 50 KB to a file
+    # and shows 2 KB) must still see count, truncated and the note: items is the last key, in the structure and in the text
+    on_window(mock_gorelo, [1, 2, 3, 4], [2])
+    raw = await call_tool_raw(server, "list_tickets_without_time", WINDOW)
+    assert not raw.is_error
+    assert list(raw.structured_content) == [
+        "count", "tickets_checked", "tickets_with_time", "truncated", "filters", "note", "items",
+    ]
+    text = raw.content[0].text
+    assert list(json.loads(text)) == list(raw.structured_content)
+    for key in ("count", "tickets_checked", "tickets_with_time", "truncated", "filters", "note"):
+        assert text.index(f'"{key}"') < text.index('"items"'), key
 
 
 async def test_the_window_end_and_the_clients_are_optional(server, mock_gorelo):

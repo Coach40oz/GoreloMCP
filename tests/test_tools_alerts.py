@@ -912,6 +912,38 @@ async def test_a_row_without_a_client_id_that_gorelo_matched_through_its_device_
     assert len(mock_gorelo.requests) == 1  # one read, no second look for the device's client
 
 
+NOTE_START = "Uptime and External alerts carry no ClientId, so client_ids may leave them out here"
+
+
+@pytest.mark.parametrize("type_ids", [None, [1], [4], [3, 4], [2, 1]])
+async def test_a_client_filter_on_alerts_that_may_be_uptime_or_external_carries_the_note_before_the_items(full_server, mock_gorelo, type_ids):
+    mock_gorelo.on("GET", ALERTS, paged_envelope([alert_row(1)]))
+    arguments = {"client_ids": [42]} if type_ids is None else {"client_ids": [42], "type_ids": type_ids}
+    result = await call_tool(full_server, "list_alerts", arguments)
+    assert result["note"].startswith(NOTE_START) and "type_ids [1, 4] and no client_ids" in result["note"]
+    assert "match UptimeId with list_uptime_checks" in result["note"]
+    assert list(result)[0] == "note" and list(result)[-1] == "items" and result["items"] == [alert_row(1)]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"status": ["new"]},
+        {"client_ids": [42], "type_ids": [14]},
+        {"client_ids": [42], "type_ids": [3, 7]},
+        {"client_ids": [42], "agent_asset_ids": [uid(7)]},
+        {"client_ids": [42], "custom_asset_ids": [uid(7)]},
+        {"client_ids": [42], "device_ids": [uid(7)]},
+        {"type_ids": [1]},
+    ],
+)
+async def test_the_client_filter_note_is_absent_without_a_client_filter_or_when_the_types_or_the_asset_rule_it_out(full_server, mock_gorelo, arguments):
+    mock_gorelo.on("GET", ALERTS, paged_envelope([alert_row(1)]))
+    result = await call_tool(full_server, "list_alerts", arguments)
+    assert "note" not in result and list(result)[-1] == "items"
+
+
 async def test_list_alerts_refuses_an_answer_that_is_not_a_list(full_server, mock_gorelo):
     mock_gorelo.on("GET", ALERTS, envelope({"Id": uid(1)}, pagination(None, 1, has_more=False)))
     text = await call_tool_error(full_server, "list_alerts")
